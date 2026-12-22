@@ -1,0 +1,27 @@
+# Python / 本机环境
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 运行期临时文件（保留正式 data/*.json 学习进度与 data/maps、data/recordings）
+data/*.tmp
+*.tmp
+
+# main.py 每次实际运行自动生成的终端日志
+logs/
+
+# debug.py --snapshot 的输出目录
+tmp/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.claude/settings.local.json
+.DS_Store
+Thumbs.db
+
+models/*
+data/learned_attack_ranges.json
+data/recordings

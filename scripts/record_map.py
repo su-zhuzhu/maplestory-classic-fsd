@@ -1,0 +1,380 @@
+# -*- coding: utf-8 -*-
+"""scripts/record_map.py —— 只读地图录制（不发送任何按键、不改 data/learned_*）。
+
+每帧原样写入一行 JSONL（约 20~30Hz，默认 25Hz，不做滤波/猜测/补帧/丢帧）：
+    {"t": 相对秒, "mx": 黄点x|null, "my": 黄点y|null, "ax": 名字牌锚点x|null, "ay": ...,
+     "keys": ["up", "jump"], "ropes": [{"cx": 屏幕x, "w": 宽, "y1": 顶, "y2": 底}]}
+
+复用：ScreenCapturer(dxcam 优先) / ProgressiveNameplateAnchor / MinimapYellowDotProvider.detect_dot /
+可选 YoloOnnxModel(只取 rope 类别；模型仅有 monster/rope 两类，monster 忽略)。键盘用 pynput 只读 Listener，不注入/不拦截按键。
+游戏窗口不在前台时暂停写盘（不采样），回到前台继续；Ctrl+C 保存并退出。默认 OCR 小地图左上角地图名，
+直接输出 data/recordings/<map_name>.jsonl（不追加时间戳，同名覆盖）；--name 仅诊断用可选覆盖。
+录制进程只读键盘钩子与提权游戏同权限才可靠，默认像 main.py 一样自动请求 UAC；--no-elevate 仅诊断用。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPTS_DIR.parent
+for _p in (SCRIPTS_DIR, PROJECT_ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import config as cfg  # noqa: E402
+import keyboard_executor as ke  # noqa: E402
+from elevation import relaunch_elevated  # noqa: E402
+from minimap_name import MinimapNameReader, sanitize_map_name  # noqa: E402
+from navigator import MinimapYellowDotProvider  # noqa: E402
+from progressive_anchor import ProgressiveNameplateAnchor  # noqa: E402
+from screen_capture import ScreenCapturer  # noqa: E402
+
+KEY_ORDER = ("left", "right", "up", "down", "jump")
+ANCHOR_VALID_SOURCES = ("nameplate", "last_pixel")
+
+
+class KeyState:
+    """pynput 只读键盘监听：只记录 left/right/up/down/jump 的按住状态，不做任何发送。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._down: set[str] = set()
+        self._listener = None
+        self._norm = None
+        self.error: str | None = None
+
+    def start(self) -> bool:
+        try:
+            from pynput import keyboard
+        except Exception as exc:  # pragma: no cover - 依赖缺失时
+            self.error = f"缺少 pynput（pip install pynput）：{type(exc).__name__}: {exc}"
+            return False
+        special = {
+            keyboard.Key.left: "left", keyboard.Key.right: "right",
+            keyboard.Key.up: "up", keyboard.Key.down: "down", keyboard.Key.space: "jump",
+        }
+
+        def norm(key):
+            if key in special:
+                return special[key]
+            ch = getattr(key, "char", None)
+            if ch == " ":
+                return "jump"
+            return None
+
+        self._norm = norm
+
+        def on_press(key):
+            name = norm(key)
+            if name is not None:
+                with self._lock:
+                    self._down.add(name)
+
+        def on_release(key):
+            name = norm(key)
+            if name is not None:
+                with self._lock:
+                    self._down.discard(name)
+
+        try:
+            self._listener = keyboard.Listener(on_press=on_press, on_release=on_release)  # suppress=False 只读旁听
+            self._listener.daemon = True
+            self._listener.start()
+            return True
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            return False
+
+    def snapshot(self) -> list[str]:
+        with self._lock:
+            down = set(self._down)
+        return [k for k in KEY_ORDER if k in down]
+
+    def stop(self) -> None:
+        listener = self._listener
+        self._listener = None
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception:
+                pass
+            try:
+                listener.join(timeout=1.0)
+            except Exception:
+                pass
+
+
+def load_rope_model(enabled: bool):
+    """可选 YOLO：只配置/只保留 rope 类。失败返回 None（录制继续，ropes 记为空列表）。"""
+    if not enabled:
+        return None
+    try:
+        import vision_core as vc
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink):
+            model = vc.YoloOnnxModel(
+                vc.MODEL_PATH, display_name="record_rope",
+                conf_thresholds={"rope": vc.ROPE_CONF_THRESHOLD},
+                max_detections={"rope": vc.MAX_DETECTIONS["rope"]},
+                nms_iou=vc.NMS_IOU_THRESHOLD,
+            )
+        return model
+    except Exception as exc:
+        print(f"[record] WARN YOLO rope 不可用（{type(exc).__name__}: {exc}）-> ropes 恒为 []", file=sys.stderr, flush=True)
+        return None
+
+
+def detect_ropes(model, frame) -> list[dict]:
+    """只取 cls_name == 'rope' 的框，转成 [{"cx","w","y1","y2"}]；其它类别一律忽略。"""
+    if model is None:
+        return []
+    out: list[dict] = []
+    for d in model.detect(frame):
+        if getattr(d, "cls_name", None) != "rope":
+            continue
+        x1, y1, x2, y2 = float(d.x1), float(d.y1), float(d.x2), float(d.y2)
+        out.append({"cx": (x1 + x2) / 2.0, "w": x2 - x1, "y1": y1, "y2": y2})
+    return out
+
+
+def build_record(t: float, dot, anchor_xy, keys: list[str], ropes: list[dict]) -> dict:
+    """一行记录的唯一构造处：缺什么写 null/[]，不猜、不沿用旧值。"""
+    return {
+        "t": float(t),
+        "mx": None if dot is None else float(dot[0]),
+        "my": None if dot is None else float(dot[1]),
+        "ax": None if anchor_xy is None else float(anchor_xy[0]),
+        "ay": None if anchor_xy is None else float(anchor_xy[1]),
+        "keys": list(keys),
+        "ropes": list(ropes),
+    }
+
+
+def _safe_name(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", str(name).strip()).strip("._")
+    return cleaned or "map"
+
+
+def _find_game_hwnd(title: str) -> int:
+    found = ke.find_visible_windows_exact_title(title)
+    return found[0] if found else 0
+
+
+def run_record(args) -> int:
+    title = str(cfg.WINDOW_TITLE_KEYWORD)
+    output_dir = Path(args.out_dir) if args.out_dir else (cfg.DATA_DIR / "recordings")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    override_name = sanitize_map_name(getattr(args, "name", None))
+    period = 1.0 / float(args.hz)
+
+    hwnd = _find_game_hwnd(title)
+    if not hwnd:
+        print(f"[record] 找不到标题严格为“{title}”的游戏窗口；请先启动游戏。", file=sys.stderr)
+        return 2
+    keys = KeyState()
+    if not keys.start():
+        print(f"[record] 键盘监听启动失败：{keys.error}", file=sys.stderr)
+        return 1
+    capturer = ScreenCapturer()
+    capturer._hwnd = hwnd
+    try:
+        capturer.locate_client()
+    except Exception as exc:
+        keys.stop()
+        capturer.close()
+        print(f"[record] 游戏客户区不可用：{exc}", file=sys.stderr)
+        return 1
+    anchor = None
+    try:
+        anchor = ProgressiveNameplateAnchor()
+    except Exception as exc:
+        print(f"[record] WARN 名字牌锚点初始化失败（ax/ay 记 null）：{exc}", file=sys.stderr, flush=True)
+    if anchor is not None and not anchor.available:
+        print(f"[record] WARN 名字牌锚点不可用（{anchor.error}）-> ax/ay 记 null", file=sys.stderr, flush=True)
+        anchor = None
+    dot_provider = MinimapYellowDotProvider()
+    rope_model = load_rope_model(not args.no_yolo)
+    name_reader = None if override_name else MinimapNameReader()
+    started = False
+    active = False
+    start_wall = 0.0
+    next_tick = time.perf_counter()
+    lines = 0
+    yolo_errors = 0
+    ocr_fails = 0
+    next_debug_at = 0.0
+    fh = None
+    out_path: Path | None = None
+    print(f"[record] 只读录制就绪（不发任何键）| {float(args.hz):g}Hz | YOLO rope={'ON' if rope_model is not None else 'OFF'} | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}", flush=True)
+
+    try:
+        while True:
+            now = time.perf_counter()
+            in_game = ke.game_is_foreground(title, hwnd)
+            prefetched = None
+            if not started:
+                if not in_game:
+                    if not active:
+                        active = True       # 仅用于只打印一次“等待”
+                        print("[record] 等待游戏窗口回到前台（未开始写盘）...", flush=True)
+                    time.sleep(0.05)
+                    continue
+                try:
+                    prefetched = capturer.grab()
+                except Exception:
+                    if not ke.game_is_foreground(title, hwnd):
+                        time.sleep(0.05)
+                        continue
+                    raise
+                if not ke.game_is_foreground(title, hwnd):
+                    continue
+                if override_name:
+                    map_name = override_name
+                else:
+                    map_name = name_reader.read(prefetched)
+                    if not map_name:
+                        ocr_fails += 1
+                        if ocr_fails == 1:
+                            print("[record] 正在识别小地图左上角地图名称，保持游戏在前台...", flush=True)
+                        elif ocr_fails % 10 == 0:
+                            err = name_reader.last_error or name_reader.error
+                            print(f"[record] 尚未识别到地图名（已尝试{ocr_fails}次{('，' + err) if err else ''}），继续重试；可用 --name 临时覆盖", file=sys.stderr, flush=True)
+                        time.sleep(0.05)
+                        continue
+                out_path = output_dir / f"{map_name}.jsonl"
+                fh = open(out_path, "w", encoding="utf-8", newline="\n")
+                started = True
+                active = True
+                start_wall = time.perf_counter()
+                next_tick = start_wall
+                next_debug_at = start_wall
+                print(f"[record] 小地图地图名=「{map_name}」 -> {out_path}", flush=True)
+                print("[record] 游戏在前台：开始录制。Ctrl+C 保存并退出。", flush=True)
+            else:
+                if not in_game:
+                    if active:
+                        active = False
+                        print(f"[record] 暂停：游戏窗口失去前台，已写 {lines} 行；回到前台继续。", flush=True)
+                    time.sleep(0.05)
+                    continue
+                if not active:
+                    active = True
+                    next_tick = time.perf_counter()
+                    print(f"[record] 游戏回到前台：继续录制（已写 {lines} 行）。", flush=True)
+
+            try:
+                frame = prefetched if prefetched is not None else capturer.grab()
+            except Exception:
+                if not ke.game_is_foreground(title, hwnd):
+                    time.sleep(0.05)
+                    continue            # 抓帧瞬间切走：不写这帧，回循环顶部按暂停处理
+                raise
+            sample_t = time.perf_counter() - start_wall
+            now_perf = time.perf_counter()
+            ax = ay = None
+            if anchor is not None:
+                try:
+                    px, py, src = anchor.locate(frame, now_perf, tuple(cfg.PLAYER_CENTER_FALLBACK))
+                    if src in ANCHOR_VALID_SOURCES:
+                        ax, ay = px, py
+                except Exception:
+                    ax = ay = None
+            held_now = keys.snapshot()
+            try:
+                dot = dot_provider.detect_dot(frame, ax=ax, ay=ay, held_keys=held_now, now=now_perf)
+            except Exception:
+                dot = None
+            if args.debug and now_perf >= next_debug_at:
+                name_ok = ax is not None and ay is not None
+                dot_ok = dot is not None
+                x_txt = f"{dot[0]:.1f}" if dot_ok else "-"
+                y_txt = f"{dot[1]:.1f}" if dot_ok else "-"
+                print(f"[debug] 名字牌={'O' if name_ok else 'X'} 黄点={'O' if dot_ok else 'X'} x={x_txt} y={y_txt}", flush=True)
+                next_debug_at = now_perf + 1.0     # 录制仍按 --hz；debug 仅每秒一行
+            ropes: list[dict] = []
+            if rope_model is not None:
+                try:
+                    ropes = detect_ropes(rope_model, frame)
+                except Exception as exc:
+                    ropes = []
+                    yolo_errors += 1
+                    if yolo_errors == 1:
+                        print(f"[record] WARN YOLO rope 单帧推理失败（记 [] 继续）：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            if not ke.game_is_foreground(title, hwnd):
+                continue
+            rec = build_record(sample_t, dot, None if ax is None else (ax, ay), held_now, ropes)
+            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+            fh.flush()
+            lines += 1
+            next_tick = max(next_tick + period, time.perf_counter())
+            remain = next_tick - time.perf_counter()
+            if remain > 0:
+                time.sleep(remain)
+    except KeyboardInterrupt:
+        print(f"\n[record] Ctrl+C：已保存 {lines} 行 -> {out_path if out_path is not None else '（尚未识别到地图名，未写盘）'}", flush=True)
+        return 130
+    except Exception as exc:
+        print(f"[record] 录制异常终止：{type(exc).__name__}: {exc}；已保存 {lines} 行 -> {out_path if out_path is not None else '（未写盘）'}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        if fh is not None:
+            try:
+                fh.flush()
+                fh.close()
+            except Exception:
+                pass
+        keys.stop()
+        try:
+            capturer.close()
+        except Exception:
+            pass
+
+
+def _pause_on_exit() -> None:
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            input("\n[record] 按回车键退出...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="只读地图录制：自动OCR小地图地图名，每帧原样写 data/recordings/<map_name>.jsonl")
+    parser.add_argument("--name", default=None, help="诊断用可选覆盖；默认不填，自动读取小地图左上角地图名")
+    parser.add_argument("--hz", type=float, default=25.0, help="采样频率，默认25（建议20~30）")
+    parser.add_argument("--no-yolo", action="store_true", help="关闭可选 YOLO rope 检测（ropes 记 []）")
+    parser.add_argument("--debug", action="store_true", help="可选：每秒打印一行 名字牌=O/X 黄点=O/X x= y=（不影响录制帧率）")
+    parser.add_argument("--out-dir", default=None, help="输出目录（默认 data/recordings）")
+    parser.add_argument("--no-elevate", action="store_true", help="诊断用：不提权（可能读不到提权游戏的按键）")
+    # relaunch_elevated 会给管理员子进程追加 --pause-on-exit，让报错/结束信息留在新窗口；必须显式接收。
+    parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not (5.0 <= float(args.hz) <= 60.0):
+        parser.error("--hz 需在 5~60")
+    if not args.no_elevate and not ke.is_process_elevated():
+        print("[record] 当前非管理员：只读键盘钩子监听提权游戏需同权限，即将请求 UAC 提权（本脚本只读，不发送任何按键）。", flush=True)
+        ok, err = relaunch_elevated(__file__, sys.argv[1:])
+        if not ok:
+            print(f"[record] 提权启动失败：{err}", file=sys.stderr)
+            if args.pause_on_exit:
+                _pause_on_exit()
+            return 2
+        print("[record] 已在新管理员窗口启动录制；请切到游戏窗口。本窗口可关闭。", flush=True)
+        return 0
+    rc = run_record(args)
+    if args.pause_on_exit:
+        _pause_on_exit()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
