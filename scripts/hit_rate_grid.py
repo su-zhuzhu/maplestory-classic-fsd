@@ -1,0 +1,197 @@
+# -*- coding: utf-8 -*-
+"""hit_rate_grid.py —— 无 ID 的二维分桶命中率学习器（纯逻辑 + JSON 持久化）。
+
+口径（用户 2026-12-24 确认）：
+  * 以玩家脚底为原点，dx = 目标脚底 x - 玩家脚底 x（水平对称取 |dx|），dy = 目标脚底 y - 玩家脚底 y（上下不共享）。
+  * 只记录每次 D 真实按下的一个样本：被选目标所在格子 attempts += 1；严格口径下按后目标附近出现新血条时 hits += 1。
+    不存 MISS 字段，失败数 = attempts - hits。
+  * 每格命中率先验为 Beta(alpha0, beta0)（默认均匀 Beta(1,1)），后验 Beta(alpha0+hits, beta0+attempts-hits)。
+  * 打分用「后验均值 + 不确定性奖励（UCB 近似）」：mean + kappa * sqrt(mean*(1-mean)/(alpha0+beta0+n+1))。
+    n 越大奖励越小；没有样本时仍有乐观探索值，因此不需要单独的 probe/explore 动作。
+  * attempts >= reliable_min_attempts（未标定起点默认 8，可在配置里调 5~10）标记为可靠格。
+
+本模块不抓屏、不加载模型、不发键、不包含任何 track_id 或逐目标归因。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+import tempfile
+from typing import Any
+
+DEFAULT_GRID_PATH = Path(__file__).resolve().parent.parent / "data" / "hit_rate_grid.json"
+GRID_VERSION = 1
+
+
+@dataclass(frozen=True)
+class HitRateConfig:
+    """二维分桶参数。除特别说明外均为未标定起步默认值，可按实机日志只调这里。"""
+    cell_width_px: float = 20.0
+    cell_height_px: float = 20.0
+    alpha0: float = 1.0
+    beta0: float = 1.0
+    ucb_weight: float = 0.5
+    reliable_min_attempts: int = 8              # 用户口径 5~10 次有效测试，先取中值 8
+    persist_path: Path | None = DEFAULT_GRID_PATH
+
+    def __post_init__(self) -> None:
+        for name in ("cell_width_px", "cell_height_px", "alpha0", "beta0"):
+            v = float(getattr(self, name))
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"HitRateConfig.{name} 必须是正有限数，实际 {v!r}")
+        w = float(self.ucb_weight)
+        if not math.isfinite(w) or w < 0.0:
+            raise ValueError("HitRateConfig.ucb_weight 必须是非负有限数")
+        if isinstance(self.reliable_min_attempts, bool) or not isinstance(self.reliable_min_attempts, int) or self.reliable_min_attempts < 1:
+            raise ValueError("HitRateConfig.reliable_min_attempts 必须是 >=1 的整数")
+        if self.persist_path is not None:
+            object.__setattr__(self, "persist_path", Path(self.persist_path))
+
+
+@dataclass(frozen=True)
+class GridCell:
+    ix: int
+    iy: int
+    hits: int = 0
+    attempts: int = 0
+
+    @property
+    def failures(self) -> int:
+        return int(self.attempts) - int(self.hits)
+
+
+@dataclass(frozen=True)
+class CellEstimate:
+    ix: int
+    iy: int
+    hits: int
+    attempts: int
+    failures: int
+    mean: float            # Beta 后验均值
+    ucb: float             # 后验均值 + 不确定性奖励
+    reliable: bool         # attempts >= reliable_min_attempts
+
+
+def bucket_of(dx_px: float, dy_px: float, cfg: HitRateConfig | None = None) -> tuple[int, int]:
+    """相对脚底坐标 -> (ix, iy)。横向 |dx| 左右共享；纵向有符号 dy 上下不共享。"""
+    c = cfg or HitRateConfig()
+    dx, dy = float(dx_px), float(dy_px)
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        raise ValueError("分桶坐标必须是有限数")
+    ix = int(math.floor(abs(dx) / float(c.cell_width_px) + 1e-9))
+    iy = int(math.floor(dy / float(c.cell_height_px) + 1e-9))
+    return ix, iy
+
+
+class HitRateGrid:
+    """每格只存 (hits, attempts) 的 Beta-Binomial 统计表。"""
+
+    def __init__(self, cfg: HitRateConfig | None = None, *, load: bool = True) -> None:
+        self.cfg = cfg or HitRateConfig()
+        self._cells: dict[tuple[int, int], list[int]] = {}
+        self.last_save_error: str | None = None
+        self.load_warnings: list[str] = []
+        if load and self.cfg.persist_path is not None:
+            self._load(self.cfg.persist_path)
+
+    # ------------------------------------------------------------------ 统计更新
+    def record(self, dx_px: float, dy_px: float, *, hit: bool) -> CellEstimate:
+        ix, iy = bucket_of(dx_px, dy_px, self.cfg)
+        return self.record_cell(ix, iy, hit=hit)
+
+    def record_cell(self, ix: int, iy: int, *, hit: bool) -> CellEstimate:
+        key = (int(ix), int(iy))
+        cell = self._cells.setdefault(key, [0, 0])
+        cell[1] += 1
+        if hit:
+            cell[0] += 1
+        return self.estimate_cell(key[0], key[1])
+
+    # ------------------------------------------------------------------ 查询
+    def estimate_cell(self, ix: int, iy: int) -> CellEstimate:
+        c = self.cfg
+        key = (int(ix), int(iy))
+        hits, attempts = self._cells.get(key, (0, 0))
+        a = float(c.alpha0) + float(hits)
+        b = float(c.beta0) + float(attempts - hits)
+        mean = a / (a + b)
+        uncertainty = math.sqrt(max(0.0, mean * (1.0 - mean)) / (a + b + 1.0))
+        ucb = mean + float(c.ucb_weight) * uncertainty
+        return CellEstimate(key[0], key[1], int(hits), int(attempts), int(attempts - hits),
+                            mean, ucb, bool(int(attempts) >= int(c.reliable_min_attempts)))
+
+    def estimate(self, dx_px: float, dy_px: float) -> CellEstimate:
+        ix, iy = bucket_of(dx_px, dy_px, self.cfg)
+        return self.estimate_cell(ix, iy)
+
+    def cell(self, ix: int, iy: int) -> GridCell:
+        key = (int(ix), int(iy))
+        hits, attempts = self._cells.get(key, (0, 0))
+        return GridCell(key[0], key[1], int(hits), int(attempts))
+
+    def cells(self) -> tuple[GridCell, ...]:
+        return tuple(self.cell(ix, iy) for ix, iy in sorted(self._cells))
+
+    @property
+    def total_attempts(self) -> int:
+        return sum(int(v[1]) for v in self._cells.values())
+
+    @property
+    def total_hits(self) -> int:
+        return sum(int(v[0]) for v in self._cells.values())
+
+    # ------------------------------------------------------------------ 持久化
+    def to_document(self) -> dict[str, Any]:
+        c = self.cfg
+        return {
+            "version": GRID_VERSION,
+            "params": {"cell_width_px": float(c.cell_width_px), "cell_height_px": float(c.cell_height_px),
+                       "alpha0": float(c.alpha0), "beta0": float(c.beta0), "ucb_weight": float(c.ucb_weight),
+                       "reliable_min_attempts": int(c.reliable_min_attempts)},
+            "cells": [{"ix": ix, "iy": iy, "hits": int(v[0]), "attempts": int(v[1])}
+                      for (ix, iy), v in sorted(self._cells.items())],
+        }
+
+    def _load(self, path: Path) -> None:
+        try:
+            if not path.is_file():
+                return
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("version") != GRID_VERSION:
+                self.load_warnings.append(f"忽略不兼容的命中率网格文件：{path}")
+                return
+            params = raw.get("params", {})
+            # 格子尺寸是分桶语义的一部分：与当前配置不一致的旧表无法直接合并，忽略并提示重新积累。
+            if (abs(float(params.get("cell_width_px", -1)) - float(self.cfg.cell_width_px)) > 1e-9
+                    or abs(float(params.get("cell_height_px", -1)) - float(self.cfg.cell_height_px)) > 1e-9):
+                self.load_warnings.append(f"命中率网格格子尺寸与当前配置不一致，忽略旧表：{path}")
+                return
+            for item in raw.get("cells", ()):
+                ix, iy = int(item["ix"]), int(item["iy"])
+                hits, attempts = int(item["hits"]), int(item["attempts"])
+                if ix < 0 or hits < 0 or attempts < hits:
+                    continue
+                self._cells[(ix, iy)] = [hits, attempts]
+        except Exception as exc:  # 损坏文件不影响启动，只保留警告
+            self.load_warnings.append(f"读取命中率网格失败（{type(exc).__name__}: {exc}）：{path}")
+
+    def save(self) -> bool:
+        path = self.cfg.persist_path
+        if path is None:
+            return True
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(self.to_document(), ensure_ascii=False, indent=2, sort_keys=True)
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False,
+                                             prefix=path.name + ".", suffix=".tmp") as fh:
+                fh.write(payload)
+                fh.flush()
+                tmp = Path(fh.name)
+            tmp.replace(path)
+            self.last_save_error = None
+            return True
+        except Exception as exc:
+            self.last_save_error = f"{type(exc).__name__}: {exc}"
+            return False

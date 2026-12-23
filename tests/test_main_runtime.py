@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""main.run_live 的离线接线冒烟：真实 main 主循环 + 假抓屏/假模型/假锚点/假执行器/假学习器。
+"""main.run_live 离线接线：真实 main 主循环 + 假抓屏/模型/锚点/执行器，无真实屏幕/ONNX/SendInput。
 
-不抓真实屏幕、不加载真实 ONNX、不调用 SendInput、不读写 data/ 下的学习账本。
-只验证：navigator 的 Decision -> main 的 ATTACK(D)/持续靠近保持 -> 原执行器作业回收/急停收尾 全链路无异常。
+覆盖：Utility ATTACK 意图 -> 执行器 play_attack_async 在 D 前重新校验方向并回调 on_key_event -> 旧账本/探针不存在；
+命中后验低 -> MOVE_TO 持续方向保持；D 真实按下开启无 ID 新血条采样。全部用内存网格，不写 data/。
 """
 
 from __future__ import annotations
@@ -25,34 +25,27 @@ for _p in (ROOT, SCRIPTS):
 import main  # noqa: E402
 import vision_core as vc  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
+from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from navigator import WorldPos  # noqa: E402
 
 
 class _FakeFuture:
-    def __init__(self, executor: "FakeExecutor", cancel_event, keys: tuple[str, ...], timeline, kind: str) -> None:
-        self.executor = executor
-        self.cancel_event = cancel_event
-        self.keys = tuple(keys)
-        self.timeline = timeline
-        self.kind = kind
-        self._done = kind != "hold"
-        self.cancelled = False
+    def __init__(self, *, done=True, error=None, cancelled=False) -> None:
+        self._done = done
+        self._error = error
+        self.cancelled = cancelled
 
     def done(self) -> bool:
-        if not self._done and self.cancel_event is not None and self.cancel_event.is_set():
-            self._done = True
-            self.cancelled = True
-            self.executor._release(self.keys)
         return self._done
 
     def result(self):
-        if self.cancelled:
-            raise ke.PlaybackCancelledError("fake cancelled")
+        if self._error is not None:
+            raise self._error
         return types.SimpleNamespace(completed=True, events=())
 
 
 class FakeExecutor:
-    """假执行器：D 出招/短时间线立即完成；长保持(MOVE/CLIMB_*)挂起到 cancel_event 置位，并模拟松键。"""
+    """假执行器：导航长保持由 cancel_event 结束；ATTACK 同步调用 resolver 两次模拟初始瞄准+D前最终复核。"""
     last: "FakeExecutor | None" = None
 
     def __init__(self, on_event=None, target_hwnd=None, **kwargs) -> None:
@@ -62,6 +55,8 @@ class FakeExecutor:
         self.last_release_errors: tuple[str, ...] = ()
         self.started: list[tuple[str, tuple[str, ...], float]] = []
         self.d_down_events: list[ke.ExecutedKeyEvent] = []
+        self.resolved_directions: list[str] = []
+        self.on_resolve = None            # 可选测试钩子(第几次调用, 默认方向)->方向
         self.closed = False
         FakeExecutor.last = self
 
@@ -69,25 +64,39 @@ class FakeExecutor:
     def held_keys(self) -> tuple[str, ...]:
         return tuple(sorted(self._held))
 
-    def _release(self, keys) -> None:
-        for k in tuple(keys):
-            self._held.discard(k)
-
     def play_async(self, timeline, *, cancel_event=None):
         keys = tuple(dict.fromkeys(str(h.key) for h in timeline.holds))
         max_end = max(float(h.end) for h in timeline.holds) if timeline.holds else 0.0
-        has_d = any(str(h.key).lower() == "d" for h in timeline.holds)
-        kind = "finite" if (has_d or max_end <= 0.6) else "hold"
-        self.started.append((kind, keys, max_end))
-        if kind == "hold":
-            self._held.update(keys)
-        elif has_d:
-            # D 出招：真实时间线里 d 在 turn lead 后按下；这里立即回调 on_event（main 的探针绑定逻辑与真实一致）。
-            ev = ke.ExecutedKeyEvent(key="d", down=True, scheduled_offset_sec=0.07, actual_offset_sec=0.07, lag_ms=0.0, tag="attack")
-            self.d_down_events.append(ev)
-            if self.on_event is not None:
-                self.on_event(ev)
-        return _FakeFuture(self, cancel_event, keys, timeline, kind)
+        self.started.append(("hold", keys, max_end))
+        self._held.update(keys)
+        fut = _FakeFuture(done=False)
+
+        def _done():
+            if not fut._done and cancel_event is not None and cancel_event.is_set():
+                fut._done = True
+                fut.cancelled = True
+                for k in keys:
+                    self._held.discard(k)
+            return fut._done
+        fut.done = _done      # type: ignore[method-assign]
+        fut.result = lambda: (_ for _ in ()).throw(ke.PlaybackCancelledError("fake cancelled")) if fut.cancelled else types.SimpleNamespace(completed=True, events=())  # type: ignore[method-assign]
+        return fut
+
+    def play_attack_async(self, *, attack_key, resolve_direction, turn_lead_sec, pulse_sec, follow_sec, cancel_event=None):
+        d1 = resolve_direction()
+        if d1 is None:
+            return _FakeFuture(error=ke.PlaybackCancelledError("no live target"), cancelled=True)
+        d2 = resolve_direction()
+        if d2 is None:
+            return _FakeFuture(error=ke.PlaybackCancelledError("target lost before D"), cancelled=True)
+        self.resolved_directions.extend([str(d1), str(d2)])
+        self.started.append(("attack", (attack_key,), pulse_sec))
+        ev = ke.ExecutedKeyEvent(key=attack_key, down=True, scheduled_offset_sec=turn_lead_sec,
+                                 actual_offset_sec=turn_lead_sec, lag_ms=0.0, tag="attack")
+        self.d_down_events.append(ev)
+        if self.on_event is not None:
+            self.on_event(ev)
+        return _FakeFuture()
 
     def close(self, wait: bool = True) -> None:
         self.closed = True
@@ -100,7 +109,7 @@ class FakeModel:
 
     def detect(self, frame):
         self.frames += 1
-        # 同层、圈内、已 observed 的稳定怪物框（屏幕中心 dx=+60, 底边 y2=feet=456）
+        # 当前帧无 ID 原始检测框：相对锚点(683,434)脚底偏移 dx=+60, dy=0，脚底456
         return [vc.Detection("monster", 0.92, 713.0, 396.0, 773.0, 456.0)]
 
 
@@ -133,7 +142,7 @@ class FakeCapturer:
 
     def grab(self):
         self.frames += 1
-        time.sleep(0.022)            # 让真实 tracker 累计 >=4帧且存续 >=0.20s；不抓任何真实画面
+        time.sleep(0.022)
         return types.SimpleNamespace(shape=(768, 1366, 3), ndim=3)
 
     def close(self) -> None:
@@ -149,63 +158,9 @@ class FakeWorldProvider:
         return WorldPos(25.5, 127.5, "minimap_yellow_dot")
 
 
-class FakeRangeLearner:
-    """不读写 data/ 的学习器替身；只实现 main 调用的接口。"""
-    last: "FakeRangeLearner | None" = None
-
-    def __init__(self, cfg=None, learning_enabled=True) -> None:
-        self.cfg = types.SimpleNamespace(
-            persist_path="<memory-only-test-ledger>", min_hits_for_range=3, active_probe_enabled=True,
-            probe_growth_factor=1.25, probe_min_step_px=20.0, probe_tolerance_px=24.0, probe_confirm_misses=2,
-            explore_probability=0.35, explore_band_upper_factor=1.30, converge_stable_hits=40,
-        )
-        self.load_warnings: list[str] = []
-        self.last_save_error = None
-        self.attack_decisions: list[tuple[str, float, float]] = []
-        self.exploratory_fired = 0
-        self.reach_x = float(getattr(FakeRangeLearner, "reach_x", 200.0))
-        FakeRangeLearner.last = self
-
-    def _estimate(self):
-        rx = self.reach_x
-        return types.SimpleNamespace(
-            status="locked", ready=True, locked=True, reach_x=rx, reach_y_up=None, reach_y_down=None,
-            p90_x=rx, p90_y_up=0.0, p90_y_down=0.0, recent_hits=10, x_samples=10, up_samples=0, down_samples=0,
-            total_hits=10, total_misses=2, miss_rate=0.1, explore_attempts=2, explore_hits=1, explore_misses=1,
-            explore_miss_rate=0.5, stable_hits=40, stable_hits_required=40, stable_px_threshold=3.0,
-            probe_enabled=True, probe_low_px=rx, probe_high_px=None, probe_planned_px=None, probe_done=True,
-            probe_attempts=3, probe_hits=2, probe_misses=1, max_cast_x=rx, gate_y_up=None, gate_y_down=None,
-        )
-
-    def get_estimate(self, skill):
-        return self._estimate()
-
-    def decide_attack(self, skill, abs_dx, dy, now=0.0):
-        self.attack_decisions.append((skill, float(abs_dx), float(dy)))
-        attack = bool(self.reach_x > 0.0 and abs_dx <= self.reach_x)
-        mode = "locked" if attack else "approach"
-        return types.SimpleNamespace(attack=attack, exploratory=False, probe=False, mode=mode, reason=mode, estimate=self._estimate())
-
-    def note_exploratory_fired(self, skill, now, **kw):
-        self.exploratory_fired += 1
-
-    def record_confirmed_hit(self, *a, **kw):
-        raise AssertionError("本冒烟不产生命中证据")
-
-    def record_miss(self, *a, **kw):
-        raise AssertionError("本冒烟不应到 MISS 截止")
-
-
-class FakeHitDetector:
-    def detect(self, frame, views, other_player_count=0, player_center=None, max_attack_distance_px=None):
-        return types.SimpleNamespace(searched_tracks=tuple(int(v.track_id) for v in views), hp_bars=())
-
-
 class MainRuntimeWiringTests(unittest.TestCase):
-    def _run(self, *, reach_x: float, max_loops: int = 16, map_path="__default_explicit__", extra_patches=()):
-        FakeRangeLearner.reach_x = reach_x
+    def _run(self, *, grid: HitRateGrid, max_loops: int = 12, map_path="__default_explicit__", extra_patches=()):
         FakeExecutor.last = None
-        FakeRangeLearner.last = None
         loops = {"n": 0}
 
         def emergency_poll():
@@ -217,11 +172,11 @@ class MainRuntimeWiringTests(unittest.TestCase):
             mock.patch.object(main.vc, "YoloOnnxModel", FakeModel),
             mock.patch.object(main, "PlayerPixelAnchor", FakeAnchor),
             mock.patch.object(main, "ScreenCapturer", FakeCapturer),
-            mock.patch.object(main, "_find_game_window_exact", lambda _title: 12345),   # 不依赖真实游戏窗口
+            mock.patch.object(main, "_find_game_window_exact", lambda _title: 12345),
             mock.patch.object(main, "MinimapYellowDotProvider", FakeWorldProvider),
-            mock.patch.object(main, "AttackRangeLearner", FakeRangeLearner),
-            mock.patch.object(main, "RangeLearnConfig", lambda *a, **k: None),
-            mock.patch.object(main, "HitFeedbackDetector", FakeHitDetector),
+            mock.patch.object(main, "HitRateConfig", lambda: HitRateConfig(persist_path=None)),
+            mock.patch.object(main, "HitRateGrid", lambda cfg: grid),
+            mock.patch.object(main, "detect_hp_bars", lambda frame, boxes: ()),
             mock.patch.object(main.ke, "KeyboardTimelineExecutor", FakeExecutor),
             mock.patch.object(main.ke, "_DefaultEmergencyPoll", lambda: emergency_poll),
             mock.patch.object(main.ke, "game_is_foreground", lambda *a, **k: True),
@@ -233,54 +188,95 @@ class MainRuntimeWiringTests(unittest.TestCase):
                 stack.enter_context(p)
             with contextlib.redirect_stdout(buf):
                 rc = main.run_live(map_path=explicit)
-        return rc, buf.getvalue(), FakeExecutor.last, FakeRangeLearner.last, loops["n"]
+        return rc, buf.getvalue(), FakeExecutor.last, loops["n"]
 
-    def test_in_range_monster_triggers_only_skill_d_and_clean_shutdown(self):
-        rc, log, ex, learner, loops = self._run(reach_x=200.0, max_loops=18)
+    def test_in_range_monster_triggers_only_skill_d_with_fresh_direction_and_clean_shutdown(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        rc, log, ex, loops = self._run(grid=grid, max_loops=10)
         self.assertEqual(rc, 0)
-        self.assertIn("STATE PATROL -> FIGHT_ON_PLATFORM", log)
-        self.assertIn("ACTION ATTACK(D) #", log)
-        self.assertEqual(len(ex.d_down_events), 1)                       # 唯一自动技能 D；没有 A/普通攻击
+        self.assertIn("[nav] DECISION ATTACK platform=__temp__ dir=right", log)
+        self.assertIn("ACTION ATTACK(D) platform=__temp__ hint=right", log)
+        self.assertEqual(ex.resolved_directions, ["right", "right"])
+        self.assertEqual(len(ex.d_down_events), 1)
         self.assertTrue(all(ev.key == "d" for ev in ex.d_down_events))
-        self.assertTrue(any(k == "finite" and "d" in keys for k, keys, _ in ex.started))
-        self.assertEqual(learner.attack_decisions[-1][0], "skill_d")
+        self.assertTrue(any(k == "attack" and keys == ("d",) for k, keys, _ in ex.started))
         self.assertEqual({ev.key for ev in ex.d_down_events}, {"d"})
         self.assertTrue(ex.closed)
         self.assertEqual(ex.held_keys, ())
+        # 临时平台可临时出招，但绝不能写命中率网格/生成学习样本
+        self.assertIn("[sample] DISCARD bucket=- target_platform=__temp__ dir=right reason=temp_platform_not_learnable", log)
+        self.assertNotIn("[sample] START", log)
+        self.assertEqual(grid.total_attempts, 0)
+        self.assertIn("采样HIT=0 有效未命中=0 丢弃=1", log)
         self.assertIn("残留按键=()", log)
         self.assertIn("实际按D次数=1", log)
         self.assertIn("退出码=0", log)
-        self.assertLess(loops, 25)
+        self.assertNotIn("ATTACK_CANCELLED", log)
 
-    def test_out_of_range_target_holds_direction_via_executor_then_emergency_releases(self):
-        rc, log, ex, learner, loops = self._run(reach_x=0.0, max_loops=18)
+    def test_low_posterior_target_holds_direction_via_executor_then_emergency_releases(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        for _ in range(3):
+            grid.record(60.0, 0.0, hit=False)          # 该格后验均值 0.2 < 0.5 -> MOVE_TO
+        rc, log, ex, loops = self._run(grid=grid, max_loops=10)
         self.assertEqual(rc, 0)
-        self.assertIn("STATE PATROL -> FIGHT_ON_PLATFORM", log)
-        self.assertIn("[keys] START kind=MOVE keys=right", log)
-        # 怪物确认前 PATROL 已先向右扫（token1）；确认后切 FIGHT_ON_PLATFORM，旧的松键取消，approach 重新起一条持续保持（token2）。
-        # 之后同一方向多帧不再逐帧重发：整段 ~18 帧只有这两条 START。
-        self.assertEqual(log.count("[keys] START kind=MOVE keys=right"), 2, log)
-        self.assertIn("STATE PATROL -> FIGHT_ON_PLATFORM reason=monster_reachable_on_platform", log)
-        self.assertIn("TARGET #", log)
-        self.assertIn("route=same_platform", log)
-        self.assertIn("END kind=MOVE keys=right token=1 reason=cancelled", log)
-        self.assertIn("START kind=MOVE keys=right token=2", log)
-        self.assertEqual(len([1 for k, keys, _ in ex.started if k == "hold" and "right" in keys]), 2)
-        self.assertEqual(ex.d_down_events, [], "未进射程绝不出招")
-        self.assertTrue(all(skill == "skill_d" for skill, _dx, _dy in learner.attack_decisions))
-        # 急停/退出路径：main finally 先置 cancel 再 close；执行器（真实实现会有限重试松键）无残留
+        self.assertIn("[nav] DECISION MOVE_TO platform=__temp__ dir=right", log)
+        self.assertEqual(log.count("[keys] START kind=MOVE keys=right"), 1)
+        self.assertTrue(any(k == "hold" and keys == ("right",) for k, keys, _ in ex.started))
+        self.assertEqual(ex.d_down_events, [], "后验命中率低时不 ATTACK，只保持方向靠近")
         self.assertTrue(ex.closed)
         self.assertEqual(ex.held_keys, ())
         self.assertIn("残留按键=()", log)
         self.assertIn("实际按D次数=0", log)
         self.assertIn("退出码=0", log)
-        self.assertNotIn("forced", log.lower())
 
+    def test_new_hp_bar_after_real_d_down_records_hit_in_bucketed_grid_without_track_id(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        state = {"pressed": False}
+
+        def fake_bars(frame, boxes):
+            if not state["pressed"]:
+                return ()
+            # D按下后目标附近出现新血条（只是像素框，无 track_id）
+            return (types.SimpleNamespace(x=723, y=384, width=40, height=8),)
+
+        orig_init = FakeExecutor.__init__
+
+        def hooked_init(self, on_event=None, target_hwnd=None, **kw):
+            orig_init(self, on_event=on_event, target_hwnd=target_hwnd, **kw)
+            orig_cb = self.on_event
+
+            def wrap(ev):
+                state["pressed"] = True
+                if orig_cb is not None:
+                    orig_cb(ev)
+            self.on_event = wrap
+            hooked_init.wrapped = self
+
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            map_file = Path(td) / "test_p0.json"
+            map_file.write_text(json.dumps({
+                "map_name": "test_p0", "coord_space": "minimap",
+                "platforms": [{"id": "p0", "x1": 0.0, "x2": 200.0, "y": 127.5,
+                               "points": [[0.0, 127.5], [200.0, 127.5]]}],
+                "ropes": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            rc, log, ex, loops = self._run(grid=grid, max_loops=40, map_path=map_file,
+                                           extra_patches=[mock.patch.object(FakeExecutor, "__init__", hooked_init),
+                                                          mock.patch.object(main, "detect_hp_bars", fake_bars)])
+        self.assertEqual(rc, 0)
+        self.assertIn("[nav] DECISION ATTACK platform=p0", log)
+        self.assertIn("[sample] START bucket=(3, 0) target_platform=p0", log)
+        self.assertIn("[learn] HIT bucket=(3, 0)", log)
+        self.assertNotIn("temp_platform_not_learnable", log)
+        self.assertEqual((grid.total_hits, grid.total_attempts), (1, 1))
+        cell = grid.cell(3, 0)
+        self.assertEqual((cell.hits, cell.attempts), (1, 1))
 
     def test_default_main_ocrs_minimap_name_and_loads_matching_map_without_timestamp(self):
         import json
         import tempfile
-        from pathlib import Path
 
         class FakeNameReader:
             calls = 0
@@ -292,6 +288,7 @@ class MainRuntimeWiringTests(unittest.TestCase):
                 FakeNameReader.calls += 1
                 return "测试地图1"
 
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
         with tempfile.TemporaryDirectory() as td:
             maps = Path(td) / "maps"
             maps.mkdir()
@@ -300,9 +297,8 @@ class MainRuntimeWiringTests(unittest.TestCase):
                 "platforms": [{"id": "p0", "x1": 0.0, "x2": 400.0, "y": 127.5, "points": [[0.0, 127.5], [400.0, 127.5]]}],
                 "ropes": [],
             }, ensure_ascii=False), encoding="utf-8")
-            boot = types.SimpleNamespace(DATA_DIR=Path(td))
-            rc, log, ex, _learner, _loops = self._run(
-                reach_x=50.0, max_loops=18, map_path=None,
+            rc, log, ex, _loops = self._run(
+                grid=grid, max_loops=12, map_path=None,
                 extra_patches=[mock.patch.object(main, "MinimapNameReader", FakeNameReader), mock.patch.object(main.cfg, "DATA_DIR", Path(td))],
             )
         self.assertEqual(rc, 0)
@@ -310,8 +306,6 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertIn("小地图地图名=「测试地图1」", log)
         self.assertIn("测试地图1.json", log)
         self.assertIn("地图：1 个平台 / 0 根粗绳", log)
-        self.assertIn("STATE PATROL -> FIGHT_ON_PLATFORM", log)
-        self.assertNotIn("正在识别小地图地图名", log)
         self.assertEqual(ex.held_keys, ())
 
 

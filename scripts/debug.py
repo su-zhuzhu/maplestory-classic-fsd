@@ -1,44 +1,26 @@
 # -*- coding: utf-8 -*-
-"""scripts/debug.py —— 人工审核只读预览 + 被动地图录制（不发送任何按键/鼠标、不写学习账本）
+"""scripts/debug.py —— 人工审核只读预览 + 被动地图录制（不发键/不写学习网格）。
 
-除人工审核叠加层外，debug 默认还复用 record_map 的录制格式被动记录行走地图数据：只读旁听 left/right/up/down/
-space(记作 jump) 按键 + 名字牌锚点 + 小地图黄点 + rope 框，逐帧追加到 data/recordings/<地图名>.jsonl。
-规则与主动 record_map 一致：同地图文件有则追加、无则新建，不覆盖既有录制；追加段时间戳自动接在已有最大 t 之后。
-只读键盘钩子要与提权游戏同权限，因此默认录制开启且当前非管理员时，会像 record_map/main 一样请求 UAC 提权重启。
-只需看叠加层、不想录制也不想提权时传 --no-record。
-
-透明置顶叠加层直接浮在游戏客户区上，只保留人工审核需要的图形信息：
-  * monster 默认细红框；FIGHT_ON_PLATFORM 的锁定目标按意图改画粗绿框（ATTACK(D)）或粗黄框（APPROACH）；
-    三种线宽在 config.py 的 DEBUG_*_THICKNESS 配置；rope 细黄框（原始模型输出，置信度两位小数）；
-  * 玩家亮粉色固定框：名字牌像素锚点；认不出且超过 stale_sec 不画；
-  * 方向箭头：FIGHT_ON_PLATFORM 按 fight.direction、PATROL 按 Navigator 当前朝向，在角色框左侧画 ← 或右侧画 →；
-  * TRANSITION 动作位置箭头（亮橙色）：JUMP_UP 在计划起跳阈值点画水平跳跃方向箭头；DROP_DOWN 在重叠
-    下跳点从当前平台向下跨到目标平台落点；CLIMB_UP / CLIMB_DOWN 在 Navigator 匹配的绳子上画 ↑ / ↓；
-  * 注意力框不再绘制任何画面效果：不铺框外灰遮罩、不画框内透明区域、也不画亮青边界线；它只作为 Navigator 内部
-    的固定单档选怪范围存在（多档注意力已废除，半径等仍打印在终端日志里）；
-  * 画面内可见的平台在可见部分中点画黑底白字实心标签 `PLATFORM ID #<id>`（p3 显示为 #3）；
-  * 人工审查用洋红 HIT #id / 血条：只读 HitFeedbackDetector 证据轮询缓存，不代表 main 的 HIT/MISS 记账。
-
-顶部不再绘制任何调试 HUD；状态/阶段/意图/命令/锁定目标等非人工审核数据只打印到终端日志（决策变化时即时打印，
-另有原有的每秒状态汇总）。算法参数与 main.py 保持一致（NavigatorConfig / HumanlikeConfig / 只读学习器快照），
-debug 仍然只预演决策，不执行 command、不写学习账本。
-
-运行（无参数，默认预览+被动录制）： .venv\\Scripts\\python.exe scripts/debug.py
-只预览不录地图（也不提权）：       .venv\\Scripts\\python.exe scripts/debug.py --no-record
-运行（存档）：                     .venv\\Scripts\\python.exe scripts/debug.py --snapshot
-  叠加层本身被系统排除在截屏/录屏之外；--snapshot 让 debug.py 每 5 秒把「原始游戏帧 + 当前绘制结果」
-  直接合成为带框 PNG 存到项目根 tmp/ 目录，不经过系统截屏 API，只增写盘、不影响推理与叠加层输入。
-游戏不在前台自动隐藏暂停，回前台恢复；Ctrl+C 结束。默认自动 OCR 小地图地图名并加载 data/maps/<地图名>.json。
+只读复用生产感知与新的无 ID Utility 决策：
+  * 抓帧 -> v2 ONNX(monster/rope) -> 名字牌锚点/小地图黄点 -> 当前帧无 ID 怪框 -> Navigator.update 只读预演；
+  * 透明叠加层只画：怪物细红框（框上方标出该怪在最近预览拍单列表里的 Utility `score=...`）、绳细黄框、玩家粉色锚点框、
+    检测到的原始血条框（洋红，无 track_id/HIT 标签）、当前预览决策的行动提示，以及画面内可见平台在可见部分水平中点处的
+    黑底白字小标签 `PLATFORM ID #<id>`（p3 显示为 #3，随地图/玩家位置移动）；不再有攻击距离框或顶部信息框/HUD；
+  * 行动提示严格跟随预览决策的实际胜者（不是简单取原始最高分），且两者互斥：
+      - ATTACK：只给实际目标怪加粗亮绿框并标 `ATTACK NOW  score=...`，表示当下去打；不画寻怪路线；
+      - MOVE / TRANSITION 且胜者是有世界坐标的高分怪：只画“我脚下 -> 该怪脚下”的路线，表示去寻这只怪；无攻击提示；
+      - PATROL 或探索空平台（patrol_platform）：既不到怪路线，也不显示攻击提示。
+    路线同/异平台地面步行青色沿坡面曲线，JUMP_UP 橙色示意弧、DROP_DOWN 紫红映射线、CLIMB_UP/DOWN 绿色沿绳竖线；
+    异平台来自与执行层同一 TravelPlanner.plan（含失败封锁），仅 debug 示意，不参与决策/执行/学习。
+  * 终端在决策变化时打印 intent/target_platform_id/direction/score；不再有注意力框、旧三状态、旧学习器/命中归因；
+  * 默认复用 record_map 被动录制行走地图（只读旁听按键，--no-record 关闭且不提权）；--snapshot 定期存合成 PNG 到 tmp/。
+游戏不在前台自动隐藏暂停；Ctrl+C 结束。
 """
-
 from __future__ import annotations
 
 import argparse
-import ctypes
-from ctypes import wintypes
-from pathlib import Path
 import math
-import random
+from pathlib import Path
 import sys
 import time
 
@@ -47,7 +29,6 @@ import numpy as np
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = Path(__file__).resolve().parent
-MODELS_DIR = ROOT_DIR / "models"
 for _p in (ROOT_DIR, SCRIPTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -60,78 +41,118 @@ from vision_core import (  # noqa: E402,F401
     MODEL_PATH, INFER_ROI, MONSTER_CONF_THRESHOLD, ROPE_CONF_THRESHOLD,
     NMS_IOU_THRESHOLD, MAX_DETECTIONS, Detection, YoloOnnxModel,
 )
-from hit_feedback import HitFeedbackDetector  # noqa: E402
-from reactive_combat import MonsterTrackTracker, ReactiveConfig  # noqa: E402  仅用于本地只读ID/命中证据预览
-from attack_range_learner import AttackRangeLearner, RangeLearnConfig  # noqa: E402
+from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
+from hp_bar_sampling import SampleBox  # noqa: E402
+from hit_feedback import detect_hp_bars  # noqa: E402
 from humanlike_control import HumanlikeConfig  # noqa: E402
 from navigator import (  # noqa: E402
-    Navigator, NavigatorConfig, Observation, MapData, load_map, MinimapYellowDotProvider,
-    FIGHT_ON_PLATFORM, PATROL, TRANSITION,
-    JUMP_UP, DROP_DOWN, CLIMB_UP, CLIMB_DOWN,
+    INTENT_ATTACK, Navigator, NavigatorConfig, Observation, MapData, load_map, MinimapYellowDotProvider,
+    RoutePreview, build_route_preview, chosen_monster_item,
 )
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
-from logger import (  # noqa: E402
-    ANSI_RESET, PARAM_COLORS, colorize_event_params, colors_enabled,
-    enable_console_ansi, get_logger, log_kv, paint_param,
-)
+from logger import enable_console_ansi, get_logger  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
 from elevation import relaunch_elevated  # noqa: E402
 from record_map import KeyState, MapRecordingWriter, ropes_from_detections  # noqa: E402
 
-
-# =============================================================================
-# 1. 颜色、线宽与绘制常量（叠加层 BGRA；未预乘）
-# =============================================================================
-FONT_FACE = cv2.FONT_HERSHEY_SIMPLEX
-FONT_SCALE = 0.5
-FONT_THICKNESS = 1
-CONF_DECIMALS = 2
-TEXT_OUTLINE_BGRA = (0, 0, 0, 235)
-PRINT_ORDER = ("monster", "rope")
-
+SNAPSHOT_DIR = ROOT_DIR / "tmp"
+SNAPSHOT_INTERVAL_SEC = 5.0
 PLAYER_ANCHOR_VALID_SOURCES = ("nameplate", "last_pixel")
+FONT_FACE = cv2.FONT_HERSHEY_SIMPLEX
+TEXT_OUTLINE_BGRA = (0, 0, 0, 235)
+log = get_logger("debug")
 
-# ---- 模型框：怪物细红 / 锁定目标按意图粗绿或粗黄；绳子保持细黄 ----
-def _cfg_box_thickness(name: str) -> int:
+
+def _cfg_thickness(name: str) -> int:
     value = int(getattr(cfg, name))
     if value < 1:
         raise ValueError(f"config.{name} 必须是 >=1 的整数线宽，实际 {value!r}")
     return value
 
 
-MONSTER_THIN_COLOR_BGRA = (0, 0, 255, 255)       # 纯红 RGB(255,0,0)
-TARGET_ATTACK_COLOR_BGRA = (0, 255, 0, 255)      # 纯绿 RGB(0,255,0)
-TARGET_APPROACH_COLOR_BGRA = (0, 255, 255, 255)  # 纯黄 RGB(255,255,0)
-ROPE_COLOR_BGRA = (0, 255, 255, 255)             # 纯黄（与接近目标同色，但线更细、框是绳）
-MONSTER_THIN_THICKNESS = _cfg_box_thickness("DEBUG_MONSTER_THIN_THICKNESS")
-TARGET_ATTACK_THICKNESS = _cfg_box_thickness("DEBUG_TARGET_ATTACK_THICKNESS")
-TARGET_APPROACH_THICKNESS = _cfg_box_thickness("DEBUG_TARGET_APPROACH_THICKNESS")
+MONSTER_THIN_THICKNESS = _cfg_thickness("DEBUG_MONSTER_THIN_THICKNESS")
 ROPE_BOX_THICKNESS = int(cfg.DRAW_BOX_THICKNESS)
-
-# ---- 玩家粉框 ----
 PLAYER_BOX_WIDTH = 60
 PLAYER_BOX_HEIGHT = 96
-PLAYER_BOX_COLOR_BGRA = (180, 105, 255, 255)   # 亮粉 RGB(255,105,180)
 PLAYER_BOX_THICKNESS = int(cfg.DRAW_BOX_THICKNESS)
 
-# ---- 文本底板（HIT #id 等小标签用） ----
-# 注意力框不在画面上绘制任何内容：无框外灰遮罩、无框内透明遮罩、无亮青边界线。
-PANEL_BG_BGR = (34, 24, 16)
+MONSTER_COLOR = (0, 0, 255, 255)       # BGRA 纯红
+ROPE_COLOR = (0, 255, 255, 255)        # 纯黄
+BAR_COLOR = (255, 0, 255, 235)         # 洋红：仅表示原始血条像素框
+PLAYER_COLOR = (180, 105, 255, 255)    # 亮粉
+TEXT_COLOR = (255, 255, 255, 255)
+MONSTER_SCORE_COLOR = (120, 255, 255, 255)   # 浅黄白：细红框上的 Utility score 标签
+ATTACK_HINT_COLOR = (0, 255, 0, 255)        # 纯亮绿：当前预览决策希望当下去攻击的实际目标怪
+ATTACK_HINT_THICKNESS = 4                    # 明显粗于普通怪物细红框，避免被当成 track_id 锁定框
+SCORE_MATCH_TOL_PX = 80.0                    # 决策拍之间目标移动时，最近得分项匹配到当前怪框脚底的最大屏幕偏差(px)
 
-# ---- 箭头：FIGHT/PATROL 角色方向箭头白色，TRANSITION 动作位置箭头亮橙色 ----
-ARROW_OUTLINE_BGRA = (0, 0, 0, 255)
-DIRECTION_ARROW_COLOR_BGRA = (255, 255, 255, 255)
-TRANSITION_ARROW_COLOR_BGRA = (0, 165, 255, 255)   # 亮橙 RGB(255,165,0)
-DIRECTION_ARROW_LENGTH_PX = 42.0
-DIRECTION_ARROW_GAP_PX = 12.0                      # 箭头尾端离玩家粉框边界的间隙
-TRANSITION_ARROW_LENGTH_PX = 46.0
-ARROW_SHAFT_HALF_PX = 3.0
-ARROW_HEAD_HALF_PX = 9.5
-ARROW_HEAD_LEN_PX = 15.0
-JUMP_ARROW_LIFT_PX = 26.0                          # JUMP_UP 水平箭头浮在起跳点上方，避免压住地面
-DROP_ARROW_SURFACE_GAP_PX = 3.0                    # DROP_DOWN 箭头两端离上下平台表面的小间隙
 
-# ---- 平台 ID 标签：黑底白字实心矩形 ----
+def _monster_score_map(detections, score_items, anchor, world, nav_cfg: NavigatorConfig) -> dict[int, float]:
+    """把最近决策拍的原始单列表 monster ScoreItem 匹配到当前帧细红框，返回 {detections下标: score}。
+
+    没有 track_id：按“得分项记录的目标世界脚底 -> 当前 anchor/world 投影到屏幕脚底”与当前怪框脚底最近且唯一匹配；
+    决策拍当帧偏差为 0；拍间目标轻微移动在容差内仍跟随；新出现/离开的框没有可靠得分项就不标，等下一决策拍刷新。
+    """
+    if anchor is None or world is None or not detections:
+        return {}
+    try:
+        float(anchor[0]); float(anchor[1]); float(world.x); float(world.y)
+    except (TypeError, ValueError, IndexError, AttributeError):
+        return {}
+    items = []
+    for it in score_items or ():
+        if getattr(it, "kind", None) != "monster" or not math.isfinite(float(getattr(it, "score", float("nan")))):
+            continue
+        if getattr(it, "target_world_x", None) is None or getattr(it, "target_world_y", None) is None:
+            continue
+        try:
+            sx, sy = _world_to_screen(float(it.target_world_x), float(it.target_world_y), anchor, world, nav_cfg)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(sx) and math.isfinite(sy):
+            items.append((sx, sy, float(it.score)))
+    if not items:
+        return {}
+    pairs = []
+    for idx, det in enumerate(detections):
+        if str(getattr(det, "cls_name", "")) != "monster":
+            continue
+        try:
+            fx = (float(det.x1) + float(det.x2)) / 2.0
+            fy = float(det.y2)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        for j, (sx, sy, score) in enumerate(items):
+            dist = math.hypot(sx - fx, sy - fy)
+            if dist <= float(SCORE_MATCH_TOL_PX) + 1e-9:
+                pairs.append((dist, idx, j, score))
+    # 全局最近优先、一框一项/一项一框，避免两只怪相近时重复贴同一个分数。
+    pairs.sort(key=lambda p: (p[0], p[1], p[2]))
+    used_boxes: set[int] = set()
+    used_items: set[int] = set()
+    out: dict[int, float] = {}
+    for _dist, idx, j, score in pairs:
+        if idx in used_boxes or j in used_items:
+            continue
+        used_boxes.add(idx)
+        used_items.add(j)
+        out[idx] = score
+    return out
+# 路线示意色（BGRA）：步行/上跳/下跳/爬绳与检测框颜色区分
+ROUTE_WALK_COLOR = (255, 255, 0, 255)      # 亮青：沿平台坡面的步行段
+ROUTE_JUMP_COLOR = (0, 165, 255, 255)      # 亮橙：JUMP_UP 示意弧
+ROUTE_DROP_COLOR = (255, 0, 160, 255)      # 紫红：DROP_DOWN 下落示意
+ROUTE_CLIMB_COLOR = (0, 255, 0, 255)       # 亮绿：CLIMB_UP / CLIMB_DOWN 沿绳竖线
+ROUTE_COLORS = {
+    "WALK": ROUTE_WALK_COLOR,
+    "JUMP_UP": ROUTE_JUMP_COLOR,
+    "DROP_DOWN": ROUTE_DROP_COLOR,
+    "CLIMB_UP": ROUTE_CLIMB_COLOR,
+    "CLIMB_DOWN": ROUTE_CLIMB_COLOR,
+}
+# 平台 ID 标签：黑底白字实心小矩形（贴在世界坐标投影处，不是顶部 HUD 信息框）
 PLATFORM_LABEL_BG_BGR = (0, 0, 0)
 PLATFORM_LABEL_TEXT_BGR = (255, 255, 255)
 PLATFORM_LABEL_FONT_SCALE = 0.48
@@ -139,23 +160,9 @@ PLATFORM_LABEL_FONT_THICKNESS = 1
 PLATFORM_LABEL_PAD_X = 5
 PLATFORM_LABEL_PAD_Y = 3
 
-# ---- 只读受击证据（人工复核） ----
-HIT_TAG_COLOR_BGR = (255, 0, 255)
-HIT_BAR_COLOR_BGRA = (255, 0, 255, 235)
-DEBUG_HIT_MIN_SEARCH_RANGE_PX = 120.0
-DEBUG_HIT_MAX_TRACKS_PER_FRAME = 1
 
-SNAPSHOT_DIR = ROOT_DIR / "tmp"
-SNAPSHOT_INTERVAL_SEC = 5.0
-
-# 旧 debug.py 的顶部 HUD 已整体删除：这里不再有 HUD 面板、固定列或 why/bubble 行。
-
-
-# =============================================================================
-# 2. 文本底板 / 底板粘贴 / 矢量箭头 / 人工审核叠加层
-# =============================================================================
-def _make_text_panel(text: str, color_bgr, scale: float, thickness: int = FONT_THICKNESS,
-                     pad_x: int = 4, pad_y: int = 2, bg_bgr=PANEL_BG_BGR) -> np.ndarray:
+def _make_text_panel(text: str, color_bgr, scale: float, thickness: int = 1,
+                     pad_x: int = 4, pad_y: int = 2, bg_bgr=(34, 24, 16)) -> np.ndarray:
     (tw, th), baseline = cv2.getTextSize(text, FONT_FACE, scale, thickness)
     panel = np.full((th + baseline + pad_y * 2, tw + pad_x * 2, 3), bg_bgr, dtype=np.uint8)
     cv2.putText(panel, text, (pad_x, pad_y + th), FONT_FACE, scale, color_bgr, thickness, cv2.LINE_AA)
@@ -173,69 +180,13 @@ def _paste_opaque_panel(layer: np.ndarray, panel_bgr: np.ndarray, x: int, y: int
     layer[y:y + ph, x:x + pw, 3] = 255
 
 
-def _draw_arrow(layer: np.ndarray, start: tuple[float, float], end: tuple[float, float], color_bgra,
-                shaft_half_px: float = ARROW_SHAFT_HALF_PX,
-                head_half_px: float = ARROW_HEAD_HALF_PX,
-                head_len_px: float = ARROW_HEAD_LEN_PX) -> None:
-    """在 BGRA 图层上画实心矢量箭头（尾 start → 尖 end），黑色描边保证压在各种背景上都清楚。"""
-    sx, sy = float(start[0]), float(start[1])
-    ex, ey = float(end[0]), float(end[1])
-    if not all(math.isfinite(v) for v in (sx, sy, ex, ey)):
-        return
-    vx, vy = ex - sx, ey - sy
-    length = math.hypot(vx, vy)
-    if length < 2.0:
-        return
-    ux, uy = vx / length, vy / length
-    px, py = -uy, ux
-    head_len = min(float(head_len_px), length * 0.66)
-    head_half = min(float(head_half_px), max(2.0, length * 0.35))
-    shaft_half = min(float(shaft_half_px), head_half * 0.55)
-    hx, hy = ex - ux * head_len, ey - uy * head_len
-    pts = [
-        (sx + px * shaft_half, sy + py * shaft_half),
-        (hx + px * shaft_half, hy + py * shaft_half),
-        (hx + px * head_half, hy + py * head_half),
-        (ex, ey),
-        (hx - px * head_half, hy - py * head_half),
-        (hx - px * shaft_half, hy - py * shaft_half),
-        (sx - px * shaft_half, sy - py * shaft_half),
-    ]
-    poly = np.array([[int(round(x)), int(round(y))] for x, y in pts], dtype=np.int32).reshape((-1, 1, 2))
-    cv2.fillPoly(layer, [poly], color_bgra, lineType=cv2.LINE_AA)
-    cv2.polylines(layer, [poly], True, ARROW_OUTLINE_BGRA, 1, lineType=cv2.LINE_AA)
-
-
-def _draw_direction_arrow(layer: np.ndarray, player_center: tuple[float, float], direction) -> None:
-    """在角色粉框左边画 ← 或右边画 →。direction 是目标/行进朝向（right=右侧，left=左侧）。"""
-    try:
-        pcx, pcy = float(player_center[0]), float(player_center[1])
-    except (TypeError, ValueError, IndexError):
-        return
-    if not (math.isfinite(pcx) and math.isfinite(pcy)):
-        return
-    d = str(direction or "").strip().lower()
-    half_w = PLAYER_BOX_WIDTH / 2.0 + DIRECTION_ARROW_GAP_PX
-    length = DIRECTION_ARROW_LENGTH_PX
-    if d == "right":
-        start = (pcx + half_w, pcy)
-        end = (start[0] + length, pcy)
-    elif d == "left":
-        start = (pcx - half_w, pcy)
-        end = (start[0] - length, pcy)
-    else:
-        return
-    _draw_arrow(layer, start, end, DIRECTION_ARROW_COLOR_BGRA,
-                shaft_half_px=3.2, head_half_px=10.0, head_len_px=16.0)
-
-
-def _world_to_screen(wx: float, wy: float, anchor: tuple[float, float], world, nav: Navigator) -> tuple[float, float]:
-    """世界坐标(迷你地图 mm) → 客户区像素：与 Navigator 用名字牌锚点 + 像素/毫米比例换算的口径一致。"""
-    cfg_nav = nav.cfg
-    ax, ay = float(anchor[0]), float(anchor[1])
-    sx = ax + (float(wx) - float(world.x)) * float(cfg_nav.px_per_mm_x)
-    sy = (ay + float(cfg_nav.feet_offset_y_px)) + (float(wy) - float(world.y)) * float(cfg_nav.px_per_mm_y)
-    return sx, sy
+def _format_platform_label(platform_id) -> str:
+    """平台标签：p3 -> PLATFORM ID #3；其它 id 原样显示为 PLATFORM ID #<id>。"""
+    pid = str(platform_id)
+    digits = pid[1:] if pid[:1].lower() == "p" else ""
+    if digits.isdigit():
+        return f"PLATFORM ID #{digits}"
+    return f"PLATFORM ID #{pid}"
 
 
 def _clip_segment_to_rect(x0: float, y0: float, x1: float, y1: float,
@@ -262,36 +213,34 @@ def _clip_segment_to_rect(x0: float, y0: float, x1: float, y1: float,
     return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
 
 
-def _format_platform_label(platform_id) -> str:
-    """平台标签：p3 → PLATFORM ID #3；其他非 p+数字 的 id 原样显示。"""
-    pid = str(platform_id)
-    digits = pid[1:] if pid[:1].lower() == "p" else ""
-    if digits.isdigit():
-        return f"PLATFORM ID #{digits}"
-    return f"PLATFORM ID #{pid}"
+def _world_to_screen(wx: float, wy: float, anchor: tuple[float, float], world, nav_cfg: NavigatorConfig) -> tuple[float, float]:
+    ax, ay = float(anchor[0]), float(anchor[1])
+    sx = ax + (float(wx) - float(world.x)) * float(nav_cfg.px_per_mm_x)
+    sy = (ay + float(nav_cfg.feet_offset_y_px)) + (float(wy) - float(world.y)) * float(nav_cfg.px_per_mm_y)
+    return sx, sy
 
 
-def _visible_platform_centers(nav: Navigator, anchor, world, width: int, height: int):
-    """返回 [(platform_id, screen_x, screen_y), ...]：平台折线与客户区可见部分的水平中点（中线上的点）。"""
-    if nav is None or anchor is None or world is None or width <= 0 or height <= 0:
+def _visible_platform_centers(platforms, nav_cfg: NavigatorConfig, anchor, world, width: int, height: int):
+    """返回 [(platform_id, screen_x, screen_y), ...]：平台折线与客户区可见部分的水平中点处屏幕坐标。"""
+    if not platforms or anchor is None or world is None or width <= 0 or height <= 0:
         return []
     try:
         ax, ay = float(anchor[0]), float(anchor[1])
-    except (TypeError, ValueError, IndexError):
+        wx0, wy0 = float(world.x), float(world.y)
+    except (TypeError, ValueError, IndexError, AttributeError):
         return []
-    if not all(math.isfinite(v) for v in (ax, ay, float(world.x), float(world.y))):
+    if not all(math.isfinite(v) for v in (ax, ay, wx0, wy0)):
         return []
-    cfg_nav = nav.cfg
     out = []
     xmin, xmax = 0.0, float(width - 1)
     ymin, ymax = 0.0, float(height - 1)
-    for p in getattr(nav, "platforms", ()) or ():
+    for p in platforms:
         try:
             if getattr(p, "points", None):
                 wpts = [(float(px), float(py)) for px, py in p.points]
             else:
                 wpts = [(float(p.x1), float(p.y_at(float(p.x1)))), (float(p.x2), float(p.y_at(float(p.x2))))]
-            spts = [_world_to_screen(px, py, (ax, ay), world, nav) for px, py in wpts]
+            spts = [_world_to_screen(px, py, (ax, ay), world, nav_cfg) for px, py in wpts]
         except (TypeError, ValueError, AttributeError):
             continue
         vis_min_x, vis_max_x = math.inf, -math.inf
@@ -307,11 +256,11 @@ def _visible_platform_centers(nav: Navigator, anchor, world, width: int, height:
         if not (math.isfinite(vis_min_x) and math.isfinite(vis_max_x)) or vis_max_x < vis_min_x:
             continue
         mid_sx = (vis_min_x + vis_max_x) / 2.0
-        mid_wx = float(world.x) + (mid_sx - ax) / float(cfg_nav.px_per_mm_x)
+        mid_wx = float(world.x) + (mid_sx - float(anchor[0])) / float(nav_cfg.px_per_mm_x)
         mid_wx = min(max(mid_wx, float(p.x1)), float(p.x2))
         try:
             mid_wy = float(p.y_at(mid_wx))
-            sx, sy = _world_to_screen(mid_wx, mid_wy, (ax, ay), world, nav)
+            sx, sy = _world_to_screen(mid_wx, mid_wy, (ax, ay), world, nav_cfg)
         except (TypeError, ValueError, AttributeError):
             continue
         if math.isfinite(sx) and math.isfinite(sy) and ymin <= sy <= ymax:
@@ -319,9 +268,10 @@ def _visible_platform_centers(nav: Navigator, anchor, world, width: int, height:
     return out
 
 
-def _draw_platform_labels(layer: np.ndarray, nav: Navigator, anchor, world) -> None:
+def _draw_platform_labels(layer: np.ndarray, navigator: Navigator, anchor, world) -> None:
+    """在叠加层绘制可见平台 ID 标签（黑底白字，定位在平台可见部分水平中点）。"""
     h, w = layer.shape[:2]
-    for pid, sx, sy in _visible_platform_centers(nav, anchor, world, w, h):
+    for pid, sx, sy in _visible_platform_centers(getattr(navigator, "platforms", ()), navigator.cfg, anchor, world, w, h):
         text = _format_platform_label(pid)
         panel = _make_text_panel(text, PLATFORM_LABEL_TEXT_BGR, PLATFORM_LABEL_FONT_SCALE,
                                  thickness=PLATFORM_LABEL_FONT_THICKNESS,
@@ -335,421 +285,179 @@ def _draw_platform_labels(layer: np.ndarray, nav: Navigator, anchor, world) -> N
         _paste_opaque_panel(layer, panel, x, y)
 
 
-def _planned_jump_takeoff_world(nav: Navigator):
-    """JUMP_UP 计划起跳阈值点：当前平台上距目标平台近边 jump_band_max_px 的屏幕换算点。返回 (wx, wy, dir) 或 None。"""
-    target = getattr(nav, "target_platform", None)
-    src = getattr(nav, "current_platform", None)
-    direction = getattr(nav, "_jump_dir", None)
-    if target is None or src is None or direction not in ("left", "right"):
-        return None
-    cfg_nav = nav.cfg
-    reach_mm = float(cfg_nav.jump_band_max_px) / float(cfg_nav.px_per_mm_x)
+def project_route(route: RoutePreview | None, anchor: tuple[float, float] | None, world,
+                  nav_cfg: NavigatorConfig) -> tuple[tuple[str, tuple[tuple[int, int], ...]], ...]:
+    """路线世界坐标(mm) -> 客户区屏幕像素；口径与 Navigator：脚底锚点 ax,ay+feet_offset，加 (world - player_world)*px_per_mm。"""
+    if route is None or anchor is None or world is None:
+        return ()
     try:
-        if direction == "right":
-            wx = float(target.x1) - reach_mm
-        else:
-            wx = float(target.x2) + reach_mm
-        wx = min(max(wx, float(src.x1)), float(src.x2))
-        wy = float(src.y_at(wx))
-    except (TypeError, ValueError, AttributeError):
-        return None
-    if not (math.isfinite(wx) and math.isfinite(wy)):
-        return None
-    return wx, wy, direction
+        ax, ay = float(anchor[0]), float(anchor[1])
+        wx0, wy0 = float(world.x), float(world.y)
+    except (TypeError, ValueError, IndexError, AttributeError):
+        return ()
+    if not all(math.isfinite(v) for v in (ax, ay, wx0, wy0)):
+        return ()
+    foot_y = ay + float(nav_cfg.feet_offset_y_px)
+    sx_scale, sy_scale = float(nav_cfg.px_per_mm_x), float(nav_cfg.px_per_mm_y)
+    out: list[tuple[str, tuple[tuple[int, int], ...]]] = []
+    for seg in route.segments:
+        pts = tuple((int(round(ax + (float(px) - wx0) * sx_scale)),
+                     int(round(foot_y + (float(py) - wy0) * sy_scale))) for px, py in seg.points)
+        if pts:
+            out.append((str(seg.kind), pts))
+    return tuple(out)
 
 
-def _draw_jump_up_arrow(layer: np.ndarray, nav: Navigator, anchor, world) -> None:
-    planned = _planned_jump_takeoff_world(nav)
-    if planned is None:
-        return
-    wx, wy, direction = planned
-    h, w = layer.shape[:2]
-    sx, sy = _world_to_screen(wx, wy, anchor, world, nav)
+def _clamp_box(x1: float, y1: float, x2: float, y2: float, w: int, h: int):
+    a = max(0, min(w - 1, int(round(x1))))
+    b = max(0, min(h - 1, int(round(y1))))
+    c = max(0, min(w - 1, int(round(x2))))
+    d = max(0, min(h - 1, int(round(y2))))
+    return a, b, c, d
+
+
+def _match_target_detection(detections, item, anchor, world, nav_cfg: NavigatorConfig) -> int | None:
+    """把决策选中的目标怪项匹配到当前帧怪框下标（无 ID）：目标世界脚底投影与当前怪框脚底最近且在容差内。"""
+    if item is None or anchor is None or world is None or item.target_world_x is None or item.target_world_y is None:
+        return None
+    try:
+        sx, sy = _world_to_screen(float(item.target_world_x), float(item.target_world_y), anchor, world, nav_cfg)
+    except (TypeError, ValueError, IndexError, AttributeError):
+        return None
     if not (math.isfinite(sx) and math.isfinite(sy)):
-        return
-    cy = sy - JUMP_ARROW_LIFT_PX
-    length = TRANSITION_ARROW_LENGTH_PX
-    if direction == "right":
-        start, end = (sx, cy), (sx + length, cy)
-    else:
-        start, end = (sx, cy), (sx - length, cy)
-    if max(start[0], end[0]) < 0 or min(start[0], end[0]) > w - 1 or cy < 0 or cy > h - 1:
-        return
-    _draw_arrow(layer, start, end, TRANSITION_ARROW_COLOR_BGRA,
-                shaft_half_px=3.5, head_half_px=10.5, head_len_px=16.0)
-
-
-def _draw_drop_down_arrow(layer: np.ndarray, nav: Navigator, anchor, world) -> None:
-    drop_x = getattr(nav, "_drop_x", None)
-    src = getattr(nav, "current_platform", None)
-    target = getattr(nav, "target_platform", None)
-    if drop_x is None or src is None or target is None:
-        return
-    try:
-        drop_x = float(drop_x)
-        upper_wy = float(src.y_at(drop_x))
-        lower_wy = float(target.y_at(drop_x))
-    except (TypeError, ValueError, AttributeError):
-        return
-    sx_u, sy_u = _world_to_screen(drop_x, upper_wy, anchor, world, nav)
-    sx_l, sy_l = _world_to_screen(drop_x, lower_wy, anchor, world, nav)
-    if not all(math.isfinite(v) for v in (sx_u, sy_u, sx_l, sy_l)):
-        return
-    h, w = layer.shape[:2]
-    if sx_u < 0 or sx_u > w - 1:
-        return
-    y0 = sy_u + DROP_ARROW_SURFACE_GAP_PX
-    y1 = sy_l - DROP_ARROW_SURFACE_GAP_PX        # 箭头尖端指向并贴近下层目标平台的落点表面
-    if y1 - y0 < 8.0:
-        y0, y1 = sy_u, sy_l
-    if y1 - y0 < 4.0:
-        return                                    # 目标不真正在下方：不硬画向下箭头
-    # 画面上下边缘裁剪：部分可见时仍在可见区域保留向下指向；完全在画面外则不画。
-    y0 = max(y0, 2.0)
-    y1 = min(y1, float(h - 3))
-    if y1 - y0 < 6.0:
-        return
-    _draw_arrow(layer, (sx_u, y0), (sx_u, y1), TRANSITION_ARROW_COLOR_BGRA,
-                shaft_half_px=3.5, head_half_px=10.5, head_len_px=16.0)
-
-
-def _draw_climb_rope_arrow(layer: np.ndarray, nav: Navigator, anchor, world, kind: str) -> None:
-    rope = getattr(nav, "_rope", None)
-    if rope is None:
-        return
-    try:
-        sx_t, sy_t = _world_to_screen(float(rope.x), float(rope.top_y), anchor, world, nav)
-        sx_b, sy_b = _world_to_screen(float(rope.x), float(rope.bottom_y), anchor, world, nav)
-    except (TypeError, ValueError, AttributeError):
-        return
-    if not all(math.isfinite(v) for v in (sx_t, sy_t, sx_b, sy_b)):
-        return
-    h, w = layer.shape[:2]
-    x = (sx_t + sx_b) / 2.0
-    if x < 0 or x > w - 1:
-        return
-    top = max(min(sy_t, sy_b), 2.0)
-    bottom = min(max(sy_t, sy_b), float(h - 3))
-    if bottom - top < 6.0:
-        return
-    if kind == CLIMB_UP:
-        start, end = (x, bottom), (x, top)      # 箭头向上：尖端在绳子上端
-    else:
-        start, end = (x, top), (x, bottom)      # 箭头向下：尖端在绳子下端
-    _draw_arrow(layer, start, end, TRANSITION_ARROW_COLOR_BGRA,
-                shaft_half_px=3.2, head_half_px=10.5, head_len_px=16.0)
-
-
-def _draw_state_arrows(layer: np.ndarray, nav_step, nav: Navigator, player_center, world) -> None:
-    if nav_step is None:
-        return
-    state = getattr(nav_step, "state", None)
-    if state == FIGHT_ON_PLATFORM:
-        if player_center is None:
-            return
-        fight = getattr(nav_step, "fight", None)
-        if fight is not None:
-            _draw_direction_arrow(layer, player_center, getattr(fight, "direction", None))
-    elif state == PATROL:
-        if player_center is None or nav is None:
-            return
-        _draw_direction_arrow(layer, player_center, getattr(nav, "facing", None))
-    elif state == TRANSITION:
-        if nav is None or player_center is None or world is None:
-            return
-        kind = getattr(nav_step, "transition_kind", None) or getattr(nav, "transition_kind", None)
-        if kind == JUMP_UP:
-            _draw_jump_up_arrow(layer, nav, player_center, world)
-        elif kind == DROP_DOWN:
-            _draw_drop_down_arrow(layer, nav, player_center, world)
-        elif kind in (CLIMB_UP, CLIMB_DOWN):
-            _draw_climb_rope_arrow(layer, nav, player_center, world, kind)
-
-
-def _fight_display_tag(fight) -> str:
-    if getattr(fight, "action", None) == "attack":
-        if getattr(fight, "probe", False):
-            return "PROBE"
-        if getattr(fight, "exploratory", False):
-            return "EXPLORE"
-    return str(getattr(fight, "attack_reason", "") or "normal").upper()
+        return None
+    best: tuple[float, int] | None = None
+    for idx, det in enumerate(detections or ()):
+        if str(getattr(det, "cls_name", "")) != "monster":
+            continue
+        try:
+            fx = (float(det.x1) + float(det.x2)) / 2.0
+            fy = float(det.y2)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        dist = math.hypot(sx - fx, sy - fy)
+        if dist <= float(SCORE_MATCH_TOL_PX) + 1e-9 and (best is None or (dist, idx) < best):
+            best = (dist, idx)
+    return None if best is None else best[1]
 
 
 def render_overlay_layer(width: int, height: int, detections: list[Detection],
-                         player_center: tuple[float, float] | None = None,
-                         hit_marks: list[tuple[int, float, float, float, float]] | None = None,
-                         hp_bars: tuple | list = (),
-                         nav_step=None, nav: Navigator | None = None, world=None) -> np.ndarray:
-    """生成 TransparentOverlay.update 的 BGRA 图层。只读可视化，不发任何输入。"""
-    width = int(width)
-    height = int(height)
+                         player_center: tuple[float, float] | None = None, bars=(),
+                         route_screen: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (),
+                         route_label: str | None = None,
+                         monster_scores: dict[int, float] | None = None,
+                         attack_hint: tuple[int, float] | None = None) -> np.ndarray:
+    """生成透明叠加层 BGRA；画无 ID 检测框/玩家锚点/原始血条像素框/寻怪路线/怪物 score/攻击提示。
+
+    attack_hint=(当前帧怪框下标, 分数) 时只给该怪画粗亮绿框和 `ATTACK NOW  score=...`；与 route_screen 互斥由调用方保证。
+    """
+    width, height = int(width), int(height)
     layer = np.zeros((height, width, 4), dtype=np.uint8)
-    # 注意力框不产生任何画面元素：没有框外灰遮罩，也没有边界线；底层保持全透明。
-
-    # 1) 模型框：低分先画；普通怪物细红，FIGHT 的锁定目标按意图粗绿/粗黄。
-    target_tid = None
-    target_action = None
-    if nav_step is not None and getattr(nav_step, "state", None) == FIGHT_ON_PLATFORM:
-        fight = getattr(nav_step, "fight", None)
-        if fight is not None:
-            target_tid = getattr(fight, "target_id", None)
-            target_action = getattr(fight, "action", None)
-    for det in sorted(detections, key=lambda d: d.conf):
-        cls = det.cls_name
-        if cls == "monster":
-            color = MONSTER_THIN_COLOR_BGRA
-            thickness = MONSTER_THIN_THICKNESS
-            tid = getattr(det, "track_id", None)
-            if target_tid is not None and tid is not None:
-                try:
-                    is_target = int(tid) == int(target_tid)
-                except (TypeError, ValueError):
-                    is_target = False
-                if is_target and target_action == "attack":
-                    color, thickness = TARGET_ATTACK_COLOR_BGRA, TARGET_ATTACK_THICKNESS
-                elif is_target and target_action == "approach":
-                    color, thickness = TARGET_APPROACH_COLOR_BGRA, TARGET_APPROACH_THICKNESS
-        elif cls == "rope":
-            color, thickness = ROPE_COLOR_BGRA, ROPE_BOX_THICKNESS
+    # 0) 寻怪路线（仅决策想 MOVE/TRANSITION 接近该高分怪时传入）：画在检测框下层。WALK 沿平台真实折线；换层段不同颜色。
+    hop = 0
+    for kind, pts in route_screen or ():
+        color = ROUTE_COLORS.get(str(kind), ROUTE_WALK_COLOR)
+        arr = np.asarray(pts, dtype=np.int32).reshape(-1, 1, 2)
+        if len(pts) >= 2:
+            cv2.polylines(layer, [arr], False, color, 2, cv2.LINE_AA)
         else:
-            continue
-        x1 = max(0, min(width - 1, int(round(det.x1))))
-        y1 = max(0, min(height - 1, int(round(det.y1))))
-        x2 = max(0, min(width - 1, int(round(det.x2))))
-        y2 = max(0, min(height - 1, int(round(det.y2))))
-        if x2 - x1 < 1 or y2 - y1 < 1:
-            continue
-        cv2.rectangle(layer, (x1, y1), (x2, y2), color, thickness, cv2.LINE_8)
-        if cls == "monster" and getattr(det, "track_id", None) is not None:
-            labels = [f"#{int(det.track_id)}", f"{det.conf:.{CONF_DECIMALS}f}"]
-        else:
-            labels = [f"{det.conf:.{CONF_DECIMALS}f}"]
-        (tw, th), _baseline = cv2.getTextSize(labels[0], FONT_FACE, FONT_SCALE, FONT_THICKNESS)
-        spacing = th + 4
-        max_w = max(cv2.getTextSize(line, FONT_FACE, FONT_SCALE, FONT_THICKNESS)[0][0] for line in labels)
-        tx = max(0, min(x1, max(0, width - max_w - 2)))
-        # 多行标签整体叠在框上方；顶部空间不足时整体移到框下方。
-        top_ty = y1 - 5 - spacing * (len(labels) - 1)
-        if top_ty - th - 2 < 0:
-            top_ty = max(0, min(y1 + th + 5, height - 2 - th - spacing * (len(labels) - 1)))
-        for i, line in enumerate(labels):
-            ty = top_ty + i * spacing
-            cv2.putText(layer, line, (tx, ty), FONT_FACE, FONT_SCALE, TEXT_OUTLINE_BGRA, FONT_THICKNESS + 2, cv2.LINE_AA)
-            cv2.putText(layer, line, (tx, ty), FONT_FACE, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA)
-
-    # 2) 只读受击证据洋红标注（人工复核，不是 main 的命中记账）
-    for bar in hp_bars or ():
+            cv2.circle(layer, (int(pts[0][0]), int(pts[0][1])), 4, color, -1, cv2.LINE_AA)
+        if kind != "WALK":
+            hop += 1
+            mx, my = pts[len(pts) // 2]
+            _put_label(layer, f"{hop}:{kind}", int(mx) + 6, int(my) - 6, color)
+    if route_label:
+        sp = None
+        for _kind, pts in route_screen or ():
+            if pts:
+                sp = pts[0]
+                break
+        if sp is not None:
+            _put_label(layer, route_label, int(sp[0]) + 8, int(sp[1]) - 12, ROUTE_WALK_COLOR)
+    attack_idx = None
+    attack_score = None
+    if attack_hint is not None:
         try:
-            bx, by, bw, bh = int(bar.x), int(bar.y), int(bar.width), int(bar.height)
-        except (AttributeError, TypeError, ValueError):
-            continue
-        bx1, by1 = max(0, min(width - 1, bx)), max(0, min(height - 1, by))
-        bx2, by2 = max(0, min(width - 1, bx + bw - 1)), max(0, min(height - 1, by + bh - 1))
-        if bx2 >= bx1 and by2 >= by1:
-            cv2.rectangle(layer, (bx1, by1), (bx2, by2), HIT_BAR_COLOR_BGRA, 1, cv2.LINE_8)
-    for mark in hit_marks or ():
-        try:
-            tid, mx1, my1, mx2, my2 = int(mark[0]), float(mark[1]), float(mark[2]), float(mark[3]), float(mark[4])
+            candidate_idx, candidate_score = int(attack_hint[0]), float(attack_hint[1])
+            if math.isfinite(candidate_score):
+                attack_idx, attack_score = candidate_idx, candidate_score
         except (TypeError, ValueError, IndexError):
+            attack_idx, attack_score = None, None
+    for det_idx, det in enumerate(detections or ()):
+        cls = str(getattr(det, "cls_name", ""))
+        is_attack_target = cls == "monster" and attack_idx is not None and det_idx == attack_idx
+        if cls == "monster":
+            color, thick = (ATTACK_HINT_COLOR, ATTACK_HINT_THICKNESS) if is_attack_target else (MONSTER_COLOR, MONSTER_THIN_THICKNESS)
+        elif cls == "rope":
+            color, thick = ROPE_COLOR, ROPE_BOX_THICKNESS
+        else:
             continue
-        if not all(np.isfinite(v) for v in (mx1, my1, mx2, my2)):
-            continue
-        chip = _make_text_panel(f"HIT #{tid}", HIT_TAG_COLOR_BGR, 0.42, FONT_THICKNESS)
-        ch, cw = chip.shape[:2]
-        tx = int(round(mx2)) + 3
-        if tx + cw > width:
-            tx = max(0, min(int(round(mx1)), width - cw))
-        _paste_opaque_panel(layer, chip, tx, max(0, min(int(round(my1)), height - ch)))
-
-    # 3) 平台 ID 标签（黑底白字实心矩形）与状态箭头
-    if nav is not None:
-        _draw_platform_labels(layer, nav, player_center, world)
-    _draw_state_arrows(layer, nav_step, nav, player_center, world)
-
-    # 4) 玩家亮粉固定框
+        x1, y1, x2, y2 = _clamp_box(det.x1, det.y1, det.x2, det.y2, width, height)
+        if x2 > x1 and y2 > y1:
+            cv2.rectangle(layer, (x1, y1), (x2, y2), color, thick, cv2.LINE_8)
+        if cls == "monster" and monster_scores is not None and det_idx in monster_scores:
+            # 每条怪物直接标出本拍单列表 Utility score；ATTACK 目标仍保留分数标签，另加一行当拍行动提示。
+            score = float(monster_scores[det_idx])
+            if math.isfinite(score):
+                _put_label(layer, f"score={score:.1f}", x1 + 2, (y1 - 4) if y1 >= 18 else (y1 + 14), MONSTER_SCORE_COLOR)
+        if is_attack_target and attack_score is not None:
+            # 亮绿粗框 + 明确行动文字：表示预览决策此刻希望按 D 攻击这只怪（不是锁定 ID，也不是几何范围）。
+            attack_y = (y1 - 22) if y1 >= 36 else min(max(14, y1 + 30), max(14, height - 6))
+            _put_label(layer, f"ATTACK NOW  score={attack_score:.1f}", x1 + 2, attack_y, ATTACK_HINT_COLOR)
+    for bar in bars or ():
+        x1, y1, x2, y2 = _clamp_box(bar.x, bar.y, bar.x + bar.width - 1, bar.y + bar.height - 1, width, height)
+        if x2 > x1 and y2 > y1:
+            cv2.rectangle(layer, (x1, y1), (x2, y2), BAR_COLOR, 1, cv2.LINE_8)
     if player_center is not None:
-        pcx, pcy = float(player_center[0]), float(player_center[1])
-        if np.isfinite(pcx) and np.isfinite(pcy):
-            px1 = max(0, min(width - 1, int(round(pcx - PLAYER_BOX_WIDTH / 2.0))))
-            py1 = max(0, min(height - 1, int(round(pcy - PLAYER_BOX_HEIGHT / 2.0))))
-            px2 = max(0, min(width - 1, int(round(pcx + PLAYER_BOX_WIDTH / 2.0))))
-            py2 = max(0, min(height - 1, int(round(pcy + PLAYER_BOX_HEIGHT / 2.0))))
-            if px2 - px1 >= 1 and py2 - py1 >= 1:
-                cv2.rectangle(layer, (px1, py1), (px2, py2), PLAYER_BOX_COLOR_BGRA, PLAYER_BOX_THICKNESS, cv2.LINE_8)
+        ax, ay = float(player_center[0]), float(player_center[1])
+        hw, hh = PLAYER_BOX_WIDTH / 2.0, PLAYER_BOX_HEIGHT / 2.0
+        x1, y1, x2, y2 = _clamp_box(ax - hw, ay - hh, ax + hw, ay + hh, width, height)
+        cv2.rectangle(layer, (x1, y1), (x2, y2), PLAYER_COLOR, PLAYER_BOX_THICKNESS, cv2.LINE_8)
     return layer
 
 
-# =============================================================================
-# 3. 终端日志（原顶部 HUD 的非人工审核数据改为带参数着色的纯文本打印）
-# =============================================================================
-# 参数名配色/着色/终端 ANSI 全部由 logger.py 统一提供；这里保留别名便于日志格式函数调用。
-LOG_PARAM_COLORS = PARAM_COLORS
-_ANSI_RESET = ANSI_RESET
-_log_colors_enabled = colors_enabled
-_enable_console_ansi = enable_console_ansi
-_paint_param = paint_param
-_log_kv = log_kv
-_colorize_event_params = colorize_event_params
-log = get_logger("debug")
-
-
-def _format_nav_log(step, nav: Navigator | None = None, *, color: bool | None = None) -> str:
-    """把一帧 Navigator 决策整理成单行终端日志；参数名按 LOG_PARAM_COLORS 着色，值保持默认色。"""
-    use_color = _log_colors_enabled() if color is None else bool(color)
-    if step is None:
-        return f"{_paint_param('state', use_color)}=DEBUG waiting first frame"
-
-    def kv(name: str, value) -> str:
-        return _log_kv(name, value, use_color)
-
-    state = str(getattr(step, "state", ""))
-    phase = str(getattr(step, "phase", ""))
-    parts = [kv("state", state), kv("phase", phase)]
-    if state == FIGHT_ON_PLATFORM:
-        f = getattr(step, "fight", None)
-        if f is None:
-            parts += [kv("target", "-"), kv("action", "-"), kv("direction", "-"), kv("abs_dx", "-"), kv("dy", "-"), kv("reason", "-")]
-        else:
-            action_txt = "ATTACK(D)" if f.action == "attack" else str(f.action).upper()
-            parts += [
-                kv("target", f"#{f.target_id}"), kv("action", action_txt),
-                kv("direction", str(f.direction).upper()), kv("tag", _fight_display_tag(f)),
-                kv("abs_dx", f"{float(f.abs_dx):.1f}"), kv("dy", f"{float(f.dy):+.1f}"), kv("reason", f.attack_reason),
-            ]
-            parts.append(kv("hint", "preview only, no keys") if f.action == "attack" else kv("hint", f"-> hold {f.direction}"))
-    elif state == PATROL:
-        facing = getattr(nav, "facing", "-") if nav is not None else "-"
-        cur = getattr(nav, "current_platform", None) if nav is not None else None
-        plat = getattr(cur, "id", "-") if cur is not None else "-"
-        parts += [kv("direction", str(facing).upper()), kv("platform", plat)]
-    elif state == TRANSITION:
-        parts += [kv("kind", getattr(step, "transition_kind", None)), kv("target_platform", getattr(step, "target_platform_id", None))]
-    else:
-        parts.append(kv("detail", state))
-    cmd = getattr(step, "command", None)
-    if cmd is not None:
-        parts.append(kv("command", f"{cmd.kind}:{'+'.join(str(k) for k in cmd.keys)}"))
-    else:
-        parts.append(kv("command", "-"))
-    if nav is not None:
-        try:
-            rx, ry = nav.bubble_radii()
-            parts.append(kv("bubble", "fixed full_screen" if (math.isinf(rx) or math.isinf(ry)) else f"fixed rx={rx:g} ry={ry:g}"))
-        except (AttributeError, TypeError, ValueError):
-            pass
-        lock = getattr(nav, "target_id", None)
-        parts.append(kv("lock", f"#{lock}") if lock is not None else kv("lock", "-"))
-    events = [str(e).replace("[nav] ", "") for e in (getattr(step, "events", ()) or ())]
-    if events:
-        parts.append(kv("events", " ; ".join(events)))
-    return " | ".join(parts)
-
-
-def _nav_log_key(step, nav: Navigator | None = None):
-    """即时日志去重键：只含离散决策字段；abs_dx/dy 等连续量由每秒汇总持续刷新。"""
-    if step is None:
-        return ("DEBUG",)
-    fight = getattr(step, "fight", None)
-    fight_key = None if fight is None else (
-        getattr(fight, "target_id", None), getattr(fight, "action", None),
-        str(getattr(fight, "direction", "")).lower(), bool(getattr(fight, "probe", False)),
-        bool(getattr(fight, "exploratory", False)), str(getattr(fight, "attack_reason", "")),
-    )
-    cmd = getattr(step, "command", None)
-    cmd_key = None if cmd is None else (getattr(cmd, "token", None), cmd.kind, tuple(cmd.keys))
-    cur = getattr(nav, "current_platform", None) if nav is not None else None
-    return (
-        getattr(step, "state", None), getattr(step, "phase", None), fight_key, cmd_key,
-        getattr(nav, "facing", None) if nav is not None else None,
-        getattr(cur, "id", None) if cur is not None else None,
-        getattr(step, "transition_kind", None), getattr(step, "target_platform_id", None),
-        getattr(nav, "target_id", None) if nav is not None else None,
-    )
+def _put_label(layer: np.ndarray, text: str, x: int, y: int, color=TEXT_COLOR) -> None:
+    cv2.putText(layer, text, (int(x) + 1, int(y) + 1), FONT_FACE, 0.5, TEXT_OUTLINE_BGRA, 2, cv2.LINE_AA)
+    cv2.putText(layer, text, (int(x), int(y)), FONT_FACE, 0.5, color, 1, cv2.LINE_AA)
 
 
 def compose_snapshot(frame_bgr: np.ndarray, layer_bgra: np.ndarray) -> np.ndarray:
-    """把 BGRA 叠加层按 alpha（未预乘）合成到原始 BGR 游戏帧上，返回带框 BGR 图（不改动入参）。"""
-    if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
-        raise ValueError(f"原始帧须为 (H,W,3) BGR，实际 {frame_bgr.shape}")
-    if layer_bgra.ndim != 3 or layer_bgra.shape[2] != 4:
-        raise ValueError(f"叠加层须为 (H,W,4) BGRA，实际 {layer_bgra.shape}")
+    if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or layer_bgra.ndim != 3 or layer_bgra.shape[2] != 4:
+        raise ValueError("compose_snapshot 需要 BGR 帧 + BGRA 图层")
     if frame_bgr.shape[:2] != layer_bgra.shape[:2]:
-        raise ValueError(f"尺寸不一致：原始帧 {frame_bgr.shape[:2]} vs 叠加层 {layer_bgra.shape[:2]}")
+        raise ValueError("原始帧与叠加层尺寸不一致")
     alpha = layer_bgra[:, :, 3].astype(np.float32)[:, :, None] / 255.0
-    base = frame_bgr.astype(np.float32)
-    over = layer_bgra[:, :, :3].astype(np.float32)
-    return np.clip(base * (1.0 - alpha) + over * alpha + 0.5, 0.0, 255.0).astype(np.uint8)
+    return np.clip(frame_bgr.astype(np.float32) * (1.0 - alpha) + layer_bgra[:, :, :3].astype(np.float32) * alpha + 0.5,
+                   0.0, 255.0).astype(np.uint8)
 
 
 def save_snapshot_png(path: Path, image_bgr: np.ndarray) -> None:
-    """写 PNG；用 imencode + write_bytes 支持中文/任意路径。"""
     ok, encoded = cv2.imencode(".png", image_bgr)
     if not ok:
         raise OSError("cv2.imencode(.png) 失败")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(encoded.tobytes())
 
 
-# =============================================================================
-# 4. 窗口定位 / 前台判断
-# =============================================================================
-def _find_game_window_exact(title: str) -> int:
-    user32 = ctypes.windll.user32
-    found: list[int] = []
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def _callback(hwnd, _lparam):
-        if user32.IsWindowVisible(hwnd):
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length > 0:
-                buf = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buf, length + 1)
-                if buf.value.strip() == title:
-                    found.append(int(hwnd))
-        return True
-
-    user32.EnumWindows(_callback, 0)
-    return found[0] if found else 0
+def _format_decision(nav_step, nav: Navigator) -> str:
+    dec = getattr(nav_step, "decision", None)
+    if dec is None:
+        txt = "DECISION -"
+    else:
+        txt = f"{dec.intent} target={dec.target_platform_id or '-'} dir={dec.direction or '-'} score={dec.score:.1f}"
+    # debug 只读打分预览：不驱动有状态执行器，因此不显示宏阶段/理想命令，避免被误读为实际发键。
+    return f"{txt} | preview_only (no executor)"
 
 
-def _foreground_title() -> str:
-    user32 = ctypes.windll.user32
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return ""
-    length = user32.GetWindowTextLengthW(hwnd)
-    if length <= 0:
-        return ""
-    buf = ctypes.create_unicode_buffer(length + 1)
-    user32.GetWindowTextW(hwnd, buf, length + 1)
-    return buf.value
-
-
-def _game_is_foreground(game_title: str) -> bool:
-    return _foreground_title().strip() == str(game_title)
-
-
-# =============================================================================
-# 5. 主循环：抓屏 -> 推理 -> 名字牌/黄点 -> Navigator只读预演 -> 叠加层
-# =============================================================================
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="debug.py 人工审核只读实时预览 + 被动地图录制（只读旁听按键、不发键）")
-    parser.add_argument("--snapshot", action="store_true",
-                        help=f"每 {SNAPSHOT_INTERVAL_SEC:g} 秒保存一张带框合成图 PNG 到 {SNAPSHOT_DIR}")
-    parser.add_argument("--no-record", action="store_true",
-                        help="关闭 debug 期间被动地图录制（默认开启：追加/新建 data/recordings/<地图名>.jsonl）；同时不请求提权")
-    parser.add_argument("--no-elevate", action="store_true",
-                        help="诊断用：不请求 UAC 提权（非管理员时只读键盘监听可能读不到提权游戏按键，录制可能不完整）")
+    parser = argparse.ArgumentParser(description="debug.py 只读审核预览 + 被动地图录制（不发键/不写学习网格）")
+    parser.add_argument("--snapshot", action="store_true", help=f"每 {SNAPSHOT_INTERVAL_SEC:g} 秒保存带框合成 PNG 到 {SNAPSHOT_DIR}")
+    parser.add_argument("--no-record", action="store_true", help="关闭被动地图录制，同时不请求提权")
+    parser.add_argument("--no-elevate", action="store_true", help="诊断用：不请求 UAC 提权")
     parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
-
-
-def _snapshot_path(snapshot_dir: Path, seq: int) -> Path:
-    return snapshot_dir / f"debug_{time.strftime('%Y%m%d_%H%M%S')}_{seq:04d}.png"
 
 
 def _pause_on_exit() -> None:
@@ -762,10 +470,8 @@ def _pause_on_exit() -> None:
 
 def _run_debug(args: argparse.Namespace) -> int:
     rx, ry, rw, rh = INFER_ROI
-    log.info("人工审核只读叠加层 + Navigator三状态预演（只读旁听按键用于地图录制、不发送任何按键/鼠标、不写学习账本）")
-    log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；monster普通=细红框(线宽{MONSTER_THIN_THICKNESS}) "
-             f"ATTACK目标=粗绿框(线宽{TARGET_ATTACK_THICKNESS}) APPROACH目标=粗黄框(线宽{TARGET_APPROACH_THICKNESS})；rope=细黄框 | 置信度只写数字")
-    log.info("画面上不再绘制顶部调试 HUD；Navigator 的 state/phase/意图/命令等改为打印到本终端日志。")
+    log.info("只读 Utility 预演 + 被动地图录制（不发送任何按键/鼠标、不写命中率网格）")
+    log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；只画无 ID 框：怪物红/绳黄/玩家粉/原始血条洋红；决策只打印终端")
     if not MODEL_PATH.is_file():
         log.error(f"启动失败：找不到合并视觉模型：{MODEL_PATH}")
         return 1
@@ -779,48 +485,35 @@ def _run_debug(args: argparse.Namespace) -> int:
     except Exception as exc:
         log.error(f"启动失败，模型加载失败：{type(exc).__name__}: {exc}")
         return 1
-
     player_anchor = None
     try:
         player_anchor = PlayerPixelAnchor()
         if not player_anchor.available:
-            log.warn(f"玩家名字牌锚点不可用（{player_anchor.error}）；不画玩家粉框。")
+            log.warning(f"玩家名字牌锚点不可用（{player_anchor.error}）；不画玩家粉框。")
             player_anchor = None
-        else:
-            log.info(f"玩家=亮粉{PLAYER_BOX_WIDTH}×{PLAYER_BOX_HEIGHT}框；白箭头=FIGHT/PATROL角色朝向，橙箭头=TRANSITION动作位置")
     except Exception as exc:
-        log.warn(f"名字牌锚点初始化失败（{type(exc).__name__}: {exc}）；不画玩家框。")
+        log.warning(f"名字牌锚点初始化失败（{type(exc).__name__}: {exc}）；不画玩家框。")
 
-    rcfg = ReactiveConfig(
-        attack_skill_name="skill_d",
-        same_layer_y_tolerance_px=float(cfg.SAME_LAYER_Y_TOLERANCE),
-        player_feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
-        target_switch_min_improvement_px=float(cfg.TARGET_SWITCH_MIN_IMPROVEMENT_PX),
-    )
     hcfg = HumanlikeConfig()
-    nav_cfg = NavigatorConfig(
-        feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX), same_layer_y_tol_px=float(rcfg.same_layer_y_tolerance_px),
-        attack_skill_name=str(rcfg.attack_skill_name), provisional_range_px=float(rcfg.provisional_range_px),
-        confirm_hits=int(rcfg.target_confirm_hits), confirm_age_sec=float(rcfg.target_confirm_age_sec),
-        bubble_scales=(1.0,),   # 多档注意力已废除：debug 只使用固定单档 base_rx×1 / base_ry×1
-    )
+    nav_cfg = NavigatorConfig(feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
+                              same_layer_y_tol_px=float(cfg.SAME_LAYER_Y_TOLERANCE))
+    # 只读加载已持久化命中率网格用于预演；persist_path=None 复制到内存后不再保存/写盘。
     try:
-        debug_learner = AttackRangeLearner(RangeLearnConfig(), learning_enabled=True)   # 只读加载快照；debug绝不 record/save
+        loaded_grid = HitRateGrid(HitRateConfig())
+        for w in loaded_grid.load_warnings:
+            log.warning(w)
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        grid._cells = {k: list(v) for k, v in loaded_grid._cells.items()}
     except Exception as exc:
-        log.warn(f"读取已学射程失败（{exc}）；预览用临时距离{rcfg.provisional_range_px:g}px。")
-        debug_learner = AttackRangeLearner(RangeLearnConfig(persist_path=None), learning_enabled=True)
-    for warning in debug_learner.load_warnings:
-        log.warn(f"{warning}")
+        log.warning(f"只读命中率网格加载失败（{exc}）；预演用空网格。")
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
     world_provider = MinimapYellowDotProvider()
     map_reader = MinimapNameReader()
     map_pending = True
     map_ocr_fails = 0
     map_data = MapData()
-    navigator = Navigator(map_data, learner=debug_learner, hcfg=hcfg, config=nav_cfg, rng=random.Random())
-    debug_hit_tracker = MonsterTrackTracker(ReactiveConfig())
-    debug_hit_detector = HitFeedbackDetector()
+    navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=__import__("random").Random())
 
-    # ---- 被动地图录制（复用 record_map）：默认开启；只读旁听按键，不发送任何键 ----
     record_enabled = not bool(args.no_record)
     record_keys: KeyState | None = None
     recorder: MapRecordingWriter | None = None
@@ -828,32 +521,15 @@ def _run_debug(args: argparse.Namespace) -> int:
     record_stopped = False
     if record_enabled:
         if not ke.is_process_elevated():
-            log.warn("当前非管理员且已禁用提权：只读键盘监听可能读不到提权游戏按键，录制数据可能不完整。")
+            log.warning("当前非管理员且已禁用提权：只读键盘监听可能读不到提权游戏按键，录制数据可能不完整。")
         record_keys = KeyState()
         if not record_keys.start():
-            log.warn(f"只读键盘监听启动失败（{record_keys.error}）-> 本次 debug 不录制地图，其余预览照常。")
+            log.warning(f"只读键盘监听启动失败（{record_keys.error}）-> 本次 debug 不录制地图，其余预览照常。")
             record_keys = None
             record_enabled = False
         else:
-            log.info("地图录制：只读键盘旁听已就绪（left/right/up/down/jump），等待识别小地图地图名后写入 data/recordings/<地图名>.jsonl（有则追加、无则新建）。")
+            log.info("地图录制：只读键盘旁听已就绪，等待识别小地图地图名后追加/新建 data/recordings/<地图名>.jsonl。")
 
-    _b_rx, _b_ry = navigator.bubble_radii()
-    log.info(f"选怪=固定单档注意力框(多档已废除)：base_rx={nav_cfg.base_rx:g} base_ry={nav_cfg.base_ry:g} -> rx={_b_rx:g} ry={_b_ry:g}；"
-             "注意力框仅是 Navigator 内部选怪范围，画面上不绘制灰遮罩/透明区域/边界线；"
-             f"黄点={type(world_provider).__name__}；地图自动OCR->data/maps/<地图名>.json")
-    log.info(f"Navigator只读预演：FIGHT_ON_PLATFORM(同层y2容差{nav_cfg.same_layer_y_tol_px:g}px,学习射程只读) / PATROL(固定注意力框+扫描待机) / TRANSITION(跳/落/爬绳)；不执行命令、不写账本")
-
-    capturer: ScreenCapturer | None = None
-    overlay: TransparentOverlay | None = None
-    paused = False
-    frames = 0
-    nav_step = None
-    last_nav_log_key = None
-    last_nav_events: tuple = ()
-    debug_hit_cache: dict[int, dict] = {}
-    debug_hit_rr_cursor = 0
-    debug_hit_last_scanned_id: int | None = None
-    window_t = time.perf_counter()
     snapshot_enabled = bool(args.snapshot)
     snap_seq = 0
     last_snapshot_t = float("-inf")
@@ -861,44 +537,38 @@ def _run_debug(args: argparse.Namespace) -> int:
         try:
             SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            log.warn(f"--snapshot 无法创建目录 {SNAPSHOT_DIR}（{exc}），本次不存图。")
+            log.warning(f"--snapshot 无法创建目录 {SNAPSHOT_DIR}（{exc}），本次不存图。")
             snapshot_enabled = False
-        else:
-            log.info(f"--snapshot 已开启：每 {SNAPSHOT_INTERVAL_SEC:g} 秒存一张带框合成图 -> {SNAPSHOT_DIR}")
+
     game_title = str(cfg.WINDOW_TITLE_KEYWORD)
+    capturer: ScreenCapturer | None = None
+    overlay: TransparentOverlay | None = None
+    paused = False
+    frames = 0
+    nav_step = None
+    last_nav_log = None
+    window_t = time.perf_counter()
     try:
         capturer = ScreenCapturer()
-        game_hwnd = _find_game_window_exact(game_title)
+        game_hwnd = ke.find_visible_windows_exact_title(game_title)
         if not game_hwnd:
-            log.error(f"启动失败：没有找到标题正好为“{game_title}”的可见游戏窗口，请先启动游戏。")
+            log.error(f"启动失败：没有找到标题正好为“{game_title}”的可见游戏窗口。")
             return 2
-        capturer._hwnd = game_hwnd
-        try:
-            region = capturer.locate_client()
-        except RuntimeError as exc:
-            log.error("启动失败：" + str(exc))
-            return 2
+        capturer._hwnd = game_hwnd[0]
+        region = capturer.locate_client()
         overlay = TransparentOverlay(region["left"], region["top"], region["width"], region["height"])
         if not overlay.capture_excluded:
-            log.warn("系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。")
-        log.info("=" * 82)
-        log.info("实时预览已启动：透明置顶点击穿透；决策变化时即时打印导航日志，每秒打印状态汇总。切出游戏自动隐藏暂停，Ctrl+C结束。")
-        log.info("=" * 82)
-
+            log.warning("系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。")
+        log.info("只读预览已启动：透明置顶点击穿透；切出游戏自动隐藏暂停，Ctrl+C结束。")
         while True:
-            if not _game_is_foreground(game_title):
+            if not ke.game_is_foreground(game_title, game_hwnd[0]):
                 if not paused:
                     overlay.hide()
                     if player_anchor is not None:
                         player_anchor.reset()
-                    debug_hit_tracker.reset()
                     navigator.reset()
-                    debug_hit_cache.clear()
-                    debug_hit_rr_cursor = 0
-                    debug_hit_last_scanned_id = None
                     nav_step = None
-                    last_nav_log_key = None
-                    last_nav_events = ()
+                    last_nav_log = None
                     log.info("游戏不在前台，已隐藏叠加层并暂停；切回游戏后自动继续。")
                     paused = True
                 time.sleep(0.03)
@@ -907,27 +577,21 @@ def _run_debug(args: argparse.Namespace) -> int:
                 frame = capturer.grab()
                 region = capturer.locate_client()
                 now = time.perf_counter()
-                # 地图名自动 OCR（只读）；失败几次退回局部临时平台，不影响其它叠加。
                 if map_pending:
                     detected_name = map_reader.read(frame)
                     if detected_name:
                         _name, map_file = resolve_existing_map(cfg.DATA_DIR / "maps", detected_name)
                         map_data = load_map(map_file)
-                        navigator = Navigator(map_data, learner=debug_learner, hcfg=hcfg, config=nav_cfg, rng=random.Random())
+                        navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=__import__("random").Random())
                         map_pending = False
-                        last_nav_log_key = None
-                        last_nav_events = ()
+                        last_nav_log = None
                         log.info(f"小地图地图名=「{detected_name}」 -> {map_file} | 平台={len(map_data.platforms)} 绳子={len(map_data.ropes)}")
                         if record_enabled and record_keys is not None and recorder is None and not record_stopped:
-                            record_map_name = str(_name or detected_name)
-                            record_path = cfg.DATA_DIR / "recordings" / f"{record_map_name}.jsonl"
+                            record_path = cfg.DATA_DIR / "recordings" / f"{_name or detected_name}.jsonl"
                             try:
-                                recorder = MapRecordingWriter(record_path)   # 有则追加，无则新建，绝不覆盖
+                                recorder = MapRecordingWriter(record_path)
                                 record_t0 = now
-                                if recorder.existed:
-                                    log.info(f"地图录制：追加 -> {recorder.path}（已有 {recorder.existing_lines} 条有效记录，新段 t 从 {recorder.time_offset:.2f}s 起）")
-                                else:
-                                    log.info(f"地图录制：新建 -> {recorder.path}")
+                                log.info(f"地图录制：{'追加' if recorder.existed else '新建'} -> {recorder.path}")
                             except Exception as exc:
                                 record_stopped = True
                                 recorder = None
@@ -936,7 +600,9 @@ def _run_debug(args: argparse.Namespace) -> int:
                         map_ocr_fails += 1
                         if map_ocr_fails >= 5:
                             map_pending = False
-                            log.warn("小地图地图名OCR失败 -> 仅用临时平台预览；其余检测照常；无法确定地图名，本次也不录制行走地图")
+                            log.warning("小地图地图名OCR失败 -> 仅用临时平台预览；无法确定地图名，本次也不录制行走地图。")
+                        time.sleep(0.01)
+                        continue
                 detections: list[Detection] = []
                 for _m in (model,):
                     detections.extend(_m.detect(frame))
@@ -944,131 +610,99 @@ def _run_debug(args: argparse.Namespace) -> int:
                 if player_anchor is not None and player_anchor.available:
                     ax, ay, anchor_source = player_anchor.locate(frame, now, tuple(cfg.PLAYER_CENTER_FALLBACK))
                     if anchor_source in PLAYER_ANCHOR_VALID_SOURCES:
-                        player_center = (ax, ay)
+                        player_center = (float(ax), float(ay))
                 held_now = record_keys.snapshot() if record_keys is not None else []
                 world_pos = world_provider.get_world_pos(frame, now, anchor=player_center, held_keys=held_now)
                 monster_dets = [d for d in detections if d.cls_name == "monster"]
                 rope_dets = [d for d in detections if d.cls_name == "rope"]
-                tracks = debug_hit_tracker.update(monster_dets, now)
-                for t in tracks:
-                    if t.observed and t.det_index is not None and 0 <= t.det_index < len(monster_dets):
-                        monster_dets[t.det_index].track_id = int(t.track_id)
-                if not map_pending or True:
-                    # 与 main 相同观测口径；只读键盘旁听仅用于地图录制和静态装饰过滤，只预演、不执行 command。
-                    nav_step = navigator.update(Observation(
-                        now=now, anchor=player_center, world=world_pos,
-                        monsters=tracks if player_center is not None else (), ropes=rope_dets,
-                        active_token=None, viewport_width=float(region["width"]),
-                    ))
-                # 原顶部 HUD 的信息改为终端日志：离散决策一变化即时打印；数值距离由每秒 [status] 刷新。
-                current_nav_key = _nav_log_key(nav_step, navigator)
-                if current_nav_key != last_nav_log_key:
-                    last_nav_log_key = current_nav_key
-                    log.info(f"{time.strftime('%H:%M:%S')} {_format_nav_log(nav_step, navigator)}")
-                current_events = tuple(getattr(nav_step, "events", ()) or ())
-                if current_events:
-                    if current_events != last_nav_events:
-                        for _event in current_events:
-                            log.info(f"{time.strftime('%H:%M:%S')} {_colorize_event_params(str(_event).replace('[nav] ', ''))}")
-                    last_nav_events = current_events
-                else:
-                    last_nav_events = ()
-
-                # ---- 人工只读命中证据：保持原逻辑，轮询缓存 observed 怪的血条提示 ----
-                hit_marks: list[tuple[int, float, float, float, float]] = []
-                hit_hp_bars: tuple = ()
-                candidates: list[tuple[float, int, object]] = []
-                if player_center is not None:
-                    _est = debug_learner.get_estimate(rcfg.attack_skill_name)
-                    max_attack_for_debug = (float(_est.max_cast_x) if (_est.ready and _est.max_cast_x is not None and _est.max_cast_x > 0) else float(DEBUG_HIT_MIN_SEARCH_RANGE_PX))
-                    factor = float(getattr(cfg, "MONSTER_HPBAR_SEARCH_DISTANCE_FACTOR", 1.5))
-                    review_radius = max_attack_for_debug * max(1e-6, factor)
-                    for t in tracks:
-                        if not t.observed:
-                            continue
-                        dist = ((t.cx - player_center[0]) ** 2 + (t.cy - player_center[1]) ** 2) ** 0.5
-                        if dist <= review_radius + 1e-9:
-                            candidates.append((float(dist), int(t.track_id), t))
-                    candidates.sort(key=lambda item: (item[0], item[1]))
-                valid_ids = {tid for _d, tid, _t in candidates}
-                for stale_id in [cid for cid in debug_hit_cache if cid not in valid_ids]:
-                    debug_hit_cache.pop(stale_id, None)
-                if not candidates:
-                    debug_hit_last_scanned_id = None
-                n_scan = min(max(1, int(DEBUG_HIT_MAX_TRACKS_PER_FRAME)), len(candidates))
-                for _ in range(n_scan):
-                    idx = debug_hit_rr_cursor % len(candidates)
-                    _dist, tid, tr = candidates[idx]
-                    debug_hit_rr_cursor = (idx + 1) % len(candidates)
-                    debug_hit_last_scanned_id = tid
+                # 只读预览：只做平台同步与降频 Utility 打分；不调用有状态执行器 step，不推进/锁存任何宏动作。
+                nav_step = navigator.preview_update(Observation(
+                    now=now, anchor=player_center, world=world_pos,
+                    monsters=tuple(monster_dets) if player_center is not None else (), ropes=rope_dets,
+                    active_token=None, viewport_width=float(region["width"]),
+                ))
+                txt = _format_decision(nav_step, navigator)
+                if txt != last_nav_log:
+                    last_nav_log = txt
+                    log.info(f"{time.strftime('%H:%M:%S')} {txt}")
+                bars = ()
+                if getattr(frame, "ndim", 0) == 3:
+                    boxes = tuple(SampleBox(float(d.x1), float(d.y1), float(d.x2), float(d.y2)) for d in monster_dets)
                     try:
-                        fb = debug_hit_detector.detect(frame, [tr], other_player_count=0, player_center=player_center, max_attack_distance_px=max_attack_for_debug)
-                        if tid in set(fb.own_hit_tracks):
-                            debug_hit_cache[tid] = {"hp_bars": tuple(b for b in fb.hp_bars if int(b.track_id) == tid), "at": now}
-                        else:
-                            debug_hit_cache.pop(tid, None)
+                        bars = detect_hp_bars(frame, boxes)
                     except Exception:
-                        debug_hit_cache.pop(tid, None)
-                bars_all: list = []
-                for _dist, tid, tr in candidates:
-                    rec = debug_hit_cache.get(tid)
-                    if rec is not None:
-                        hit_marks.append((tid, tr.x1, tr.y1, tr.x2, tr.y2))
-                        bars_all.extend(rec.get("hp_bars", ()))
-                hit_hp_bars = tuple(bars_all)
-
-                # ---- 被动录制：每帧原样写一行 record_map 格式（缺黄点/锚点就记 null，不猜不补）----
-                if recorder is not None and _game_is_foreground(game_title):
+                        bars = ()
+                if recorder is not None:
                     try:
-                        raw_dot = None
-                        if world_pos is not None and world_pos.source == "minimap_yellow_dot":
-                            raw_dot = (float(world_pos.x), float(world_pos.y))
-                        recorder.write(
-                            elapsed=max(0.0, now - record_t0),
-                            dot=raw_dot,
-                            anchor_xy=player_center,
-                            keys=held_now,
-                            ropes=ropes_from_detections(detections),
-                        )
+                        raw_dot = (float(world_pos.x), float(world_pos.y)) if world_pos is not None and world_pos.source == "minimap_yellow_dot" else None
+                        recorder.write(elapsed=max(0.0, now - record_t0), dot=raw_dot, anchor_xy=player_center,
+                                       keys=held_now, ropes=ropes_from_detections(detections))
                     except Exception as exc:
-                        failed_path = recorder.path
+                        failed = recorder.path
                         try:
                             recorder.close()
                         except Exception:
                             pass
                         recorder = None
-                        record_enabled = False
                         record_stopped = True
-                        log.error(f"地图录制写入失败：{type(exc).__name__}: {exc} -> 已停止录制（{failed_path}），叠加层预览继续。")
+                        log.error(f"地图录制写入失败：{type(exc).__name__}: {exc} -> 已停止录制（{failed}），预览继续。")
             except Exception as exc:
                 if not paused:
                     overlay.hide()
                     if player_anchor is not None:
                         player_anchor.reset()
-                    debug_hit_tracker.reset()
                     navigator.reset()
-                    debug_hit_cache.clear()
-                    debug_hit_rr_cursor = 0
-                    debug_hit_last_scanned_id = None
                     nav_step = None
-                    last_nav_log_key = None
-                    last_nav_events = ()
+                    last_nav_log = None
                     log.error(f"已暂停：{type(exc).__name__}: {exc}")
                     paused = True
                 time.sleep(0.25)
                 continue
-
             if paused:
                 overlay.show()
                 paused = False
                 window_t = time.perf_counter()
                 frames = 0
                 log.info("已恢复显示。")
-
             overlay.x, overlay.y = region["left"], region["top"]
-            layer = render_overlay_layer(int(region["width"]), int(region["height"]), detections, player_center,
-                                         hit_marks=hit_marks, hp_bars=hit_hp_bars, nav_step=nav_step, nav=navigator,
-                                         world=world_pos)
+            # 行动提示严格跟随预览决策的实际胜者：ATTACK=粗绿框+ATTACK NOW；MOVE/TRANSITION 接近高分怪=只画寻怪路线；
+            # PATROL/探索空平台不画怪路线也不显示攻击提示。两种提示互斥，避免“给攻击目标又画寻路”的语义冲突。
+            route_preview = None
+            route_screen: tuple = ()
+            route_label = None
+            attack_hint = None
+            decision = nav_step.decision if nav_step is not None else None
+            try:
+                chosen_item = chosen_monster_item(decision)
+                if chosen_item is not None and player_center is not None and world_pos is not None:
+                    if decision.intent == INTENT_ATTACK:
+                        # 只给决策选中的那只怪发攻击提示；若它刚好移出当前帧/匹配不上，本帧宁可不标也不抓别只。
+                        hit_idx = _match_target_detection(detections, chosen_item, player_center, world_pos, nav_cfg)
+                        if hit_idx is not None:
+                            attack_hint = (hit_idx, float(chosen_item.score))
+                    elif navigator.current_platform is not None and str(navigator.current_platform.id) != "__temp__":
+                        # 去寻怪：仅当胜者确实是 routable 的目标怪时画路线；与执行层共用 TravelPlanner 路网。
+                        route_preview = build_route_preview(navigator.planner, navigator.current_platform, world_pos,
+                                                            chosen_item, now, nav_cfg)
+                        route_screen = project_route(route_preview, player_center, world_pos, nav_cfg)
+                        if route_preview is not None and route_screen:
+                            route_label = (f"SEEK -> {route_preview.target_platform_id} score={route_preview.target_score:.1f} "
+                                           f"cost={route_preview.total_cost_px:.1f}px hops={route_preview.hops}"
+                                           + (" (same platform)" if route_preview.same_platform else ""))
+                        else:
+                            route_preview, route_screen, route_label = None, (), None
+            except Exception:
+                route_preview, route_screen, route_label, attack_hint = None, (), None, None
+            # 所有可见怪细框的 Utility score：取最近预览拍原始单列表 monster 项，按世界脚底投影与怪框最近唯一匹配（无 track_id）。
+            try:
+                monster_scores = _monster_score_map(detections, decision.scores if decision is not None else (), player_center, world_pos, navigator.cfg)
+            except Exception:
+                monster_scores = {}
+            layer = render_overlay_layer(int(region["width"]), int(region["height"]), detections, player_center, bars,
+                                         route_screen=route_screen, route_label=route_label, monster_scores=monster_scores,
+                                         attack_hint=attack_hint)
+            # 可见平台 ID 标签：黑底白字实心小牌，位于平台可见部分的水平中点（随世界坐标投影移动，不是顶部信息框）。
+            _draw_platform_labels(layer, navigator, player_center, world_pos)
             try:
                 overlay.update(layer)
             except Exception as exc:
@@ -1078,39 +712,29 @@ def _run_debug(args: argparse.Namespace) -> int:
                     paused = True
                 time.sleep(0.25)
                 continue
-
-            if snapshot_enabled and now - last_snapshot_t >= SNAPSHOT_INTERVAL_SEC:
+            if snapshot_enabled and now - last_snapshot_t >= SNAPSHOT_INTERVAL_SEC and getattr(frame, "ndim", 0) == 3:
                 last_snapshot_t = now
                 try:
                     shot = compose_snapshot(frame, layer)
-                    out_path = _snapshot_path(SNAPSHOT_DIR, snap_seq)
+                    out_path = SNAPSHOT_DIR / f"debug_{time.strftime('%Y%m%d_%H%M%S')}_{snap_seq:04d}.png"
                     save_snapshot_png(out_path, shot)
                     snap_seq += 1
                     log.info(f"snapshot #{snap_seq} -> {out_path}")
                 except Exception as exc:
-                    log.warn(f"snapshot 保存失败：{type(exc).__name__}: {exc}")
-
+                    log.warning(f"snapshot 保存失败：{type(exc).__name__}: {exc}")
             frames += 1
             if now - window_t >= 1.0:
-                counts = {name: 0 for name in PRINT_ORDER}
+                counts = {"monster": 0, "rope": 0}
                 for det in detections:
                     counts[det.cls_name] = counts.get(det.cls_name, 0) + 1
-                nav_txt = _format_nav_log(nav_step, navigator)
-                status_color = _log_colors_enabled()
-                hit_scan_txt = '#' + str(debug_hit_last_scanned_id) if debug_hit_last_scanned_id is not None else 'none'
+                rec_txt = "off"
                 if recorder is not None:
-                    record_txt = f"{recorder.lines_written}行 -> {recorder.path}"
-                elif record_stopped:
-                    record_txt = "stopped(error)"
-                elif record_enabled:
-                    record_txt = "waiting-map-name"
-                else:
-                    record_txt = "off"
-                log.info(f"{frames / (now - window_t):4.1f} FPS | " + " | ".join(f"{name} {counts.get(name, 0)} 个" for name in PRINT_ORDER)
-                         + f" | {nav_txt} | {_log_kv('dot', world_provider.last_status, status_color)}"
-                         + f" | {_log_kv('hit_scan', f'{hit_scan_txt}/{len(candidates)}cand', status_color)}"
-                         + f" | {_paint_param('hit_evidence', status_color)} {len(hit_marks)} 个" + (f" {[m[0] for m in hit_marks]}" if hit_marks else "")
-                         + f" | {_log_kv('record', record_txt, status_color)} (preview only, no keys sent)")
+                    rec_txt = f"{recorder.lines_written}行 -> {recorder.path}"
+                elif record_enabled and not record_stopped:
+                    rec_txt = "waiting-map-name"
+                route_txt = route_label or "ROUTE -"
+                log.info(f"{frames / max(1e-6, now - window_t):4.1f} FPS | monster {counts['monster']} 个 | rope {counts['rope']} 个 | "
+                         f"{_format_decision(nav_step, navigator) if nav_step is not None else 'DECISION -'} | {route_txt} | bars={len(bars)} | record={rec_txt} (preview only, no keys sent)")
                 frames = 0
                 window_t = now
     except KeyboardInterrupt:
@@ -1121,16 +745,14 @@ def _run_debug(args: argparse.Namespace) -> int:
             recorder = None
             try:
                 done_writer.close()
-                log.info(f"地图录制已保存：本次写入 {done_writer.lines_written} 条 -> {done_writer.path}"
-                         + ("（追加到历史文件）" if done_writer.existed else "（新文件）"))
+                log.info(f"地图录制已保存：本次写入 {done_writer.lines_written} 条 -> {done_writer.path}")
             except Exception as exc:
-                log.warn(f"地图录制收尾关闭失败：{type(exc).__name__}: {exc}（已写 {done_writer.lines_written} 条 -> {done_writer.path}）")
+                log.warning(f"地图录制收尾关闭失败：{type(exc).__name__}: {exc}")
         if record_keys is not None:
             try:
                 record_keys.stop()
             except Exception:
                 pass
-            record_keys = None
         if overlay is not None:
             try:
                 overlay.close()
@@ -1146,11 +768,9 @@ def _run_debug(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    _enable_console_ansi()
-    # 默认开启被动地图录制：只读键盘监听提权游戏需要管理员权限；与 record_map/main 一样自动请求 UAC 提权重启。
+    enable_console_ansi()
     if not args.no_record and not args.no_elevate and not ke.is_process_elevated():
         log.info("当前非管理员：默认地图录制需要只读键盘旁听提权游戏的按键（不发送任何键），即将请求 UAC 提权重启 debug。")
-        log.info("若只需预览叠加层、不需要录制行走地图：请按 Ctrl+C/关闭本窗口，改用 scripts\\debug.py --no-record（不提权）。")
         extra_args = sys.argv[1:] if argv is None else list(argv)
         ok, err = relaunch_elevated(__file__, extra_args)
         if not ok:
@@ -1158,7 +778,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.pause_on_exit:
                 _pause_on_exit()
             return 2
-        log.info("已请求管理员权限并在新管理员窗口启动 debug；请到新窗口查看日志并在游戏前台行走。本窗口可关闭。")
+        log.info("已请求管理员权限并在新窗口启动 debug。")
         if args.pause_on_exit:
             _pause_on_exit()
         return 0

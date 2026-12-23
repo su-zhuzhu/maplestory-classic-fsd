@@ -506,6 +506,166 @@ class KeyboardTimelineExecutor:
         finally:
             self._lock.release()
 
+    # ------------------------------------------------------------------ 动态方向校验的 D 出招
+    def play_attack(self, *, attack_key: str, resolve_direction, turn_lead_sec: float, pulse_sec: float,
+                    follow_sec: float, cancel_event: threading.Event | None = None, max_reaims: int = 8) -> PlaybackReport:
+        """方向键转向 + D 脉冲；在 D 真正按下前一刻调用 resolve_direction() 用最新帧重新校验/覆盖方向。
+
+        resolve_direction 为线程安全回调，返回 "left"/"right"；返回 None 表示目标已不可用 -> 不按 D 直接取消。
+        若想按方向与当前已按住方向不同：先松开旧方向键，再按新方向，并重新给一个 turn_lead_sec 转向提前量，
+        然后在真正发 D-down 前再次复核；最终 D-down 只会在最新方向已确认且对应方向键按住时发出。
+        仍复用执行器同一把播放锁、前台/F12/取消检查、held_keys 账本与异常有限重试松键。
+        """
+        with self._lifecycle_lock:
+            if self._closed:
+                raise KeyboardExecutionError("executor is closed")
+        if not self._lock.acquire(blocking=False):
+            raise ExecutorBusyError("executor is busy playing another timeline")
+        executed: list[ExecutedKeyEvent] = []
+        dir_key: str | None = None
+        try:
+            with self._lifecycle_lock:
+                if self._closed:
+                    raise KeyboardExecutionError("executor is closed")
+            if self.require_admin and not is_process_elevated():
+                raise NotElevatedError(
+                    "真实键盘执行器需要管理员权限：游戏是提权进程，非管理员 SendInput 会被 UIPI 拦截。"
+                    "请在管理员终端运行，或由主控制器用 UAC 提权重启后再调用。"
+                )
+            key_name_to_vk(attack_key)
+            turn_lead = float(turn_lead_sec)
+            pulse = float(pulse_sec)
+            follow = float(follow_sec)
+            if not all(math.isfinite(v) for v in (turn_lead, pulse, follow)) or turn_lead < 0.0 or pulse <= 0.0 or follow < 0.0:
+                raise ValueError("turn_lead/follow 必须是非负有限数，pulse 必须 >0")
+            if not callable(resolve_direction):
+                raise TypeError("resolve_direction 必须可调用")
+            if self.held_keys:
+                self._release_all_keys()
+            self._check_abort()
+            start_time = float(self._clock())
+            result: PlaybackReport | None = None
+            failure: BaseException | None = None
+            backend_exc: BaseException | None = None
+            rel: list[str] = []
+
+            def emit(key: str, down: bool, tag: str, scheduled_offset: float) -> None:
+                if down:
+                    self._check_abort()
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise PlaybackCancelledError("attack playback cancelled before key-down -> release held keys")
+                before = float(self._clock())
+                self.backend.send(key, bool(down))
+                with self._held_lock:
+                    if down:
+                        self._held.add(key)
+                    else:
+                        self._held.discard(key)
+                record = ExecutedKeyEvent(
+                    key=key, down=bool(down), scheduled_offset_sec=float(scheduled_offset),
+                    actual_offset_sec=float(before - start_time),
+                    lag_ms=float((before - start_time - float(scheduled_offset)) * 1000.0), tag=tag,
+                )
+                executed.append(record)
+                if self._on_event is not None:
+                    self._on_event(record)
+
+            with _TimerResolution(self.enable_timer_resolution):
+                try:
+                    # 1) 初始转向提示：先按方向键，给 turn_lead 提前量
+                    fresh = resolve_direction()
+                    if fresh not in ("left", "right"):
+                        raise PlaybackCancelledError("no live same-platform target at aim time -> D not pressed")
+                    direction = str(fresh)
+                    dir_key = direction
+                    emit(dir_key, True, "attack_aim", 0.0)
+                    aim_at = start_time + turn_lead
+                    reaims = 0
+                    while True:
+                        self._wait_until(aim_at, executed, cancel_event)
+                        # 2) D 真正按下前最后一刻：用最新帧重新校验/覆盖方向
+                        fresh = resolve_direction()
+                        if fresh not in ("left", "right"):
+                            raise PlaybackCancelledError("same-platform target lost before D-down -> D not pressed")
+                        fresh = str(fresh)
+                        if fresh == direction:
+                            break
+                        # 方向被覆盖：松开旧方向，按新方向，重新给转向提前量，再复核
+                        before = float(self._clock())
+                        self.backend.send(dir_key, False)
+                        with self._held_lock:
+                            self._held.discard(dir_key)
+                        executed.append(ExecutedKeyEvent(key=dir_key, down=False, scheduled_offset_sec=float(max(0.0, before - start_time)),
+                                                          actual_offset_sec=float(before - start_time), lag_ms=0.0, tag="attack_reaim_release"))
+                        direction = fresh
+                        dir_key = direction
+                        before2 = float(self._clock())
+                        self.backend.send(dir_key, True)
+                        with self._held_lock:
+                            self._held.add(dir_key)
+                        executed.append(ExecutedKeyEvent(key=dir_key, down=True, scheduled_offset_sec=float(max(0.0, before2 - start_time)),
+                                                          actual_offset_sec=float(before2 - start_time), lag_ms=0.0, tag="attack_aim_override"))
+                        reaims += 1
+                        if reaims >= int(max_reaims):
+                            # 连续覆盖达到上限：已按最后一次最新方向重按，立即以该方向出招，避免无界重试。
+                            direction = fresh
+                            break
+                        # 重新给转向提前量，再在真正 D down 前复核
+                        aim_at = float(self._clock()) + turn_lead
+                    # 3) 此刻方向键与最新同平台目标一致 -> 真正发 D down
+                    down_before = float(self._clock())
+                    emit(attack_key, True, "attack", max(0.0, down_before - start_time))
+                    down_time = float(self._clock())
+                    self._wait_until(down_time + pulse, executed, cancel_event)
+                    up_before = float(self._clock())
+                    emit(attack_key, False, "attack", max(0.0, down_time + pulse - start_time))
+                    self._wait_until(up_before + follow, executed, cancel_event)
+                    end_before = float(self._clock())
+                    emit(dir_key, False, "attack_aim_end", max(0.0, up_before + follow - start_time))
+                    duration = float(self._clock() - start_time)
+                    result = PlaybackReport(events=tuple(executed), duration_sec=duration, origin_earliest_sec=0.0, completed=True)
+                except KeyboardExecutionError as exc:
+                    if not exc.events:
+                        exc.events = tuple(executed)
+                    failure = exc
+                except (KeyboardInterrupt, SystemExit) as exc:
+                    failure = exc
+                except BaseException as exc:
+                    backend_exc = exc
+                finally:
+                    rel = self._release_all_keys()
+            if failure is not None:
+                if rel:
+                    try:
+                        failure.release_errors = tuple(rel)
+                    except Exception:
+                        pass
+                raise failure
+            if backend_exc is not None:
+                suffix = f"; release errors: {rel}" if rel else ""
+                wrapped = KeyboardExecutionError(f"keyboard backend failed: {type(backend_exc).__name__}: {backend_exc}{suffix}", tuple(executed))
+                wrapped.release_errors = tuple(rel)
+                raise wrapped from backend_exc
+            if rel:
+                stuck = KeyboardExecutionError(f"keyboard release failed; unreleased keys: {self.held_keys}; errors: {rel}", tuple(executed))
+                stuck.release_errors = tuple(rel)
+                raise stuck
+            assert result is not None
+            return result
+        finally:
+            self._lock.release()
+
+    def play_attack_async(self, *, attack_key: str, resolve_direction, turn_lead_sec: float, pulse_sec: float,
+                          follow_sec: float, cancel_event: threading.Event | None = None) -> Future:
+        """后台线程执行 play_attack；Future.result() 规则同 play_async。"""
+        with self._lifecycle_lock:
+            if self._closed:
+                raise KeyboardExecutionError("executor is closed")
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="key-timeline")
+            return self._pool.submit(self.play_attack, attack_key=attack_key, resolve_direction=resolve_direction,
+                                     turn_lead_sec=turn_lead_sec, pulse_sec=pulse_sec, follow_sec=follow_sec, cancel_event=cancel_event)
+
     # ------------------------------------------------------------------ 异步接口
     def play_async(self, timeline: KeyTimeline, *, cancel_event: threading.Event | None = None) -> Future:
         """后台线程播放；Future.result() 返回 PlaybackReport 或抛对应 KeyboardExecutionError（含 PlaybackCancelledError）。"""

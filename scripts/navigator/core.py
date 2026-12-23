@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+"""core.py —— Navigator：把降频 Utility 决策层与原频率执行层组装成每帧 update(obs) -> NavStep。
+
+2026-12-24 重构后的完整关系：
+    Observation(当前帧无 ID 怪框) -> [按决策拍] UtilityDecider.decide() -> Decision(intent, target_platform_id, direction?)
+                                 -> [每帧] NavigationExecutor.step() -> NavCommand / FightIntent / release
+学习闭环不在这里：main 在 D 真实按下时让 HpBarSampler 用最新帧同平台目标开样本，之后把新血条事件写进 HitRateGrid；
+UtilityDecider 每拍只读 HitRateGrid 的后验均值/UCB。本类不保留任何 track_id、注意力框或多档 bubble。
+"""
+from __future__ import annotations
+
+import random
+
+from humanlike_control import DIR_LEFT, DIR_RIGHT, HumanlikeConfig, MotionComposer
+
+from hit_rate_grid import HitRateConfig, HitRateGrid
+
+from .config import NavigatorConfig
+from .constants import INTENT_ATTACK, INTENT_CLIMB_OFF, INTENT_MOVE, INTENT_PATROL, INTENT_TRANSITION, TEMP_PLATFORM_ID, _EPS
+from .execution import NavigationExecutor
+from .map_data import MapData, Platform, Rope
+from .observation import Decision, FightIntent, NavCommand, NavStep, Observation
+from .routing import TravelPlanner
+from .utility import UtilityDecider
+from .world import WorldPos
+
+
+class Navigator:
+    """喂入每帧 Observation，取出 NavStep。顶层决策降频；执行层每帧原频率闭环。"""
+
+    def __init__(self, map_data: MapData | None = None, *, grid: HitRateGrid | None = None,
+                 hcfg: HumanlikeConfig | None = None, config: NavigatorConfig | None = None,
+                 rng: random.Random | None = None) -> None:
+        md = map_data or MapData()
+        self.platforms: tuple[Platform, ...] = tuple(md.platforms)
+        self.ropes: tuple[Rope, ...] = tuple(md.ropes)
+        self.has_map = bool(self.platforms)
+        self.cfg = config or NavigatorConfig()
+        self.grid = grid if grid is not None else HitRateGrid(HitRateConfig(), load=False)
+        self.rng = rng if rng is not None else random.Random()
+        self.hcfg = hcfg or HumanlikeConfig()
+        self.composer = MotionComposer(self.hcfg, self.rng)
+        self.planner = TravelPlanner(md, self.cfg, self.rng)
+        self.decider = UtilityDecider(self.grid, self.cfg, md, planner=self.planner)
+        self.executor = NavigationExecutor(md, self.cfg, planner=self.planner, hcfg=self.hcfg, rng=self.rng, composer=self.composer)
+        # 执行层 D 前方向重校验与采样层共用决策层的 Attack 资格（包络/均值/未知格限制）。
+        self.executor.attack_eligibility = self.decider.execution_attack_eligible
+        self._events: list[str] = []
+        self._motion_hist: list[tuple[float, float]] = []
+        self._decision: Decision | None = None
+        self._last_decision_at: float | None = None
+        self._last_decision_announced: tuple | None = None
+        # debug 只读预览状态（不运行执行层宏动作，不提交决策承诺/冷却）
+        self._preview_decision: Decision | None = None
+        self._preview_items: tuple = ()
+        self._preview_at: float | None = None
+        self.reset()
+
+    # ================================================================== 生命周期 / 只读属性
+    def reset(self) -> None:
+        """暂停恢复/重新开始：清瞬态决策承诺、平台锁与执行动作；保留网格学习器与探索记忆。"""
+        self.executor.reset()
+        self.decider.reset()
+        self._motion_hist = []
+        self._decision = None
+        self._last_decision_at = None
+        self._last_decision_announced = None
+        self._events = []
+        self._preview_decision = None
+        self._preview_items = ()
+        self._preview_at = None
+
+    @property
+    def token(self) -> int:
+        return self.executor.token
+
+    @property
+    def current_platform(self) -> Platform | None:
+        return self.executor.current_platform
+
+    @current_platform.setter
+    def current_platform(self, value: Platform | None) -> None:
+        self.executor.current_platform = value
+
+    @property
+    def facing(self) -> str:
+        return self.executor.facing
+
+    @property
+    def phase(self) -> str:
+        return self.executor.phase
+
+    @property
+    def decision(self) -> Decision | None:
+        return self._decision
+
+    @property
+    def target_platform_id(self) -> str | None:
+        return None if self._decision is None else self._decision.target_platform_id
+
+    @property
+    def locked_platform_id(self) -> str | None:
+        return self.decider.locked_platform_id
+
+    @property
+    def transition_kind(self) -> str | None:
+        return self.executor.transition_kind
+
+    @property
+    def target_platform(self) -> Platform | None:
+        return self.executor._target_platform
+
+    # ================================================================== 观测趋势 / 主入口
+    def _record_motion(self, now: float, anchor: tuple[float, float] | None) -> str | None:
+        if anchor is None:
+            self._motion_hist = []
+            return None
+        ax = float(anchor[0])
+        self._motion_hist.append((now, ax))
+        horizon = float(self.cfg.movement_trend_window_sec)
+        while len(self._motion_hist) > 2 and now - self._motion_hist[0][0] > horizon + _EPS:
+            self._motion_hist.pop(0)
+        if len(self._motion_hist) >= 2:
+            dx = self._motion_hist[-1][1] - self._motion_hist[0][1]
+            if dx > 1.5:
+                return DIR_RIGHT
+            if dx < -1.5:
+                return DIR_LEFT
+        return None
+
+    def _record_motion_only(self, anchor: tuple[float, float] | None, now: float) -> None:
+        # _record_motion 同时返回趋势；单独每帧调用保持短窗最新。
+        self._record_motion(now, anchor)
+
+    def update(self, obs: Observation) -> NavStep:
+        now = float(obs.now)
+        self._events = []
+        anchor = None
+        if obs.anchor is not None:
+            try:
+                ax, ay = float(obs.anchor[0]), float(obs.anchor[1])
+                if ax == ax and ay == ay and abs(ax) != float("inf") and abs(ay) != float("inf"):
+                    anchor = (ax, ay)
+            except (TypeError, ValueError, IndexError):
+                anchor = None
+        if anchor is None:
+            self._motion_hist = []
+            cmd, release, fight, events = self.executor.step(obs, None, now)
+            self._events.extend(events)
+            return NavStep(decision=self._decision, command=cmd, release=release, fight=fight, events=tuple(self._events),
+                           phase=self.executor.phase, intent=self._decision.intent if self._decision is not None else "")
+
+        # 先用最新观测做平台同步（粘性/宽限），决策拍才能用当前平台算可达距离。
+        # 同步产生的事件必须与随后执行层事件一起输出：先清空上次事件，step(keep_events=True) 不再抹掉它们。
+        self.executor.events = []
+        self.executor._sync_platform(anchor, obs.world, float(obs.viewport_width), now)
+        moving = self._record_motion(now, anchor) or self.executor.moving_direction
+        need_decision = self._last_decision_at is None or now - self._last_decision_at + _EPS >= float(self.cfg.decision_period_sec)
+        if need_decision:
+            decision = self.decider.decide(
+                now, anchor=anchor, world=obs.world, monsters=obs.monsters,
+                current_platform=self.executor.current_platform, facing=self.executor.facing,
+                moving_direction=moving, on_rope=self.executor.on_rope, rope_id=self.executor.rope_id,
+                in_transit_to=self.executor.in_transit_to,
+            )
+            self._last_decision_at = now
+            self._decision = decision
+            if self.executor.current_platform is not None and str(self.executor.current_platform.id) != TEMP_PLATFORM_ID:
+                self.decider.note_visited(str(self.executor.current_platform.id))
+            sig = (decision.intent, decision.target_platform_id, decision.direction, decision.locked_platform_id)
+            if sig != self._last_decision_announced:
+                self._last_decision_announced = sig
+                self._events.append(
+                    f"[nav] DECISION {decision.intent} platform={decision.target_platform_id or '-'} dir={decision.direction or '-'} "
+                    f"score={decision.score:.1f} lock={decision.locked_platform_id or '-'} ({decision.reason})"
+                )
+        cmd, release, fight, events = self.executor.step(obs, self._decision, now, keep_events=True)
+        self._events.extend(events)
+        if self.executor.current_platform is not None and str(self.executor.current_platform.id) != TEMP_PLATFORM_ID:
+            self.decider.note_visited(str(self.executor.current_platform.id))
+        intent = self._decision.intent if self._decision is not None else ""
+        return NavStep(decision=self._decision, command=cmd, release=release, fight=fight, events=tuple(self._events),
+                       phase=self.executor.phase, intent=intent)
+
+    # ================================================================== debug 只读打分预览
+    @property
+    def preview_items(self) -> tuple:
+        return self._preview_items
+
+    def preview_update(self, obs: Observation) -> NavStep:
+        """只读预览（debug 专用）：同步平台归属 + 降频调用 UtilityDecider.preview()，不执行任何宏动作/不发键/不写状态。
+
+        与生产决策同一套单列表打分（所有可见怪都入列），但：
+          * 不进入 Jump/Drop/Climb 等有状态物理阶段，因此不会出现 debug 不按键却卡 DROP_POSITION、进而锁死目标的情况；
+          * preview() 在 decider 状态副本上运行，不消耗未知格探索冷却、不提交 committed/方向保持；
+          * 返回的 NavStep.command/fight 恒为空，决策文字仅用于审核 score/gate/路线。
+        """
+        now = float(obs.now)
+        anchor = None
+        if obs.anchor is not None:
+            try:
+                ax, ay = float(obs.anchor[0]), float(obs.anchor[1])
+                if ax == ax and ay == ay and abs(ax) != float("inf") and abs(ay) != float("inf"):
+                    anchor = (ax, ay)
+            except (TypeError, ValueError, IndexError):
+                anchor = None
+        # 预览实例里的 executor 只用于同步“我在哪个平台”的只读上下文；绝不调用 executor.step()。
+        self.executor.events = []
+        if anchor is None:
+            self._motion_hist = []
+            return NavStep(decision=self._preview_decision, command=None, release=False, fight=None,
+                           events=tuple(self.executor.events), phase="PREVIEW",
+                           intent=self._preview_decision.intent if self._preview_decision is not None else "")
+        self.executor._sync_platform(anchor, obs.world, float(obs.viewport_width), now)
+        moving = self._record_motion(now, anchor)
+        need = self._preview_at is None or now - self._preview_at + _EPS >= float(self.cfg.decision_period_sec)
+        if need:
+            decision = self.decider.preview(
+                now, anchor=anchor, world=obs.world, monsters=obs.monsters,
+                current_platform=self.executor.current_platform, facing=self.executor.facing,
+                moving_direction=moving, on_rope=False, rope_id=None, in_transit_to=None,
+            )
+            self._preview_at = now
+            self._preview_decision = decision
+            self._preview_items = tuple(decision.scores)
+        decision = self._preview_decision
+        return NavStep(decision=decision, command=None, release=False, fight=None,
+                       events=tuple(self.executor.events), phase="PREVIEW", intent=decision.intent if decision is not None else "")

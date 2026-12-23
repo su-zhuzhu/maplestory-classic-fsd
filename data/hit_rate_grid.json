@@ -1,0 +1,97 @@
+{
+  "cells": [
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 1,
+      "iy": 0
+    },
+    {
+      "attempts": 2,
+      "hits": 2,
+      "ix": 2,
+      "iy": -1
+    },
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 3,
+      "iy": 0
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 4,
+      "iy": -4
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 5,
+      "iy": 3
+    },
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 6,
+      "iy": -2
+    },
+    {
+      "attempts": 2,
+      "hits": 2,
+      "ix": 6,
+      "iy": -1
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 7,
+      "iy": 2
+    },
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 8,
+      "iy": -4
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 9,
+      "iy": -1
+    },
+    {
+      "attempts": 2,
+      "hits": 2,
+      "ix": 9,
+      "iy": 0
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 9,
+      "iy": 3
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 10,
+      "iy": -4
+    },
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 10,
+      "iy": -1
+    }
+  ],
+  "params": {
+    "alpha0": 1.0,
+    "beta0": 1.0,
+    "cell_height_px": 20.0,
+    "cell_width_px": 20.0,
+    "reliable_min_attempts": 8,
+    "ucb_weight": 0.5
+  },
+  "version": 1
+}

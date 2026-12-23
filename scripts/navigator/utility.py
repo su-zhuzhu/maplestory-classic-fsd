@@ -1,0 +1,442 @@
+# -*- coding: utf-8 -*-
+"""utility.py —— 单一候选列表的 Utility 决策层（纯逻辑；降频调用，不读画面/不发键）。
+
+用户确认的口径：
+  * 不再分 Attack 候选池 / Transition 候选池。每个当前帧可见怪是一个瞬态目标项，只有一个 score：
+        收益(命中率后验均值 + 不确定性 UCB 折算) - 从当前帧算起的可到达距离成本 - 转身惩罚 + 移动趋势补偿。
+    同平台成本=剩余走路距离；异平台成本=路网 Dijkstra 求出的到目标平台全部换层+步行代价。
+    最高分怪决定意图：同平台且命中后验均值够 -> ATTACK，否则 MOVE_TO；异平台 -> TRANSITION。
+  * 废除注意力框与多帧 track 确认；所有当前帧有效检测框直接入列，没有 track_id/observed。
+  * 不设硬平台锁/候选过滤：所有当前帧可见怪都进入同一列表打分；平台 ID 只是动作目标参数。
+    目标/方向粘性由连续性加分、切换 margin+confirm 延迟、MOVE 方向最小保持与 ATTACK 授权即时撤销提供。
+    在绳上的 ClimbOff 与其他项同一个列表打分，但挑战当前动作时有额外高切换门槛。
+  * Patrol 是保底项；同一列表还包含低优先级的平台探索项，使没有可见怪时仍能离开逛完的平台。
+  * 降频：由 Navigator 按 decision_period_sec 调用；切换意图/平台需领先 margin 并持续 confirm_sec。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import copy
+import math
+
+from humanlike_control import DIR_LEFT, DIR_RIGHT
+
+from hit_rate_grid import HitRateGrid
+
+from .config import NavigatorConfig
+from .constants import (
+    INTENT_ATTACK, INTENT_CLIMB_OFF, INTENT_MOVE, INTENT_PATROL, INTENT_TRANSITION, TEMP_PLATFORM_ID, _EPS,
+)
+from .map_data import MapData, Platform, _monster_platform
+from .observation import Decision, ScoreItem
+from .routing import RoutePlan, TravelPlanner
+from .world import WorldPos
+
+
+@dataclass(frozen=True)
+class MonsterCandidate:
+    """当前帧一只怪的瞬态候选（帧内没有持久 ID）。"""
+    box: object
+    platform_id: str
+    dx_px: float          # 怪框中心x - 玩家锚点x
+    dy_px: float          # 怪框底边(脚底)y - 玩家脚底y
+    platform: Platform | None
+
+
+def box_xyxy(box) -> tuple[float, float, float, float] | None:
+    try:
+        x1, y1, x2, y2 = float(box.x1), float(box.y1), float(box.x2), float(box.y2)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def classify_monsters(monsters, *, anchor: tuple[float, float] | None, world: WorldPos | None,
+                      current_platform: Platform | None, platforms: tuple[Platform, ...],
+                      cfg: NavigatorConfig) -> list[MonsterCandidate]:
+    """把当前帧怪框归属到平台并算脚底相对偏移；无 map/世界坐标时全部暂属当前临时平台。"""
+    if anchor is None or current_platform is None:
+        return []
+    try:
+        ax, ay = float(anchor[0]), float(anchor[1])
+    except (TypeError, ValueError, IndexError):
+        return []
+    if not (math.isfinite(ax) and math.isfinite(ay)):
+        return []
+    feet_y = ay + float(cfg.feet_offset_y_px)
+    real_mode = bool(platforms and world is not None and str(current_platform.id) != TEMP_PLATFORM_ID)
+    out: list[MonsterCandidate] = []
+    for box in monsters or ():
+        xy = box_xyxy(box)
+        if xy is None:
+            continue
+        x1, y1, x2, y2 = xy
+        dx = (x1 + x2) / 2.0 - ax
+        dy = y2 - feet_y
+        if real_mode:
+            mx = float(world.x) + dx / float(cfg.px_per_mm_x)
+            my = float(world.y) + dy / float(cfg.px_per_mm_y)
+            p = _monster_platform(platforms, mx, my, cfg)
+            if p is None:
+                continue
+            out.append(MonsterCandidate(box, str(p.id), dx, dy, p))
+        else:
+            out.append(MonsterCandidate(box, str(current_platform.id), dx, dy, current_platform))
+    return out
+
+
+def resolve_attack_direction(monsters, *, anchor, world, current_platform, platforms, cfg,
+                             target_platform_id: str | None, hint_direction: str | None,
+                             eligibility=None, strict_direction: bool = False):
+    """执行/采样层在 D 真实按下前后用最新帧同平台目标做资格与方向校验。
+
+    返回 (fresh_direction | None, chosen_candidate | None)。
+    - 只接受实际在目标平台上的当前帧怪框。
+    - eligibility(dx_px, dy_px)->bool 若提供：候选还必须通过 attack envelope / 后验均值 / 未知格限制。
+    - strict_direction=True：只允许与已授权方向 hint_direction 相同的同侧候选；该侧没有合格目标就返回 (None,None)，
+      禁止“提示侧没目标就退回任意同平台怪”去抓反方向/几百像素外的怪。
+    - strict_direction=False 仅保留旧离线调用兼容：优先提示侧，否则取全部合格候选最近。
+    """
+    if target_platform_id is None:
+        return None, None
+    cands = [c for c in classify_monsters(monsters, anchor=anchor, world=world, current_platform=current_platform,
+                                          platforms=platforms, cfg=cfg)
+             if str(c.platform_id) == str(target_platform_id)]
+    if eligibility is not None:
+        cands = [c for c in cands if eligibility(float(c.dx_px), float(c.dy_px))]
+    if not cands:
+        return None, None
+
+    def key(c: MonsterCandidate):
+        return (abs(c.dx_px), abs(c.dy_px), float(c.box.x1), float(c.box.y2))
+
+    on_hint = [c for c in cands if (hint_direction == DIR_RIGHT and c.dx_px > _EPS) or (hint_direction == DIR_LEFT and c.dx_px < -_EPS)]
+    if strict_direction:
+        if hint_direction not in (DIR_LEFT, DIR_RIGHT) or not on_hint:
+            return None, None
+        chosen = min(on_hint, key=key)
+    else:
+        chosen = min(on_hint or cands, key=key)
+    if abs(chosen.dx_px) <= _EPS:
+        fresh = hint_direction if hint_direction in (DIR_LEFT, DIR_RIGHT) else DIR_RIGHT
+    else:
+        fresh = DIR_RIGHT if chosen.dx_px > 0 else DIR_LEFT
+    return fresh, chosen
+
+
+class UtilityDecider:
+    """单列表 Utility 打分 + 平台锁 + 降频滞回（纯逻辑，可完全离线测试）。"""
+
+    def __init__(self, grid: HitRateGrid, cfg: NavigatorConfig, map_data: MapData | None = None, *, planner: TravelPlanner | None = None) -> None:
+        self.grid = grid
+        self.cfg = cfg
+        md = map_data or MapData()
+        self.platforms: tuple[Platform, ...] = tuple(md.platforms)
+        self.planner = planner or TravelPlanner(md, cfg)
+        # 兼容只读诊断属性：硬平台锁已废除，恒为 None（平台 ID 仍作为动作目标参与 key/连续性加分）。
+        self._locked_platform_id: str | None = None
+        self._committed: Decision | None = None
+        self._pending_key: tuple[str, str | None] | None = None
+        self._pending_since: float | None = None
+        self._visited: set[str] = set()
+        self._last_exploratory_attack_at: float | None = None   # 仅尝试数为0的未知格 ATTACK 承诺计时（冷却门控）
+        # 同平台 MOVE_TO 方向滞回：当前已承诺的移动方向、所属平台及开始时间
+        self._move_direction: str | None = None
+        self._move_direction_platform: str | None = None
+        self._move_direction_since: float | None = None
+        self.last_items: tuple[ScoreItem, ...] = ()       # 最近一拍原始打分项（未滞回/未筛选，供 debug 路线示意）
+
+    # ------------------------------------------------------------------ 只读状态
+    @property
+    def locked_platform_id(self) -> str | None:
+        return self._locked_platform_id
+
+    @property
+    def committed(self) -> Decision | None:
+        return self._committed
+
+    def reset(self) -> None:
+        """前台暂停恢复：清瞬态承诺/方向计时/原始打分项，保留探索记忆与地图/学习器。"""
+        self._locked_platform_id = None
+        self._committed = None
+        self._pending_key = None
+        self._pending_since = None
+        self._last_exploratory_attack_at = None
+        self._move_direction = None
+        self._move_direction_platform = None
+        self._move_direction_since = None
+        self.last_items = ()
+
+    def note_visited(self, platform_id: str | None) -> None:
+        if platform_id is not None and str(platform_id) != TEMP_PLATFORM_ID:
+            self._visited.add(str(platform_id))
+
+    # ------------------------------------------------------------------ Attack 资格（决策/执行/采样共用）
+    def attack_target_eligible(self, dx_px: float, dy_px: float, *, now: float | None = None) -> tuple[bool, str]:
+        """同一套 Attack 硬资格：物理包络 + 未知格更紧水平包络 + 后验均值 + 未知格冷却。
+
+        now=None 用于执行/采样层复核“已获 ATTACK 授权的本次出招”：不再检查冷却（授权时已消耗），
+        但仍严格检查同包络、未知格240px限制与后验均值；已知 Miss 格/包络外一律不合格。
+        """
+        cfg = self.cfg
+        dx, dy = float(dx_px), float(dy_px)
+        est = self.grid.estimate(dx, dy)
+        if abs(dx) > float(cfg.attack_max_abs_dx_px) + _EPS:
+            return False, "outside_attack_envelope"
+        if not (-float(cfg.attack_max_dy_up_px) - _EPS <= dy <= float(cfg.attack_max_dy_down_px) + _EPS):
+            return False, "outside_attack_envelope"
+        if int(est.attempts) == 0 and abs(dx) > float(cfg.attack_unknown_max_abs_dx_px) + _EPS:
+            return False, "outside_unknown_attack_envelope"
+        if float(est.mean) + _EPS < float(cfg.attack_intent_min_mean):
+            return False, "posterior_mean_low"
+        if now is not None and int(est.attempts) == 0 and self._last_exploratory_attack_at is not None:
+            if (float(now) - float(self._last_exploratory_attack_at)) + _EPS < float(cfg.exploratory_attack_cooldown_sec):
+                return False, "unknown_cell_explore_cooldown"
+        return True, "attack_ok"
+
+    def execution_attack_eligible(self, dx_px: float, dy_px: float) -> bool:
+        """执行/采样层回调：只读复核候选是否仍具 Attack 资格（不改变决策状态/冷却计时）。"""
+        ok, _reason = self.attack_target_eligible(dx_px, dy_px, now=None)
+        return bool(ok)
+
+    def preview(self, now: float, **kwargs) -> Decision:
+        """只读预览：在状态快照副本上跑同一 decide()，不提交承诺、不消耗探索冷却/方向计时、不改原 decider。"""
+        clone = copy.copy(self)
+        return clone.decide(now, **kwargs)
+
+    # ------------------------------------------------------------------ 打分
+    def _monster_item(self, c: MonsterCandidate, *, now: float, anchor_x: float, current_platform: Platform | None,
+                      world: WorldPos | None, heading: str, moving_direction: str | None,
+                      committed: Decision | None) -> tuple[ScoreItem, str, str | None, RoutePlan | None]:
+        cfg = self.cfg
+        est = self.grid.estimate(c.dx_px, c.dy_px)
+        desired = DIR_RIGHT if c.dx_px > _EPS else (DIR_LEFT if c.dx_px < -_EPS else heading)
+        reward = float(cfg.attack_reward_px) * float(est.ucb)
+        same = current_platform is not None and str(c.platform_id) == str(current_platform.id)
+        route: RoutePlan | None = None
+        if world is not None:
+            target_world_x = float(world.x) + c.dx_px / float(cfg.px_per_mm_x)
+            target_world_y = float(world.y) + c.dy_px / float(cfg.px_per_mm_y)
+        else:
+            target_world_x = target_world_y = None
+        gate = "attack_ok"
+        if same:
+            walk = abs(c.dx_px) * float(cfg.walk_cost_px_per_px)
+            effective_dir = desired
+            # Attack 硬资格门控与执行/采样复核共用同一方法：物理包络 + 未知格更紧水平包络 + 后验均值 + 未知探索冷却。
+            allowed_attack, gate = self.attack_target_eligible(c.dx_px, c.dy_px, now=now)
+            intent = INTENT_ATTACK if allowed_attack else INTENT_MOVE
+        else:
+            target_p = self.planner.by_id.get(str(c.platform_id))
+            route = self.planner.plan(current_platform, float(world.x) if world is not None else 0.0, target_p, now) if world is not None else None
+            if route is None or not route.steps:
+                return (ScoreItem(kind="monster_unreachable", score=float("-inf"), target_platform_id=c.platform_id,
+                                  dx_px=c.dx_px, dy_px=c.dy_px, p_mean=est.mean, p_ucb=est.ucb,
+                                  cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts, detail="no route"),
+                        INTENT_PATROL, None, None)
+            # 可到达距离 = 路网换层及落点前步行 + 落点后在目标平台走到怪脚下的剩余步行（同单位换算 px）。
+            dest_walk = abs(float(target_world_x) - float(route.steps[-1].landing_x)) * float(cfg.px_per_mm_x) * float(cfg.walk_cost_px_per_px)
+            walk = float(route.cost_px) + float(dest_walk)
+            effective_dir = route.steps[0].direction or desired
+            intent = INTENT_TRANSITION
+        turn = float(cfg.turn_penalty_px) if effective_dir != heading and effective_dir in (DIR_LEFT, DIR_RIGHT) else 0.0
+        trend = float(cfg.movement_trend_bonus_px) if moving_direction is not None and effective_dir == moving_direction else 0.0
+        continuity = 0.0
+        if committed is not None and str(committed.target_platform_id) == str(c.platform_id):
+            continuity = float(cfg.action_continuity_bonus_px)
+        # 同平台趋向目标的方向用目标侧；异平台 direction 提示用路网第一跳执行方向。
+        direction_hint = desired if same else effective_dir
+        score = reward - float(walk) - turn + trend + continuity
+        detail = f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} route={'same' if same else 'graph'} gate={gate}"
+        return (ScoreItem(kind="monster", score=score, target_platform_id=str(c.platform_id), direction=direction_hint,
+                          dx_px=c.dx_px, dy_px=c.dy_px, walk_cost=float(walk), p_mean=est.mean, p_ucb=est.ucb,
+                          cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts, detail=detail,
+                          target_world_x=target_world_x, target_world_y=target_world_y),
+                intent, direction_hint, route)
+
+    def _explore_items(self, *, now: float, current_platform: Platform | None, world: WorldPos | None,
+                       covered_platforms: set[str], heading: str, moving_direction: str | None,
+                       committed: Decision | None) -> list[tuple[ScoreItem, RoutePlan]]:
+        cfg = self.cfg
+        if not self.platforms or current_platform is None or world is None:
+            return []
+        out: list[tuple[ScoreItem, RoutePlan]] = []
+        for p in self.platforms:
+            pid = str(p.id)
+            if pid == str(current_platform.id) or pid in covered_platforms:
+                continue
+            plan = self.planner.plan(current_platform, float(world.x), p, now)
+            if plan is None or not plan.steps:
+                continue
+            first = plan.steps[0].direction or heading
+            turn = float(cfg.turn_penalty_px) if first != heading and first in (DIR_LEFT, DIR_RIGHT) else 0.0
+            trend = float(cfg.movement_trend_bonus_px) if moving_direction is not None and first == moving_direction else 0.0
+            unvisited = pid not in self._visited
+            value = float(cfg.exploration_reward_px) + (float(cfg.explore_unvisited_bonus_px) if unvisited else -float(cfg.explore_revisit_penalty_px))
+            continuity = 0.0
+            if committed is not None and committed.target_platform_id == pid and committed.intent == INTENT_TRANSITION:
+                continuity = float(cfg.action_continuity_bonus_px)
+            score = value - float(plan.cost_px) - turn + trend + continuity
+            out.append((ScoreItem(kind="patrol_platform", score=score, target_platform_id=pid, direction=first,
+                                  walk_cost=float(plan.cost_px), detail=("unvisited" if unvisited else "visited") + f" cost={plan.cost_px:.1f}"),
+                        plan))
+        return out
+
+    def decide(self, now: float, *, anchor: tuple[float, float], world: WorldPos | None, monsters,
+               current_platform: Platform | None, facing: str = DIR_RIGHT, moving_direction: str | None = None,
+               on_rope: bool = False, rope_id: str | None = None, in_transit_to: str | None = None) -> Decision:
+        """执行一次（降频后的）完整决策：所有可见怪公平入列打分，无硬平台锁过滤，带软承诺与切换滞回。"""
+        cfg = self.cfg
+        now = float(now)
+        heading = moving_direction or facing or DIR_RIGHT
+        committed_for_bonus = self._committed
+        current_id = None if current_platform is None else str(current_platform.id)
+        # 不按“锁定平台”过滤候选：当前帧所有可归属平台的怪都参与打分；靠近的贴脸怪不会被去别台的路线饿死。
+        all_cands = classify_monsters(monsters, anchor=anchor, world=world, current_platform=current_platform,
+                                      platforms=self.platforms, cfg=cfg)
+        cands = all_cands
+
+        # ---------------- 单一列表打分 ----------------
+        raw_items: list[tuple[ScoreItem, str, str | None]] = []
+        for c in cands:
+            item, intent, direction, _route = self._monster_item(c, now=now, anchor_x=float(anchor[0]), current_platform=current_platform,
+                                                                 world=world, heading=heading, moving_direction=moving_direction,
+                                                                 committed=committed_for_bonus)
+            raw_items.append((item, intent, direction))
+        covered = {str(c.platform_id) for c in all_cands}
+        for item, _plan in self._explore_items(now=now, current_platform=current_platform, world=world, covered_platforms=covered,
+                                               heading=heading, moving_direction=moving_direction, committed=committed_for_bonus):
+            raw_items.append((item, INTENT_TRANSITION, item.direction))
+        # 在绳上：ClimbOff 照常入列参与同一分数比较；挑战当前动作需额外高门槛（在提交阶段加）。
+        if on_rope:
+            best_mon = max(((it, intent, dr) for it, intent, dr in raw_items if it.kind == "monster"), key=lambda x: x[0].score, default=None)
+            target_pid = None if best_mon is None else best_mon[0].target_platform_id
+            if best_mon is not None and best_mon[0].direction in (DIR_LEFT, DIR_RIGHT):
+                off_dir = best_mon[0].direction
+            else:
+                off_dir = DIR_RIGHT if facing != DIR_LEFT else DIR_LEFT
+            base = float(cfg.climb_off_base_score)
+            reward_part = 0.0 if best_mon is None else max(0.0, float(best_mon[0].score))
+            score = base + 0.5 * reward_part
+            if committed_for_bonus is not None and committed_for_bonus.intent == INTENT_CLIMB_OFF:
+                score += float(cfg.action_continuity_bonus_px)
+            raw_items.append((ScoreItem(kind="climb_off", score=score, target_platform_id=target_pid, direction=off_dir,
+                                        detail=f"on_rope={rope_id or '-'} base={base:g} margin={cfg.climb_off_switch_margin:g}"),
+                              INTENT_CLIMB_OFF, off_dir))
+        # Patrol 永远存在的保底项。
+        patrol_score = float(cfg.patrol_baseline_score)
+        if committed_for_bonus is not None and committed_for_bonus.intent == INTENT_PATROL:
+            patrol_score += float(cfg.action_continuity_bonus_px)
+        raw_items.append((ScoreItem(kind="patrol", score=patrol_score, target_platform_id=current_id, direction=None,
+                                    detail="fallback"), INTENT_PATROL, None))
+
+        # 排序：分数高优先；同分确定性按 kind 优先级、平台 ID、方向；skip -inf unreachable diagnostics kept out of winner.
+        kind_rank = {"monster": 0, "climb_off": 1, "patrol_platform": 3, "patrol": 4}
+        valid = [(item, intent, direction) for item, intent, direction in raw_items if math.isfinite(item.score)]
+        valid.sort(key=lambda x: (-x[0].score, kind_rank.get(x[0].kind, 9), str(x[0].target_platform_id), str(x[0].direction)))
+        best_item, best_intent, best_dir = valid[0]
+        decision_reason = f"top:{best_item.kind} {best_item.detail}"
+        # ---------------- 同平台 MOVE_TO 方向滞回/最小保持 ----------------
+        # 只在“原始最高项是朝反方向的同平台 MOVE_TO”时介入：新方向既要等当前方向保持满 min_hold，
+        # 又必须比当前方向上的最好候选高出 reverse_margin 才准掉头；否则本拍仍选当前方向的 MOVE 候选。
+        if self._move_direction_platform != current_id:
+            self._move_direction = None
+            self._move_direction_platform = None
+            self._move_direction_since = None
+        held_dir = self._move_direction
+        if (best_intent == INTENT_MOVE and best_dir in (DIR_LEFT, DIR_RIGHT) and held_dir in (DIR_LEFT, DIR_RIGHT)
+                and best_dir != held_dir and best_item.target_platform_id is not None
+                and str(best_item.target_platform_id) == current_id and self._move_direction_since is not None):
+            held_alt = None
+            for it, it_intent, it_dir in raw_items:
+                if (it_intent == INTENT_MOVE and it_dir == held_dir and it.kind == "monster"
+                        and float(it.score) > float("-inf") and it.target_platform_id is not None
+                        and str(it.target_platform_id) == current_id):
+                    if held_alt is None or float(it.score) > float(held_alt[0].score):
+                        held_alt = (it, it_intent, it_dir)
+            if held_alt is not None:
+                elapsed = float(now) - float(self._move_direction_since)
+                advantage = float(best_item.score) - float(held_alt[0].score)
+                hold_ok = elapsed + _EPS >= float(cfg.move_direction_min_hold_sec)
+                margin_ok = advantage + _EPS >= float(cfg.move_direction_reverse_margin)
+                if not (hold_ok and margin_ok):
+                    best_item, best_intent, best_dir = held_alt
+                    decision_reason = (f"direction_hold:{held_dir} elapsed={max(0.0, elapsed):.2f}s/{float(cfg.move_direction_min_hold_sec):g}s "
+                                       f"reverse_adv={advantage:.1f}<margin{float(cfg.move_direction_reverse_margin):g} -> 保持当前移动方向")
+        raw = Decision(intent=best_intent, target_platform_id=best_item.target_platform_id, direction=best_dir,
+                       score=float(best_item.score), reason=decision_reason,
+                       decided_at=now, scores=tuple(it for it, _i, _d in raw_items),
+                       locked_platform_id=None, winner_kind=best_item.kind)
+        self.last_items = tuple(it for it, _i, _d in raw_items)
+
+        def commit(decision: Decision) -> Decision:
+            kind = decision.winner_kind
+            if kind == "monster" and decision.intent == INTENT_ATTACK:
+                top = max((it for it in decision.scores if it.kind == "monster" and math.isfinite(it.score)),
+                          key=lambda it: it.score, default=None)
+                if top is not None and int(top.attempts) == 0:
+                    # 未知格探索：在真正承诺 ATTACK 时消耗一次冷却；命中后均值升高走正常攻击，Miss 后均值降低不再攻击该格。
+                    self._last_exploratory_attack_at = now
+            # MOVE_TO 方向承诺计时：首拍或真正换向成功才重置 since；同向刷新不重置最小保持时间。
+            if decision.intent == INTENT_MOVE and decision.direction in (DIR_LEFT, DIR_RIGHT):
+                pid_txt = None if decision.target_platform_id is None else str(decision.target_platform_id)
+                if (self._move_direction != decision.direction or self._move_direction_platform != pid_txt
+                        or self._move_direction_since is None):
+                    self._move_direction = decision.direction
+                    self._move_direction_platform = pid_txt
+                    self._move_direction_since = now
+            else:
+                self._move_direction = None
+                self._move_direction_platform = None
+                self._move_direction_since = None
+            decision = replace(decision, locked_platform_id=None)
+            self._committed = decision
+            return decision
+
+        # ---------------- 降频滞回：挑战者需领先 margin 且持续 confirm_sec ----------------
+        committed = self._committed
+        if committed is None:
+            self._pending_key = None
+            self._pending_since = None
+            return commit(raw)
+        # ATTACK 授权不可滞回续命：一旦最新原始结果不再是同一方向/平台的合法 ATTACK（冷却、均值、包络失效或目标换侧），
+        # 立即撤销旧授权并采用新 raw，不走 margin/confirm 延迟。
+        if committed.intent == INTENT_ATTACK and not (raw.intent == INTENT_ATTACK and raw.key == committed.key and raw.direction == committed.direction):
+            self._pending_key = None
+            self._pending_since = None
+            return commit(raw)
+        if raw.key == committed.key:
+            # 同一意图+平台：只刷新瞬态方向/分数，不算切换；平台锁不变。（ATTACK 换方向已在上面立即撤销）
+            self._pending_key = None
+            self._pending_since = None
+            return commit(raw)
+        best_by_key: dict[tuple[str, str | None], float] = {}
+        for it, intent, _d in raw_items:
+            if not math.isfinite(it.score):
+                continue
+            key = (intent, it.target_platform_id)
+            best_by_key[key] = max(best_by_key.get(key, float("-inf")), float(it.score))
+        incumbent_score = best_by_key.get(committed.key, float("-inf"))
+        margin = float(cfg.decision_switch_margin)
+        if best_intent == INTENT_CLIMB_OFF:
+            margin += float(cfg.climb_off_switch_margin)
+        if math.isfinite(incumbent_score):
+            advantage = float(raw.score) - float(incumbent_score)
+        else:
+            advantage = float("inf")       # 当前承诺在新一拍已无合法候选（目标消失/路线失效）-> 允许进入确认延迟
+        if advantage + _EPS >= margin:
+            if self._pending_key == raw.key and self._pending_since is not None:
+                if now - float(self._pending_since) + _EPS >= float(cfg.decision_switch_confirm_sec):
+                    self._pending_key = None
+                    self._pending_since = None
+                    return commit(raw)
+            else:
+                self._pending_key = raw.key
+                self._pending_since = now
+        else:
+            self._pending_key = None
+            self._pending_since = None
+        # 保持旧承诺；但瞬态 direction 提示可由最新帧同 key 观测安全刷新的情况没有（key 不同这里不刷新）。
+        return committed

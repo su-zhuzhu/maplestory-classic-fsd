@@ -60,7 +60,6 @@ class Detection:
     y1: float
     x2: float
     y2: float
-    track_id: int | None = None   # 仅debug/跟踪层可回填稳定怪物ID；视觉核心推理本身不设置
 
 
 def _parse_class_names(meta_map: dict) -> dict[int, str]:

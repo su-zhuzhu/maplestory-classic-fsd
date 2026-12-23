@@ -1,44 +1,18 @@
 # -*- coding: utf-8 -*-
+"""hit_feedback.py —— 无 ID 的只读血条检测（仅感知像素，不做归因/不计分/不抓屏/不发键）。
+
+保留经实机截图校正过的血条定位：灰白矩形外框 + 近黑内槽，绿填充满/残/空血均认；严格完整条优先，
+找不到时按 config 开关走残缺模糊兜底。阈值仍来自截图可调起点，不是大量实机标定结果。
+
+2026-12-24 起废除 track_id 与命中归因：
+  * 不再输出 hp_bar_tracks / searched_tracks / own_hit_tracks，也不接收 predicted 轨迹。
+  * `detect_hp_bars(frame_bgr, boxes)` 只对传入的当前帧怪物框头顶 ROI 找血条，返回整帧坐标 BarBox 元组。
+  * 血条前后是否“新出现”、是否为群攻/共存多条的哪一个，由 hp_bar_sampling.HpBarSampler 按用户严格口径处理。
 """
-hit_feedback.py —— 新栈只读受击证据组件（main.py 命中确认 / debug.py 人工复核共用）：
-定位怪物受击时头顶出现的“矩形血条”（有绿色填充或已空血无绿填充都算）。本文件已迁入 scripts/ 自包含，只读取 config。
-
-用户实机纠正（2026-12-20，截图证据）：
-  * 旧版找“细长红色填充条”是错的。怪物受击时头顶才出现一个带灰白矩形边框、黑底的血条，已有伤害填充是绿色。
-  * 必须实际定位/框出这条矩形血条；不是见绿就算，也不是见红色就算。
-  * 只在玩家周围 1.5 × 当前最大攻击距离内找，不在全屏找。超距的怪物即使有血条也不作为本帧命中证据。
-  * 血条只显示自己造成的伤害；出现只证明该怪受过自己的伤，不能单独证明恰好是某一次按键命中。
-  * 用户补充：绿色填充耗尽为0(=空血)时，只要矩形血条仍在，同样代表受击、同样必须触发；不能以“找到绿像素”为必要条件。
-  * 用户再补充（2026-12-20）：血条有时被遮挡一部分，希望模糊匹配不完整的血条。完整条先走原严格定位；严格规则一条都
-    找不到时才启用“残缺模糊兜底”：从仍可见的水平/竖直灰白边段提出候选，要求至少两条边有足够覆盖，且估计框内可见的
-    近黑/亮绿内槽仍达同一纯度阈值；不把被挡住的部分猜成黑/绿。返回 partial=True 的估计框(可能只是露出的一段)。
-
-实现流程（只读传入的BGR帧+追踪框，不抓屏/不加载模型）：
-  1. 以玩家像素位置为中心，只保留半径内的真实非预测怪物框；远处框不做像素检测。
-  2. 在各候选的头顶ROI内先按严格规则找“灰白边框+近黑内槽”的完整外框；绿填充是槽内可选内容，不是必要条件。
-  3. 严格规则找不到时，若 MONSTER_HPBAR_FUZZY_ENABLED：水平边段锚定(缺角/缺口/上下边缺失) + 横边全遮时左右竖边配对，
-     允许只露出半条/中间一段/槽被挡住若干；按部分结构证据评分/NMS，左右断开的两段同带可合并成一条估计框。
-  4. 在定位出的估计框内量出可见绿色填充子框/面积：满绿、残血窄绿可检测，空血或绿段被挡时 fill_*=0/area=0仍返回血条。
-     内槽只接受近黑底与亮绿填充；普通灰底空心框、红等错误亮色填充框、裸绿块、只有一根白线等均不算；遮挡时不降低内槽纯度。
-  config 里的阈值来自用户提供的一张165×147截图的像素观察（外框50×8、RGB243边框；绿色填充15×4、RGB(0,243,0)），
-  只是可调起点，不是已用大量实机样本训练/标定的识别器。遮挡模糊阈值只用合成遮挡图离线验证，真实泛化仍待用户实跑核对。
-  伤害飘字默认关闭，不参与命中。
-
-对外入口：
-    detector = HitFeedbackDetector()
-    fb = detector.detect(frame_bgr, state.monsters, state.other_player_count,
-                         player_center=(px, py), max_attack_distance_px=当前最大攻击距离)
-    fb.hp_bars          # 本帧实际定位到的矩形血条外框（整帧屏幕坐标）+绿色填充几何
-    fb.hp_bar_tracks    # 框出自己血条的 track_id 集合
-    fb.own_hit_tracks   # 血条 + （若实验启用且允许时的）数字；生产默认仅血条
-    fb.search_radius_px # 本次实际使用的1.5×最大攻击距离搜索半径；缺玩家位置/射程则不搜、返回空证据
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Iterable
 
 import cv2
 import numpy as np
@@ -47,58 +21,22 @@ import config as cfg
 
 
 @dataclass(frozen=True)
-class HPBarBox:
-    """一帧中在某只怪物头顶定位到的一条矩形受击血条。
-
-    x/y/width/height 是**整条血条外框**(含灰白边框/黑底槽)的整帧屏幕像素坐标，不是YOLO怪物框或头顶ROI。
-    fill_x/fill_y/fill_width/fill_height 是外框内部实际检测到的绿色填充子框；area为该绿填充的像素数。
-    空血时槽内没有绿色填充，四个fill_*与area均为0，但外框仍是一条有效受击血条(hp_bar_tracks照常包含该track)。
-
-    partial=True 表示这是“被遮挡/残缺”的模糊匹配：严格外框规则没有命中，由仍可见的边框片段/内槽结构
-    推断得到。此时几何是现有可见证据下的估计框：可能只覆盖露出来的一段，也可能跨过已被遮住的部分；
-    被挡住的绿色填充无法读取，area/fill_*只统计该估计框内真实可见的亮绿像素。partial=False 时仍是原严格几何。
-    partial 不参与相等比较，旧的严格框构造/断言保持兼容。
-    """
-    track_id: int
+class BarBox:
+    """一帧中在某只怪物头顶定位到的一条受击血条外框（客户区整帧像素）。无任何 ID。"""
     x: int
     y: int
     width: int
     height: int
     area: int = 0
-    fill_x: int = 0
-    fill_y: int = 0
-    fill_width: int = 0
-    fill_height: int = 0
     partial: bool = field(default=False, compare=False)
 
     @property
-    def x2(self) -> int:
-        return self.x + self.width - 1
+    def cx(self) -> float:
+        return float(self.x) + float(self.width) / 2.0
 
     @property
-    def y2(self) -> int:
-        return self.y + self.height - 1
-
-    @property
-    def fill_x2(self) -> int:
-        return self.fill_x + self.fill_width - 1
-
-    @property
-    def fill_y2(self) -> int:
-        return self.fill_y + self.fill_height - 1
-
-
-@dataclass(frozen=True)
-class HitFeedback:
-    """一帧的命中证据（track_id 来自调用方传入的怪物框/轨迹，与推理实现解耦）。"""
-    hp_bar_tracks: frozenset[int] = frozenset()
-    number_tracks: frozenset[int] = frozenset()
-    own_hit_tracks: frozenset[int] = frozenset()
-    numbers_allowed: bool = True
-    hp_bars: tuple[HPBarBox, ...] = ()
-    search_radius_px: float | None = None          # 本次1.5×最大攻击距离的搜索半径；None=没有有效范围，未搜
-    searched_tracks: frozenset[int] = frozenset()  # 真正进入附近范围的真实怪物track（并非都框到了条）
-    max_attack_distance_px: float | None = None    # 本次调用者给出的当前最大攻击距离(半径=factor×此值)
+    def cy(self) -> float:
+        return float(self.y) + float(self.height) / 2.0
 
 
 def _hsv_mask(hsv: np.ndarray, hue_ranges, min_sat: int, min_val: int) -> np.ndarray:
@@ -544,101 +482,35 @@ def _overhead_roi(box, frame_w: int, frame_h: int) -> tuple[int, int, int, int] 
     return x1, y1, x2, y2
 
 
-class HitFeedbackDetector:
-    """只读命中证据检测器；每个感知帧调用一次 detect()，无状态、不抓屏。"""
+def detect_hp_bars(frame_bgr: np.ndarray, boxes) -> tuple[BarBox, ...]:
+    """对每个当前帧怪物框的头顶 ROI 定位血条；只读、无状态、不分配 ID。
 
-    def detect(self, frame_bgr: np.ndarray, monsters: Iterable, other_player_count: int = 0, *,
-               player_center: tuple[float, float] | None = None,
-               max_attack_distance_px: float | None = None) -> HitFeedback:
-        """只在玩家周围 factor(1.5)×max_attack_distance_px 内定位绿色矩形受击血条。
-
-        没有玩家像素位置或没有正的最大攻击距离→不搜索、返回空血条证据（绝不退回全屏找）。
-        player_center是玩家在BGR帧里的实际像素锚点；max_attack_distance_px是当前认为的最大攻击距离。
-        """
-        boxes = list(monsters)
-        numbers_allowed = not (bool(cfg.COMBAT_NUMBER_REQUIRES_NO_OTHER_PLAYERS) and int(other_player_count) > 0)
-        empty = HitFeedback(numbers_allowed=numbers_allowed)
-        if not bool(cfg.COMBAT_HIT_FEEDBACK_ENABLED) or not boxes:
-            return empty
-        if not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3:
-            return empty
-        # 搜索半径必须先有有效的玩家位置/攻击距离；失败时宁可无证据，不扫全屏。
-        try:
-            px, py = float(player_center[0]), float(player_center[1])
-            max_attack = float(max_attack_distance_px)
-            factor = float(cfg.MONSTER_HPBAR_SEARCH_DISTANCE_FACTOR)
-        except (TypeError, ValueError, IndexError):
-            return empty
-        if not all(math.isfinite(v) for v in (px, py, max_attack, factor)) or max_attack <= 0.0 or factor <= 0.0:
-            return empty
-        radius = max_attack * factor
-        if not math.isfinite(radius) or radius <= 0.0:
-            return empty
-        frame_h, frame_w = frame_bgr.shape[:2]
-        near = []
-        for box in boxes:
-            if bool(getattr(box, "is_predicted", False)):
-                continue                         # 本帧没真检测到框=位置是旧记忆，不用旧框位置硬套当前像素
-            try:
-                bcx, bcy = float(box.cx), float(box.cy)
-            except (TypeError, ValueError, AttributeError):
+    boxes 只需提供 cx/cy/w/h 数值属性（无 ID 的当前帧框即可）。返回整帧坐标血条，按位置确定性排序。
+    """
+    if not bool(cfg.COMBAT_HIT_FEEDBACK_ENABLED):
+        return ()
+    if not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3:
+        return ()
+    frame_h, frame_w = frame_bgr.shape[:2]
+    bars: list[BarBox] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for box in boxes or ():
+        roi = _overhead_roi(box, frame_w, frame_h)
+        if roi is None:
+            continue
+        x1, y1, x2, y2 = roi
+        crop = frame_bgr[y1:y2, x1:x2]
+        for located in _locate_monster_hp_bars(crop):
+            ox, oy, ow, oh, _gx, _gy, _gw, _gh, _dark_ratio, area = located.geometry
+            key = (int(x1 + ox), int(y1 + oy), int(ow), int(oh))
+            if key in seen:
                 continue
-            if not all(math.isfinite(v) for v in (bcx, bcy)):
-                continue
-            # 以玩家锚点为圆心、1.5×最大攻击距离为半径；半径外的怪物ROI不做任何像素检测。
-            if math.hypot(bcx - px, bcy - py) > radius + 1e-9:
-                continue
-            near.append(box)
-        searched = frozenset(int(b.track_id) for b in near)
-        if not near:
-            return HitFeedback(numbers_allowed=numbers_allowed, search_radius_px=radius, searched_tracks=searched,
-                               max_attack_distance_px=max_attack)
-        hp_tracks: set[int] = set()
-        hp_bars: list[HPBarBox] = []
-        number_tracks: set[int] = set()
-        for box in near:
-            roi = _overhead_roi(box, frame_w, frame_h)
-            if roi is None:
-                continue
-            x1, y1, x2, y2 = roi
-            crop = frame_bgr[y1:y2, x1:x2]
-            tid = int(box.track_id)
-            for located in _locate_monster_hp_bars(crop):
-                ox, oy, ow, oh, gx, gy, gw, gh, _dark_ratio, area = located.geometry
-                # ROI起点还原为整帧坐标；严格路径框完整外框，模糊路径的partial=True表明几何是残缺可见证据的估计。
-                hp_tracks.add(tid)
-                has_fill = int(area) > 0
-                hp_bars.append(HPBarBox(track_id=tid, x=int(x1 + ox), y=int(y1 + oy), width=int(ow), height=int(oh),
-                                        area=int(area), fill_x=int(x1 + gx) if has_fill else 0,
-                                        fill_y=int(y1 + gy) if has_fill else 0,
-                                        fill_width=int(gw) if has_fill else 0, fill_height=int(gh) if has_fill else 0,
-                                        partial=bool(located.partial)))
-            if _has_damage_number(crop):
-                number_tracks.add(tid)
-        own = set(hp_tracks)
-        if numbers_allowed:
-            own.update(number_tracks)
-        return HitFeedback(
-            hp_bar_tracks=frozenset(hp_tracks),
-            number_tracks=frozenset(number_tracks),
-            own_hit_tracks=frozenset(own),
-            numbers_allowed=numbers_allowed,
-            hp_bars=tuple(sorted(hp_bars, key=lambda b: (b.track_id, -b.area, b.y, b.x, b.width, b.height))),
-            search_radius_px=radius,
-            searched_tracks=searched,
-            max_attack_distance_px=max_attack,
-        )
+            seen.add(key)
+            bars.append(BarBox(key[0], key[1], key[2], key[3], area=int(area), partial=bool(located.partial)))
+    bars.sort(key=lambda b: (b.y, b.x, b.width, b.height, -b.area))
+    return tuple(bars)
 
 
 if __name__ == "__main__":
-    # 纯只读自检：不抓屏、不发键，只打印当前启用的是哪些证据规则。
-    print("[hit_feedback] 只读命中证据检测器（不截屏/不发键）。")
-    print(f"  血条证据: 启用={bool(cfg.COMBAT_HIT_FEEDBACK_ENABLED)} 灰白矩形外框+近黑内槽；绿填充HSV hue={cfg.MONSTER_HPBAR_GREEN_HUE_RANGES} "
-          f"S>={cfg.MONSTER_HPBAR_GREEN_MIN_SAT} V>={cfg.MONSTER_HPBAR_GREEN_MIN_VAL}(满/残/0空血均认)")
-    print(f"  模糊残缺匹配: 启用={bool(cfg.MONSTER_HPBAR_FUZZY_ENABLED)} 严格完整条优先；仅严格漏检时兜底(遮挡/缺段/缺角)，"
-          f"可见段宽>={max(int(cfg.MONSTER_HPBAR_FUZZY_MIN_WIDTH_PX), int(cfg.MONSTER_HPBAR_FRAME_MIN_WIDTH_PX) // 2)}px、宽高比>={cfg.MONSTER_HPBAR_FUZZY_MIN_ASPECT:g}；"
-          f"partial=True表示估计框，只统计框内真实可见像素/绿，被挡部分不猜")
-    print(f"  搜索范围: 仅玩家周围 {cfg.MONSTER_HPBAR_SEARCH_DISTANCE_FACTOR:g}×当前最大攻击距离；缺少玩家锚点/距离时不搜；模糊条同样受此限制")
-    print(f"  数字证据: 启用={bool(cfg.MONSTER_DAMAGE_NUMBER_ENABLED)} 仅无其他玩家时单独采信="
-          f"{bool(cfg.COMBAT_NUMBER_REQUIRES_NO_OTHER_PLAYERS)} 至少{cfg.MONSTER_DAMAGE_MIN_GLYPHS}个类数字笔画")
-    print("  注意：绿色矩形阈值来自用户提供的一张截图，仍需用真实预览核对；数字现象不读取具体伤害值。")
+    print("[hit_feedback] 无 ID 血条检测（只读、不截屏、不发键、不计分）。")
+    print(f"  血条: 启用={bool(cfg.COMBAT_HIT_FEEDBACK_ENABLED)} 模糊残缺兜底={bool(cfg.MONSTER_HPBAR_FUZZY_ENABLED)}")

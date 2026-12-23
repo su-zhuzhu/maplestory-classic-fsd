@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""scripts/main.py —— 极简三状态闭环执行层（navigator.py）+ 原有稳定底层模块
+"""scripts/main.py —— 感知/执行编排 + 无 ID 学习采样；决策只由 navigator 的 Utility 层负责。
 
 运行（普通权限启动自动请求 UAC 提权；持续运行不限时，F12/Ctrl+C/异常收尾并松键）：
-    .venv\\Scripts\\python.exe scripts\\main.py [--map path\\to\\platforms.json]
+    .venv\\Scripts\\python.exe scripts/main.py [--map path\\to\\platforms.json]
 
-保留不动：dxcam + mc_vision_v2.onnx(DirectML) 感知、名字牌锚点与失锁静默/低频轻推恢复、skill_d 攻击档案与
-R1~R5 在线射程学习/命中归因、安全键盘执行器（R3 失败保留重试、零残留、F12/Ctrl+C、切出前台自动暂停松键）。
-
-替换掉：旧无地图视觉巡逻内核、爬绳会话调度与旧战斗状态切换全部退出生产路径。
-现在只有 navigator.Navigator 的三个状态：FIGHT_ON_PLATFORM / PATROL / TRANSITION(target_platform)。
-main.py 只做：抓帧->推理->锚点/世界位置->跟踪->喂 Observation->执行 NavCommand(D 出招/命中探针仍在本地)。
-控制逻辑与视觉解码均只处理模型的两类输出：monster 与 rope。
+职责：
+  * 感知（只读）：抓帧 -> mc_vision_v2 ONNX(DirectML) monster/rope -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框/绳框。
+  * 决策：navigator.Navigator 内部 UtilityDecider 降频打分（单列表、平台锁、UCB），执行层原频率产出 NavCommand/FightIntent。
+  * 执行：NavCommand 交 keyboard_executor 原样播放；ATTACK 用 play_attack_async 在 D 真正按下前一刻用最新帧同平台目标重新校验/覆盖方向。
+  * 学习（无命中归因/无 track_id）：D 真实按下时 HpBarSampler 绑定被选目标格子；按前目标附近无血条、按后窗口内新血条出现 = HIT，
+    有效未出现只加 attempts；其余丢弃。HitRateGrid 以 Beta-Binomial 统计每格 hits/attempts。
+旧 AttackRangeLearner/P90/探针、MonsterTrackTracker、attack_feedback、HitFeedbackDetector(track_id) 全部退出生产路径。
 """
 
 from __future__ import annotations
@@ -32,16 +32,16 @@ import vision_core as vc  # noqa: E402
 import config as cfg  # noqa: E402
 from elevation import relaunch_elevated  # noqa: E402
 from run_logging import RunLogSession  # noqa: E402
-import attack_feedback as af  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor as PlayerPixelAnchor  # noqa: E402
 from screen_capture import ScreenCapturer  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
-from attack_range_learner import AttackRangeLearner, RangeLearnConfig  # noqa: E402
-from hit_feedback import HitFeedbackDetector  # noqa: E402
+from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
+from hp_bar_sampling import HpBarSampler, SampleBar, SampleBox, SamplingConfig  # noqa: E402
+from hit_feedback import detect_hp_bars  # noqa: E402
 from humanlike_control import HumanlikeConfig, KeyTimeline, MotionComposer, DIR_LEFT, DIR_RIGHT  # noqa: E402
-from reactive_combat import MonsterTrackTracker, ReactiveConfig  # noqa: E402
 from navigator import (  # noqa: E402
     Navigator, NavigatorConfig, Observation, NavCommand, MinimapYellowDotProvider, MapData, load_map,
+    classify_monsters, resolve_attack_direction, TEMP_PLATFORM_ID,
 )
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
 
@@ -49,7 +49,6 @@ from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
 BASIC_ATTACK_KEY = "a"
 ACTIVE_SKILL_NAME = "skill_d"
 ACTIVE_ATTACK_KEY = "d"
-HIT_CONFIRM_WINDOW_SEC = 0.90
 
 # 名字牌锚点恢复（原样保留）：先静默0.8s只被动扩搜；之后低频轻推约1次/秒、6次封顶、再长静默8s。
 MOVE_PULSE_SEC = 0.16
@@ -74,20 +73,12 @@ class StopRun(Exception):
         self.code = code
 
 
-class _MonsterView:
-    """只读 HitFeedbackDetector 需要的怪物框属性适配器（原样保留）。"""
-    def __init__(self, tr) -> None:
-        self.track_id = int(tr.track_id)
-        self.cx, self.cy, self.w, self.h = float(tr.cx), float(tr.cy), float(tr.w), float(tr.h)
-        self.is_predicted = not bool(tr.observed)
-
-
 def _is_elevated() -> bool:
     return ke.is_process_elevated()
 
 
 def _new_patrol_rng():
-    """导航随机源（系统熵）：冷却/待机窗口/起跳点按抖动。离线测试可注入 random.Random(seed)。"""
+    """导航随机源（系统熵）：绳冷却/抖动。离线测试可注入 random.Random(seed)。"""
     return random.Random()
 
 
@@ -112,7 +103,7 @@ def _print_pause() -> None:
 
 
 def run_live(map_path: str | Path | None = None) -> int:
-    print("[main] 启动三状态闭环执行层（navigator.py）；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF；不发送A", flush=True)
+    print("[main] 启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF；不发送A", flush=True)
     if not vc.MODEL_PATH.is_file():
         print(f"[main] 启动失败：找不到 {vc.MODEL_PATH}")
         return 1
@@ -138,24 +129,22 @@ def run_live(map_path: str | Path | None = None) -> int:
 
     hcfg = HumanlikeConfig()
     composer = MotionComposer(hcfg)
-    rcfg = ReactiveConfig(
-        attack_skill_name=ACTIVE_SKILL_NAME,
-        same_layer_y_tolerance_px=float(cfg.SAME_LAYER_Y_TOLERANCE),
-        player_feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
-        target_switch_min_improvement_px=round(float(cfg.TARGET_SWITCH_MIN_IMPROVEMENT_PX), 6),
-    )
-    tracker = MonsterTrackTracker(rcfg)
-    try:
-        learner = AttackRangeLearner(RangeLearnConfig(), learning_enabled=True)
-    except Exception as exc:
-        print(f"[main] 攻击距离学习器初始化失败：{exc}")
-        return 1
     if ACTIVE_ATTACK_KEY != hcfg.key_skill_d or BASIC_ATTACK_KEY != hcfg.key_attack:
         print("[main] 配置不一致：当前自动技能应为 D，A 仅普通攻击不自动发送。")
         return 1
-    hit_detector = HitFeedbackDetector()
+    nav_cfg = NavigatorConfig(
+        feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
+        same_layer_y_tol_px=float(cfg.SAME_LAYER_Y_TOLERANCE),
+    )
+    try:
+        grid = HitRateGrid(HitRateConfig())
+    except Exception as exc:
+        print(f"[main] 命中率网格初始化失败：{exc}")
+        return 1
+    sampler = HpBarSampler(grid, SamplingConfig())
+    for warning in grid.load_warnings:
+        print(f"[main] WARN {warning}", flush=True)
 
-    # ---------------- 新执行层：唯一决策内核 ----------------
     # 默认不指定地图：首帧在前台时 OCR 小地图地图名 -> data/maps/<地图名>.json；--map 仅保留为可选覆盖。
     auto_map = map_path is None
     effective_map = None if auto_map else Path(map_path)
@@ -164,66 +153,11 @@ def run_live(map_path: str | Path | None = None) -> int:
     except Exception as exc:
         print(f"[main] 平台地图加载失败：{type(exc).__name__}: {exc}")
         return 1
-    nav_cfg = NavigatorConfig(
-        feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
-        same_layer_y_tol_px=float(rcfg.same_layer_y_tolerance_px),
-        attack_skill_name=str(rcfg.attack_skill_name),
-        provisional_range_px=float(rcfg.provisional_range_px),
-        confirm_hits=int(rcfg.target_confirm_hits),
-        confirm_age_sec=float(rcfg.target_confirm_age_sec),
-    )
-    navigator = Navigator(map_data, learner=learner, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
-    world_provider = MinimapYellowDotProvider()      # 全局坐标只从 get_world_pos() 要；动作逻辑不碰小地图像素
-
-    # ---------------- R2/R5 命中归因与 D 出招状态（逻辑原样保留） ----------------
-    lock = threading.Lock()
-    probes: list[af.AttackProbe] = []
-    attack_ctx: dict = {"value": None}
-    live_observations: dict[int, af.TargetObservation] = {}
-    down_censor_notices: list[tuple[af.AttackContext, float]] = []
-    counters = {"attack_plans": 0, "attack_down_events": 0, "hits_confirmed": 0, "misses_recorded": 0, "censored": 0}
-    attack_fired_flag: dict = {"value": False}
-
-    def on_key_event(e: ke.ExecutedKeyEvent) -> None:
-        # 只有当前自动技能 D 的按下才登记命中探针；A 绝不发送也不会计入。
-        if e.key == ACTIVE_ATTACK_KEY and e.down:
-            now_perf = time.perf_counter()
-            with lock:
-                counters["attack_down_events"] += 1
-                attack_fired_flag["value"] = True
-                ctx = attack_ctx.get("value")
-                attack_ctx["value"] = None
-                if ctx is not None and bool(ctx.exploratory):
-                    try:
-                        learner.note_exploratory_fired(rcfg.attack_skill_name, now_perf)
-                    except Exception:
-                        pass
-                if ctx is not None:
-                    # R5：只取 D 真正按下前最近完整帧里同 track_id 的 observed 测量。
-                    obs = live_observations.get(int(ctx.target_id))
-                    probe = None
-                    if obs is not None:
-                        try:
-                            probe = af.bind_probe_at_key_down(ctx, obs, now_perf, HIT_CONFIRM_WINDOW_SEC)
-                        except ValueError:
-                            probe = None
-                    if probe is not None:
-                        probes.append(probe)
-                    else:
-                        down_censor_notices.append((ctx, now_perf))
-
-    save_warn_state: dict = {"last": None}
-
-    def report_learner_save(tag: str) -> None:
-        err = getattr(learner, "last_save_error", None)
-        if err:
-            if save_warn_state["last"] != err:
-                save_warn_state["last"] = err
-                print(f"[main] WARN 学习进度写盘暂时失败（{tag}）：{err} -> 保留内存中的进度继续；下次保存会重试，旧JSON未被破坏", flush=True)
-        else:
-            save_warn_state["last"] = None
+    navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
+    world_provider = MinimapYellowDotProvider()
 
     # ---------------- 执行器作业模型：同一时刻只有一个动作在播放 ----------------
+    lock = threading.Lock()
     executor: ke.KeyboardTimelineExecutor | None = None
     capturer = None
     job_kind: str | None = None            # "nav" / "attack" / "recovery"
@@ -233,9 +167,58 @@ def run_live(map_path: str | Path | None = None) -> int:
     active_nav_token: int | None = None
     pending_nav: NavCommand | None = None
     attack_meta: dict = {}
+    counters = {"attack_plans": 0, "attack_down_events": 0, "sample_hits": 0, "sample_nonhits": 0, "sample_discarded": 0}
+    # 最新完整感知帧快照：供执行器线程在 D 真正按下前一刻无锁竞争地读取（只在 lock 内整体替换不可变字段）。
+    latest_snapshot: dict = {"anchor": None, "world": None, "monsters": (), "platform": None, "frame_at": None}
+    aim_state: dict = {"target_platform_id": None, "direction": None}
+    save_warn_state: dict = {"last": None}
+    discard_seen = {"n": 0}
+
+    def on_key_event(e: ke.ExecutedKeyEvent) -> None:
+        # 只有 D 真正按下的回调才可能产生样本；方向是执行器刚才用最新帧同平台目标校验/覆盖后的最终方向。
+        if e.key != ACTIVE_ATTACK_KEY or not e.down:
+            return
+        now_perf = time.perf_counter()
+        with lock:
+            counters["attack_down_events"] += 1
+            snap = latest_snapshot
+            pid = aim_state.get("target_platform_id")
+            direction = aim_state.get("direction")
+            anchor_now = snap.get("anchor")
+            opened = False
+            reject_reason: str | None = None
+            platform_now = snap.get("platform")
+            if anchor_now is None or pid is None or direction not in (DIR_LEFT, DIR_RIGHT):
+                reject_reason = "no_fresh_baseline_or_aim"
+            elif str(pid) == TEMP_PLATFORM_ID or platform_now is None or str(platform_now.id) == TEMP_PLATFORM_ID:
+                reject_reason = "temp_platform_not_learnable"
+            elif not navigator.has_map or str(pid) not in navigator.planner.by_id or str(platform_now.id) != str(pid):
+                # 只有真实地图平台上的战斗样本可写网格；本地临时平台/未绑定平台只能临时出招，不能污染学习数据。
+                reject_reason = "non_map_platform_not_learnable"
+            if reject_reason is None:
+                feet = (float(anchor_now[0]), float(anchor_now[1]) + float(nav_cfg.feet_offset_y_px))
+                opened = sampler.on_d_key_down(now_perf, target_platform_id=str(pid), direction=direction, player_feet=feet,
+                                               target_filter=navigator.decider.execution_attack_eligible, strict_direction=True)
+            if opened:
+                active = sampler._active
+                print(f"[sample] START bucket={None if active is None else active.bucket} target_platform={pid} dir={direction} (按前目标附近无血条)", flush=True)
+            else:
+                if reject_reason is None:
+                    reject_reason = sampler.discarded[-1].reason if sampler.discarded else "no_fresh_baseline_or_active_trial"
+                    discard_seen["n"] = len(sampler.discarded)
+                counters["sample_discarded"] += 1
+                print(f"[sample] DISCARD bucket=- target_platform={pid} dir={direction} reason={reject_reason}", flush=True)
+
+    def report_grid_save(tag: str) -> None:
+        err = getattr(grid, "last_save_error", None)
+        if err:
+            if save_warn_state["last"] != err:
+                save_warn_state["last"] = err
+                print(f"[main] WARN 命中率网格写盘失败（{tag}）：{err} -> 保留内存统计继续；下次保存会重试。", flush=True)
+        else:
+            save_warn_state["last"] = None
 
     def _reap_job(now: float) -> None:
-        """回收已结束的作业：正常结束/被取消都已在执行器 finally 里有限重试松键。"""
         nonlocal job_kind, job_future, job_cancel, job_cmd, active_nav_token, attack_meta
         if job_future is None or not job_future.done():
             return
@@ -247,8 +230,10 @@ def run_live(map_path: str | Path | None = None) -> int:
             reason = "foreground_lost"
         except ke.EmergencyStopError as exc:
             raise StopRun(f"F12 急停：{exc}")
-        except ke.PlaybackCancelledError:
+        except ke.PlaybackCancelledError as exc:
             reason = "cancelled"
+            if kind == "attack":
+                print(f"[main] ATTACK_CANCELLED platform={meta.get('target_platform_id')} reason={exc} -> D未按下", flush=True)
         except Exception as exc:
             raise StopRun(f"真实键盘动作异常：{type(exc).__name__}: {exc}", 1)
         if kind == "nav" and cmd is not None:
@@ -256,11 +241,9 @@ def run_live(map_path: str | Path | None = None) -> int:
             if active_nav_token == cmd.token:
                 active_nav_token = None
         elif kind == "attack":
-            if reason == "cancelled" and meta.get("cancel_reason") and not attack_fired_flag["value"]:
-                with lock:
-                    attack_ctx["value"] = None
-                print(f"[main] ATTACK_CANCELLED #{meta.get('target_id')} {meta.get('direction')} reason={meta.get('cancel_reason')} -> D按下前复核失败，已松键取消本次出招（D未按下，不计试探）", flush=True)
-            attack_fired_flag["value"] = False
+            with lock:
+                aim_state["target_platform_id"] = None
+                aim_state["direction"] = None
         job_kind = None
         job_future = None
         job_cancel = None
@@ -274,7 +257,7 @@ def run_live(map_path: str | Path | None = None) -> int:
         job_kind, job_future, job_cancel, job_cmd, active_nav_token = "nav", fut, ev, cmd, cmd.token
         print(f"[keys] START kind={cmd.kind} keys={'+'.join(cmd.keys)} token={cmd.token}", flush=True)
 
-    rc = 0   # finally 中的结束摘要与返回值共用；提前 return 的分支也必须先赋值
+    rc = 0
     try:
         capturer = ScreenCapturer()
         game_title = str(cfg.WINDOW_TITLE_KEYWORD)
@@ -292,8 +275,6 @@ def run_live(map_path: str | Path | None = None) -> int:
             rc = 1
             return rc
 
-        est0 = learner.get_estimate(rcfg.attack_skill_name)
-        lc = learner.cfg
         map_pending = auto_map
         map_ocr = MinimapNameReader() if auto_map else None
         map_ocr_fails = 0
@@ -302,18 +283,15 @@ def run_live(map_path: str | Path | None = None) -> int:
         elif map_data.platforms:
             print(f"[main] 地图：{len(map_data.platforms)} 个平台 / {len(map_data.ropes)} 根粗绳 <- {effective_map}", flush=True)
         else:
-            print(f"[main] 地图：未找到平台JSON（{effective_map}）-> 退化为当前脚底高度的临时平台（仅层内战斗/屏幕范围巡逻）", flush=True)
-        print(f"[main] 状态机：FIGHT_ON_PLATFORM / PATROL / TRANSITION(JUMP_UP/DROP_DOWN/CLIMB_UP/CLIMB_DOWN) | 只用 monster+rope | 全局位置={type(world_provider).__name__}.get_world_pos()", flush=True)
-        print(f"[main] 攻击档案：唯一自动技能 D（key={ACTIVE_ATTACK_KEY!r}, 账本={rcfg.attack_skill_name!r}）；普通攻击 A 禁用不发送", flush=True)
-        print(f"[main] 距离学习[{rcfg.attack_skill_name}] 初始状态={est0.status} | 启动门槛={lc.min_hits_for_range}次确认命中 | 持久化={lc.persist_path} | 临时交战距离={rcfg.provisional_range_px:g}px | 同层底边差≤{rcfg.same_layer_y_tolerance_px:g}px", flush=True)
-        for warning in learner.load_warnings:
-            print(f"[main] WARN {warning}", flush=True)
-        print(f"[main] 测距策略：主动向外={lc.active_probe_enabled} 外推={lc.probe_growth_factor:g} 最小步长={lc.probe_min_step_px:g} 容差={lc.probe_tolerance_px:g} 连续Miss={lc.probe_confirm_misses} | 探索概率={lc.explore_probability:.0%} 外带×{lc.explore_band_upper_factor:g} | 锁定稳定={lc.converge_stable_hits}次", flush=True)
-        print(f"[main] 竖直射程：reach_y=({est0.reach_y_up},{est0.reach_y_down}) p90_y=({est0.p90_y_up},{est0.p90_y_down})；命中归因(R2/R4/R5)不变：仅新血条/同条填充确实减少才HIT，消失/旧条/不可用一律CENSOR", flush=True)
+            print(f"[main] 地图：未找到平台JSON（{effective_map}）-> 当前脚底高度的临时平台（仅层内移动/攻击）", flush=True)
+        print(f"[main] 决策：单列表 Utility（平台锁/UCB/Beta-Binomial）；决策拍={nav_cfg.decision_period_sec:g}s，执行层原频率；"
+              f"格子={grid.cfg.cell_width_px:g}x{grid.cfg.cell_height_px:g}px reliable_n>={grid.cfg.reliable_min_attempts} "
+              f"网格文件={grid.cfg.persist_path}", flush=True)
+        print(f"[main] 攻击档案：唯一自动技能 D（key={ACTIVE_ATTACK_KEY!r}）；普通攻击 A 禁用不发送；血条新出现才计 HIT，不做同目标归因。", flush=True)
         print("[main] 切到游戏窗口保持前台即开始；离开前台自动中止当前动作松键并暂停。", flush=True)
 
         start_wall = time.perf_counter()
-        next_action_at = 0.0
+        next_attack_at = 0.0
         paused = False
         emergency = ke._DefaultEmergencyPoll()
         anchor_lost_since: float | None = None
@@ -325,28 +303,23 @@ def run_live(map_path: str | Path | None = None) -> int:
         last_anchor_search_stage: int | None = None
 
         while True:
-            now = time.perf_counter()
+            now_loop = time.perf_counter()
             if emergency():
                 raise StopRun("F12 物理急停")
 
-            # ---------------- 前台门控：离开前台自动暂停并松开一切按键 ----------------
+            # ---------------- 前台门控 ----------------
             if not ke.game_is_foreground(game_title, game_hwnd):
                 if not paused:
                     paused = True
-                    print(f"[main] t={now - start_wall:5.1f}s 游戏不在前台：暂停且松键，回前台后恢复。", flush=True)
+                    print(f"[main] t={now_loop - start_wall:5.1f}s 游戏不在前台：暂停且松键，回前台后恢复。", flush=True)
                     anchor.reset()
-                    tracker.reset()
                     navigator.reset()
-                    pending_nav = None
                     with lock:
-                        for p in probes:
-                            counters["censored"] += 1
-                            print(f"[main] CENSOR #{p.track_id} -> 暂停期间未决探针不计命中/Miss", flush=True)
-                        probes.clear()
-                        attack_ctx["value"] = None
-                        counters["censored"] += len(down_censor_notices)
-                        live_observations.clear()
-                        down_censor_notices.clear()
+                        sampler.reset()
+                        aim_state["target_platform_id"] = None
+                        aim_state["direction"] = None
+                        latest_snapshot.update({"anchor": None, "world": None, "monsters": (), "platform": None, "frame_at": None})
+                    pending_nav = None
                 if job_future is not None and job_future.done():
                     try:
                         _reap_job(time.perf_counter())
@@ -358,27 +331,28 @@ def run_live(map_path: str | Path | None = None) -> int:
                 continue
             if paused:
                 paused = False
-                next_action_at = 0.0
+                next_attack_at = 0.0
                 print("[main] 游戏回到前台：恢复运行。", flush=True)
 
-            # ---------------- 抓帧 / v2 推理（DirectML 原样） / 名字牌锚点 / 跟踪 ----------------
+            # ---------------- 抓帧 / 推理 / 锚点 / 世界位置 ----------------
             try:
                 frame = capturer.grab()
+                frame_at = time.perf_counter()
                 region = capturer.locate_client()
                 if map_pending:
                     detected_name = map_ocr.read(frame)
                     if detected_name:
-                        map_name, map_file = resolve_existing_map(cfg.DATA_DIR / "maps", detected_name)
+                        _map_name, map_file = resolve_existing_map(cfg.DATA_DIR / "maps", detected_name)
                         loaded = load_map(map_file)
                         map_data = loaded
                         effective_map = map_file
-                        navigator = Navigator(map_data, learner=learner, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
+                        navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
                         map_pending = False
                         print(f"[main] 小地图地图名=「{detected_name}」 -> {map_file}", flush=True)
                         if loaded.platforms:
                             print(f"[main] 地图：{len(loaded.platforms)} 个平台 / {len(loaded.ropes)} 根粗绳 <- {map_file}", flush=True)
                         else:
-                            print(f"[main] WARN 尚无该地图JSON（{map_file}）-> 退化为当前脚底高度的临时平台（仅层内战斗/屏幕范围巡逻）", flush=True)
+                            print(f"[main] WARN 尚无该地图JSON（{map_file}）-> 当前脚底高度的临时平台（仅层内移动/攻击）", flush=True)
                     else:
                         map_ocr_fails += 1
                         if map_ocr_fails == 1:
@@ -386,7 +360,7 @@ def run_live(map_path: str | Path | None = None) -> int:
                         if map_ocr_fails >= 5:
                             map_pending = False
                             err = map_ocr.last_error or map_ocr.error
-                            print(f"[main] WARN 小地图地图名OCR连续{map_ocr_fails}次失败{('：' + err) if err else ''} -> 本次退化为临时平台（仅层内战斗/屏幕范围巡逻）；可用 --map 覆盖", flush=True)
+                            print(f"[main] WARN 小地图地图名OCR连续{map_ocr_fails}次失败{('：' + err) if err else ''} -> 本次退化为临时平台；可用 --map 覆盖", flush=True)
                         else:
                             continue
                 detections: list[vc.Detection] = []
@@ -397,7 +371,6 @@ def run_live(map_path: str | Path | None = None) -> int:
                 player_center = (ax, ay) if anchor_src in ANCHOR_VALID_SOURCES else None
                 world_pos = world_provider.get_world_pos(frame, raw_now, anchor=player_center,
                                                          held_keys=executor.held_keys if executor is not None else ())
-                # 名字牌渐进搜索诊断：与重构前完全相同的锚点状态机与日志。
                 if getattr(anchor, "searching", False):
                     st = int(getattr(anchor, "search_stage", -1))
                     if st != last_anchor_search_stage:
@@ -424,10 +397,9 @@ def run_live(map_path: str | Path | None = None) -> int:
                         anchor_recovery_round_attempts = 0
                         anchor_recovery_next_at = raw_now + float(ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC)
                         lg = "None" if last_good_anchor is None else f"({last_good_anchor[0]:.1f},{last_good_anchor[1]:.1f})"
-                        print(f"[main] ANCHOR_LOST src={anchor_src} fallback_xy=({ax:.1f},{ay:.1f}) last_good={lg} -> 暂停决策/攻击并先静默被动搜索{ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC:g}s；仍未重锁才低频轻推恢复（约1次/秒，连续{ANCHOR_RECOVERY_MAX_CONSECUTIVE}次后长静默{ANCHOR_RECOVERY_COOLDOWN_SEC:g}s）", flush=True)
+                        print(f"[main] ANCHOR_LOST src={anchor_src} fallback_xy=({ax:.1f},{ay:.1f}) last_good={lg} -> 暂停决策/攻击并先静默被动搜索{ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC:g}s；仍未重锁才低频轻推恢复", flush=True)
                 monster_dets = [d for d in detections if d.cls_name == "monster"]
                 rope_dets = [d for d in detections if d.cls_name == "rope"]
-                tracks = tracker.update(monster_dets, raw_now)
             except StopRun:
                 raise
             except ke.KeyboardExecutionError:
@@ -439,103 +411,63 @@ def run_live(map_path: str | Path | None = None) -> int:
             if job_future is not None and job_future.done():
                 _reap_job(now)
 
-            # ---------------- 命中确认（R2 独立归因 / R4 消失不算击杀 / R5 按下时重测）：原样保留 ----------------
-            with lock:
-                have_probes = bool(probes)
-                snapshot_probes = list(probes)
-                armed_ctx = attack_ctx.get("value")
-                down_notices = list(down_censor_notices)
-                down_censor_notices.clear()
-            for ctx0, at0 in down_notices:
-                counters["censored"] += 1
-                print(f"[main] CENSOR #{ctx0.target_id} at={at0:.3f} -> D按下时没有同ID最新已观测轨迹，无有效距离样本，不生成可学习探针（不计HIT/MISS）", flush=True)
-            observed_ids = {int(t.track_id) for t in tracks if t.observed}
-            alive_ids = {int(t.track_id) for t in tracks}
-            est = learner.get_estimate(rcfg.attack_skill_name)
-            fb = None
-            if player_center is not None and observed_ids and (have_probes or armed_ctx is not None):
-                max_attack = float(est.max_cast_x) if (est.ready and est.max_cast_x and est.max_cast_x > 0) else float(rcfg.provisional_range_px)
-                views = [_MonsterView(t) for t in tracks if t.observed]
-                try:
-                    fb = hit_detector.detect(frame, views, other_player_count=0, player_center=player_center, max_attack_distance_px=max_attack)
-                except Exception:
-                    fb = None
-            evidence_now: dict[int, af.TargetEvidence] = {}
-            if fb is not None:
-                for tid in observed_ids:
-                    ev = af.evidence_from_feedback(fb, tid)
-                    if ev is not None:
-                        evidence_now[tid] = ev
-            # 每次完整处理完一帧才发布 live_observations；执行器线程在 D down 瞬间原子读取。
-            with lock:
-                live_observations.clear()
-                if player_center is not None:
-                    for tr in tracks:
-                        if tr.observed:
-                            tid = int(tr.track_id)
-                            live_observations[tid] = af.TargetObservation(
-                                track_id=tid, abs_dx=abs(float(tr.cx) - ax), dy=float(tr.cy) - ay,
-                                evidence=evidence_now.get(tid),
-                            )
-            if snapshot_probes:
-                keep: list[af.AttackProbe] = []
-                for p in snapshot_probes:
-                    ev_now = evidence_now.get(p.track_id)
-                    kind = af.classify_target_evidence(p.baseline, ev_now) if ev_now is not None else af.EVIDENCE_AMBIGUOUS
-                    if ev_now is None and p.track_id in observed_ids:
-                        p.indeterminate = True
-                    if kind in af.HIT_EVIDENCE_KINDS:
-                        learner.record_confirmed_hit(rcfg.attack_skill_name, p.abs_dx, p.dy, exploratory=p.exploratory, probe=p.probe)
-                        report_learner_save(f"HIT #{p.track_id}")
-                        counters["hits_confirmed"] += 1
-                        print(f"[main] HIT  #{p.track_id} abs_dx={p.abs_dx:.1f} dy={p.dy:.1f} exploratory={p.exploratory} probe={p.probe} evidence={kind} measured_at_down -> 新伤害证据", flush=True)
-                    elif p.track_id not in alive_ids and (now - p.at) >= 0.05:
-                        counters["censored"] += 1
-                        print(f"[main] CENSOR #{p.track_id} abs_dx={p.abs_dx:.1f} dy={p.dy:.1f} exploratory={p.exploratory} probe={p.probe} dt={now - p.at:.2f}s -> 目标消失/漏跟踪，不判击杀命中，不计HIT/MISS", flush=True)
-                    elif now > p.deadline:
-                        if player_center is None:
-                            counters["censored"] += 1
-                            print(f"[main] CENSOR #{p.track_id} abs_dx={p.abs_dx:.1f} -> 确认窗内锚点不可用，不计命中/Miss", flush=True)
-                        elif p.baseline is None:
-                            counters["censored"] += 1
-                            print(f"[main] CENSOR #{p.track_id} abs_dx={p.abs_dx:.1f} -> D按下前没有可用血条基线，无法区分新旧证据，不计命中/Miss", flush=True)
-                        elif p.baseline.has_bar:
-                            counters["censored"] += 1
-                            print(f"[main] CENSOR #{p.track_id} abs_dx={p.abs_dx:.1f} dy={p.dy:.1f} exploratory={p.exploratory} probe={p.probe} evidence={kind} -> 按下前已有旧血条且无可归因的新伤害减少，旧条持续/无法区分，不计命中/Miss", flush=True)
-                        elif p.indeterminate:
-                            counters["censored"] += 1
-                            print(f"[main] CENSOR #{p.track_id} abs_dx={p.abs_dx:.1f} -> 确认窗内部分帧证据检测不可用，无法区分，不计命中/Miss", flush=True)
-                        elif p.track_id not in observed_ids:
-                            counters["censored"] += 1
-                            print(f"[main] CENSOR #{p.track_id} abs_dx={p.abs_dx:.1f} -> 到确认窗截止时目标已不在本帧observed轨迹（可能消失/漏检），不能确认存活，不计命中/Miss", flush=True)
-                        else:
-                            learner.record_miss(rcfg.attack_skill_name, exploratory=p.exploratory, probe=p.probe,
-                                                abs_dx=p.abs_dx if p.probe else None)
-                            report_learner_save(f"MISS #{p.track_id}")
-                            counters["misses_recorded"] += 1
-                            print(f"[main] MISS #{p.track_id} abs_dx={p.abs_dx:.1f} dy={p.dy:.1f} exploratory={p.exploratory} probe={p.probe} dt={now - p.at:.2f}s -> 目标仍存活，按下前无条且之后无新增/减少证据", flush=True)
-                    else:
-                        if kind == af.EVIDENCE_AMBIGUOUS:
-                            p.indeterminate = True
-                        keep.append(p)
-                with lock:
-                    processed = {id(p) for p in snapshot_probes}
-                    newer = [p for p in probes if id(p) not in processed]
-                    probes[:] = keep + newer
+            # ---------------- 感知血条外框（无 ID；只用于新血条事件采样）----------------
+            raw_boxes = tuple(SampleBox(float(d.x1), float(d.y1), float(d.x2), float(d.y2)) for d in monster_dets)
+            try:
+                raw_bars = detect_hp_bars(frame, raw_boxes)
+            except Exception:
+                raw_bars = ()
+            sample_bars = tuple(SampleBar(float(b.x), float(b.y), float(b.width), float(b.height)) for b in raw_bars)
 
-            # ---------------- Navigator：唯一决策 ----------------
+            # ---------------- Navigator：降频 Utility 决策 + 原频率执行（唯一决策内核）----------------
             active_token = active_nav_token if (job_kind == "nav" and job_future is not None and not job_future.done()) else None
             viewport_width = float(frame.shape[1]) if getattr(frame, "ndim", 0) >= 2 else 1366.0
             obs = Observation(
                 now=now, anchor=player_center, world=world_pos,
-                monsters=tracks if player_center is not None else (), ropes=rope_dets,
+                monsters=tuple(monster_dets) if player_center is not None else (), ropes=rope_dets,
                 active_token=active_token, viewport_width=viewport_width,
             )
             step = navigator.update(obs)
             for line in step.events:
                 print(line, flush=True)
 
-            # ---------------- 执行 Navigator 指令：release 先取消当前导航动作，新 command 排队/启动 ----------------
+            # 更新最新完整帧快照 + 推进采样窗口（在 lock 内与 D down 回调串行）。
+            with lock:
+                if player_center is not None and navigator.current_platform is not None:
+                    cands = classify_monsters(monster_dets, anchor=player_center, world=world_pos,
+                                              current_platform=navigator.current_platform,
+                                              platforms=navigator.platforms, cfg=nav_cfg)
+                    sample_boxes = tuple(SampleBox(float(c.box.x1), float(c.box.y1), float(c.box.x2), float(c.box.y2),
+                                                   platform_id=str(c.platform_id)) for c in cands)
+                    latest_snapshot.update({"anchor": player_center, "world": world_pos, "monsters": tuple(monster_dets),
+                                            "platform": navigator.current_platform, "frame_at": raw_now})
+                else:
+                    sample_boxes = ()
+                    latest_snapshot.update({"anchor": None, "world": world_pos, "monsters": (), "platform": navigator.current_platform, "frame_at": raw_now})
+                outcomes = sampler.observe_frame(frame_at, sample_bars, sample_boxes)
+                new_discards = sampler.discarded[discard_seen["n"]:] if len(sampler.discarded) > discard_seen["n"] else []
+                discard_seen["n"] = len(sampler.discarded)
+            if outcomes:
+                for o in outcomes:
+                    if o.hit:
+                        counters["sample_hits"] += 1
+                        kind_txt = "HIT"
+                    else:
+                        counters["sample_nonhits"] += 1
+                        kind_txt = "NO_HIT"
+                    e = grid.estimate_cell(o.bucket[0], o.bucket[1])
+                    print(f"[learn] {kind_txt} bucket={o.bucket} dx={o.dx_px:.1f} dy={o.dy_px:.1f} reason={o.reason} "
+                          f"-> hits={e.hits}/{e.attempts} mean={e.mean:.3f} ucb={e.ucb:.3f}", flush=True)
+                grid.save()
+                report_grid_save("sample")
+            # on_key_event 的丢弃已即时打印；这里补打印 observe_frame 阶段新产生的丢弃。
+            for d in new_discards:
+                if d.reason == "sampler_reset":
+                    continue
+                counters["sample_discarded"] += 1
+                print(f"[sample] DISCARD at={d.resolved_at:.3f} reason={d.reason}", flush=True)
+
+            # ---------------- 执行 Navigator 指令 ----------------
             if step.release:
                 if job_kind == "nav" and job_future is not None and not job_future.done() and job_cancel is not None:
                     job_cancel.set()
@@ -543,84 +475,62 @@ def run_live(map_path: str | Path | None = None) -> int:
             if step.command is not None:
                 pending_nav = step.command
                 if job_kind == "nav" and active_nav_token != step.command.token and job_cancel is not None:
-                    job_cancel.set()          # 方向/阶段变化：立即松开旧保持，再由下一拍启动新时间线
+                    job_cancel.set()
             if job_kind is None and pending_nav is not None:
                 cmd_to_start, pending_nav = pending_nav, None
                 _start_nav(cmd_to_start)
 
-            # ---------------- D 出招：D 尚未按下前逐帧复核同ID observed/同层/同侧（原逻辑保留） ----------------
-            if (job_kind == "attack" and job_future is not None and not job_future.done()
-                    and job_cancel is not None and not attack_fired_flag["value"] and not attack_meta.get("cancel_reason")):
-                tid_chk = int(attack_meta.get("target_id", -1))
-                want_dir = attack_meta.get("direction")
-                cur_tr = next((tr for tr in tracks if tr.observed and int(tr.track_id) == tid_chk), None)
-                cancel_reason = None
-                if player_center is None:
-                    cancel_reason = "anchor_unavailable"
-                elif cur_tr is None:
-                    cancel_reason = "target_not_observed_same_id"
-                else:
-                    signed_dx_now = float(cur_tr.cx) - float(ax)
-                    feet_now = float(ay) + float(rcfg.player_feet_offset_y_px)
-                    bottom_dy_now = float(cur_tr.y2) - feet_now
-                    if abs(bottom_dy_now) > float(rcfg.same_layer_y_tolerance_px) + 1e-9:
-                        cancel_reason = "target_left_same_layer"
-                    elif (want_dir == DIR_RIGHT and signed_dx_now <= 0.0) or (want_dir == DIR_LEFT and signed_dx_now >= 0.0):
-                        cancel_reason = "target_crossed_to_opposite_side"
-                if cancel_reason is not None:
-                    attack_meta["cancel_reason"] = cancel_reason
-                    job_cancel.set()
+            # ---------------- ATTACK：执行器在 D 真正按下前一刻用最新帧同平台目标重新校验/覆盖方向 ----------------
+            if (step.fight is not None and step.fight.action == "attack" and job_kind is None and pending_nav is None
+                    and now >= next_attack_at and not sampler.busy):
+                fight = step.fight
+                pid = fight.target_platform_id
+                hint = fight.direction if fight.direction in (DIR_LEFT, DIR_RIGHT) else DIR_RIGHT
+                with lock:
+                    aim_state["target_platform_id"] = pid
+                    aim_state["direction"] = hint
 
-            # ---------------- 状态1的攻击意图 -> 用原 MotionComposer/命中归因/学习器登记并出招 ----------------
-            est = learner.get_estimate(rcfg.attack_skill_name)
-            with lock:
-                pending_target_ids = {p.track_id for p in probes}
-            if (player_center is not None and step.fight is not None and step.fight.action == "attack"
-                    and job_kind is None and pending_nav is None and now >= next_action_at):
-                intent = step.fight
-                tid = int(intent.target_id)
-                if tid in pending_target_ids:
-                    attack_ctx["value"] = None
-                    next_action_at = now + 0.03
-                else:
-                    plan = composer.plan_attack_burst(
-                        0.0, count=1, direction=intent.direction,
-                        first_delay_sec=hcfg.skill_d_turn_lead_sec,
-                        pulse_sec=hcfg.skill_d_pulse_sec,
-                        follow_sec=hcfg.skill_d_follow_sec,
-                        attack_key=ACTIVE_ATTACK_KEY,
-                    )
-                    ctx = af.AttackContext(tid, bool(intent.exploratory), bool(intent.probe))
-                    base_ev = evidence_now.get(tid)
-                    if base_ev is None and player_center is not None:
-                        max_attack = float(est.max_cast_x) if (est.ready and est.max_cast_x and est.max_cast_x > 0) else float(rcfg.provisional_range_px)
-                        base_views = [_MonsterView(t) for t in tracks if t.observed]
-                        try:
-                            fb_base = hit_detector.detect(frame, base_views, other_player_count=0, player_center=player_center, max_attack_distance_px=max_attack)
-                            base_ev = af.evidence_from_feedback(fb_base, tid)
-                        except Exception:
-                            base_ev = None
+                def resolve_direction(pid=pid, hint=hint) -> str | None:
                     with lock:
-                        obs0 = live_observations.get(tid)
-                        if obs0 is not None and base_ev is not None:
-                            live_observations[tid] = af.TargetObservation(tid, obs0.abs_dx, obs0.dy, base_ev)
-                        attack_ctx["value"] = ctx
-                    attack_fired_flag["value"] = False
-                    ev = threading.Event()
-                    fut = executor.play_async(plan, cancel_event=ev)
-                    job_kind, job_future, job_cancel, job_cmd, active_nav_token = "attack", fut, ev, None, None
-                    attack_meta = {"target_id": tid, "direction": intent.direction, "started_at": now, "cancel_reason": None}
-                    counters["attack_plans"] += 1
-                    next_action_at = now + max(0.2, composer.jittered_attack_interval(hcfg.skill_d_interval_sec))
-                    print(f"[main] ACTION ATTACK(D) #{tid} {intent.direction} plan_abs_dx={intent.abs_dx:.1f} plan_dy={intent.dy:.1f} exploratory={intent.exploratory} probe={intent.probe} ({intent.attack_reason})", flush=True)
+                        snap = latest_snapshot
+                        cur_hint = aim_state["direction"] if aim_state.get("target_platform_id") == pid else hint
+                        anchor_now = snap.get("anchor")
+                        world_now = snap.get("world")
+                        monsters_now = snap.get("monsters", ())
+                        platform_now = snap.get("platform")
+                    if anchor_now is None or cur_hint not in (DIR_LEFT, DIR_RIGHT):
+                        return None
+                    fresh, _chosen = resolve_attack_direction(
+                        monsters_now, anchor=anchor_now, world=world_now, current_platform=platform_now,
+                        platforms=navigator.platforms, cfg=nav_cfg, target_platform_id=pid, hint_direction=cur_hint,
+                        eligibility=navigator.decider.execution_attack_eligible, strict_direction=True,
+                    )
+                    if fresh not in (DIR_LEFT, DIR_RIGHT):
+                        return None
+                    with lock:
+                        if aim_state.get("target_platform_id") == pid:
+                            aim_state["direction"] = fresh
+                    return fresh
 
-            # ---------------- 锚点丢失恢复：静默->低频轻推（原逻辑与计数原样保留） ----------------
+                ev = threading.Event()
+                turn_lead = float(composer.jittered_wait(hcfg.skill_d_turn_lead_sec))
+                pulse = float(composer.jitter.scale(hcfg.skill_d_pulse_sec, composer.rng))
+                follow = float(composer.jitter.scale(hcfg.skill_d_follow_sec, composer.rng))
+                fut = executor.play_attack_async(attack_key=ACTIVE_ATTACK_KEY, resolve_direction=resolve_direction,
+                                                 turn_lead_sec=turn_lead, pulse_sec=pulse, follow_sec=follow, cancel_event=ev)
+                job_kind, job_future, job_cancel, job_cmd = "attack", fut, ev, None
+                active_nav_token = None
+                attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now}
+                counters["attack_plans"] += 1
+                next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.skill_d_interval_sec))
+                print(f"[main] ACTION ATTACK(D) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})", flush=True)
+
+            # ---------------- 锚点丢失恢复：静默 -> 低频轻推（原逻辑保留）----------------
             if (player_center is None and job_kind is None and pending_nav is None
                     and now >= anchor_recovery_next_at and anchor_recovery_round_attempts < int(ANCHOR_RECOVERY_MAX_CONSECUTIVE)):
                 direction = anchor_recovery_dir
                 plan = _plan_move(composer, hcfg, direction, pulse_sec=ANCHOR_RECOVERY_PULSE_SEC)
                 pulse_dur = float(plan.holds[0].duration)
-                attack_ctx["value"] = None
                 job_future = executor.play_async(plan)
                 job_kind = "recovery"
                 job_cancel = None
@@ -655,9 +565,6 @@ def run_live(map_path: str | Path | None = None) -> int:
         print(f"[main] 运行异常：{type(exc).__name__}: {exc}", flush=True)
         rc = 1
     finally:
-        with lock:
-            counters["censored"] += len(down_censor_notices)
-            down_censor_notices.clear()
         if executor is not None:
             try:
                 if job_cancel is not None:
@@ -667,21 +574,31 @@ def run_live(map_path: str | Path | None = None) -> int:
                         pass
                 executor.close(wait=True)
             except Exception as exc:
-                print(f"[main] 关闭执行器异常：{type(exc).__name__}: {exc}", flush=True)
+                print(f"[main] 关闭执行器异常：{exc}", flush=True)
         if capturer is not None:
             try:
                 capturer.close()
             except Exception:
                 pass
         try:
-            est = learner.get_estimate(rcfg.attack_skill_name)
-            print(f"[main] 结束摘要：实际按D次数={counters['attack_down_events']} 计划={counters['attack_plans']} 确认命中={counters['hits_confirmed']} 记录Miss={counters['misses_recorded']} 不计={counters['censored']} | "
-                  f"学习状态={est.status} locked={est.locked} reach=({est.reach_x},{est.reach_y_up},{est.reach_y_down}) p90_x={est.p90_x} p90_y=({est.p90_y_up},{est.p90_y_down}) hits={est.total_hits} misses={est.total_misses} | "
-                  f"主动测距 enabled={est.probe_enabled} done={est.probe_done} low={est.probe_low_px} high={est.probe_high_px} planned={est.probe_planned_px} probe_hits/attempts={est.probe_hits}/{est.probe_attempts} | explore_attempts={est.explore_attempts} explore_hits={est.explore_hits} | 保存路径={learner.cfg.persist_path}", flush=True)
+            with lock:
+                sampler.reset()
         except Exception:
             pass
-        if getattr(learner, "last_save_error", None):
-            print(f"[main] WARN 结束时尚有学习进度未能写盘：{learner.last_save_error} -> 内存摘要可能比磁盘JSON新；旧JSON保持有效", flush=True)
+        try:
+            grid.save()
+            report_grid_save("shutdown")
+        except Exception:
+            pass
+        try:
+            print(f"[main] 结束摘要：实际按D次数={counters['attack_down_events']} 计划={counters['attack_plans']} "
+                  f"采样HIT={counters['sample_hits']} 有效未命中={counters['sample_nonhits']} 丢弃={counters['sample_discarded']} | "
+                  f"命中率网格 cells={len(grid.cells())} hits={grid.total_hits} attempts={grid.total_attempts} "
+                  f"reliable_min_attempts={grid.cfg.reliable_min_attempts} 保存路径={grid.cfg.persist_path}", flush=True)
+        except Exception:
+            pass
+        if getattr(grid, "last_save_error", None):
+            print(f"[main] WARN 结束时尚有学习进度未能写盘：{grid.last_save_error} -> 内存摘要可能比磁盘新；旧文件保持有效。", flush=True)
         held_txt = executor.held_keys if executor is not None else "n/a"
         rel_txt = getattr(executor, "last_release_errors", ()) if executor is not None else ()
         print(f"[main] 残留按键={held_txt}；释放失败详情={list(rel_txt)}；退出码={rc}", flush=True)
@@ -705,7 +622,7 @@ def _run_logged(map_path: str | Path | None = None) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="三状态闭环自动打怪（持续运行不限时；F12/Ctrl+C急停）")
+    parser = argparse.ArgumentParser(description="Utility 单列表决策自动打怪（持续运行不限时；F12/Ctrl+C急停）")
     parser.add_argument("--map", dest="map_path", default=None, help="可选覆盖；默认OCR小地图地图名并加载 data/maps/<地图名>.json")
     parser.add_argument("--no-elevate", action="store_true", help="诊断用：不提权（非管理员会被执行器拒绝）")
     parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)

@@ -1,25 +1,12 @@
 # -*- coding: utf-8 -*-
-"""humanlike_control.py —— 纯离线拟人化控制层（只生成带抖动/抢先量的按键时序计划，绝不发送真实按键）
+"""humanlike_control.py —— 纯离线拟人化动作时序层（只生成带抖动/抢先量的 KeyTimeline，绝不发送真实按键）。
 
-对应用户 2026-12-21 的四条“去机械感”要求；本模块纯规划、不 import ctypes/真实键盘后端、不直接发键。
-真正发送由 scripts/keyboard_executor.py 播放本模块生成的 KeyTimeline；main.py 当前只自动发送技能 D
-及移动/跳跃/爬绳所需按键，普通攻击 A 仍只是通用规划接口的默认键位：
-  1. 节拍波动：GaussianJitter 用正态分布 N(1, σ) 生成倍率并截断在 [1-f, 1+f]，默认 f=±15%、σ=0.075；
-     等待时长 / 出招间隔 / 起跳提前量都用同一截断正态抖动，不再固定节拍。
-  2. 选怪顺路 + 稳定：score_target 对朝当前巡逻方向前方的怪乘 ahead_weight(0.70) 优惠，对身后怪乘
-     behind_weight(1.60) 惩罚（再叠加竖直差权重）；StableTargetSelector 保持当前目标至少 min_target_hold_sec(0.75s)，
-     到期后新目标还必须比当前分数好 >=switch_improvement_px(20px) 才切换，避免频繁折返抽搐。
-  3. 动作提前量 / 重叠：MotionComposer 产出 KeyTimeline（绝对时间的按下-保持区间列表）。
-       * plan_run_jump：助跑方向键从起跑就按住，贯穿助跑、起跳、整个滞空、落地后跟步，中间绝不松键停顿；
-         若落地后要走另一方向，会在预计落地前 lead 秒（空中）提前按住落地方向键；
-         可在空中同时安排攻击脉冲（jump/方向/攻击区间可重叠）。
-       * plan_attack_burst：移动方向键持续按住，攻击脉冲按带抖动的间隔叠加在上面，去掉“先停再打”的空档。
-       * plan_jump_climb：先按住 Up，再在 Up 仍按住时点跳（悬空绳/梯的跳抓），Up 全程不松。
-  4. 带速度上台阶：RUN_JUMP 的 plan_run_jump 从 start 起就持续按住方向键，不在台阶前刹车；起跳提前量由
-     GaussianJitter.jump_lead 抖动，用于助跑起跳时提前接入方向键而不是原地停住再跳。
-
-重要边界：这里的 base 秒数都是可调起点，不代表已逐项实机标定；本模块只产出计划，供执行器和离线仿真/单测使用，
-自身没有任何真实键盘发送，也不会接管 debug.py 的只读预览。下绳“飞身跳离”计划仍未接入实机巡逻。
+2026-12-24 起旧“按 track_id 选怪/最短保持 StableTargetSelector”已废除；选谁由 navigator.utility 的单列表 Utility 决定。
+本模块只保留两类东西：
+  1. 节拍抖动：GaussianJitter 截断正态倍率，用于等待/出招间隔/起跳提前量；
+  2. MotionComposer/KeyTimeline：把移动、连招、攻击脉冲、跳抓等编码为绝对时间按键保持区间，供 keyboard_executor 原样播放。
+D 技能独立时序参数（转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s）仍可按技能单独调；均未实机逐项标定。
+本模块纯规划、不 import ctypes/真实键盘后端、不抓屏、不发键。普通攻击 A 仍只是通用规划接口的默认键位，main 不自动发送。
 """
 
 from __future__ import annotations
@@ -27,7 +14,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import random
-from typing import Sequence
 
 
 DIR_LEFT = "left"
@@ -162,112 +148,6 @@ class GaussianJitter:
 
     def jump_lead(self, base_px: float, rng) -> float:
         return self.scale(base_px, rng)
-
-
-# =============================================================================
-# 3. 选怪评分 + 最短保持
-# =============================================================================
-@dataclass(frozen=True)
-class TargetCandidate:
-    """候选怪的屏幕相对位置：dx = 怪中心x - 玩家x（右正左负）；dy = 怪中心y - 玩家y（下正上负）。"""
-    track_id: int
-    dx: float
-    dy: float = 0.0
-
-
-@dataclass(frozen=True)
-class TargetChoice:
-    track_id: int | None
-    score: float | None
-    switched: bool               # 选中的 track_id 相对上一次是否发生变化（含 None→首个/目标消失→None）
-    held_by_min_time: bool       # True = 有更优挑战者，但因最短保持时间仍留当前目标
-    reason: str
-    current_since: float | None
-
-
-def score_target(candidate: TargetCandidate, patrol_dir: str, cfg: HumanlikeConfig | None = None) -> float:
-    """拟人选怪成本（越低越优先）：同朝向顺路的怪打折，身后逆路的怪加价，竖直差另计成本。"""
-    c = cfg or HumanlikeConfig()
-    if patrol_dir not in DIRECTIONS:
-        raise ValueError(f"patrol_dir 必须是 {DIRECTIONS} 之一")
-    dx, dy = float(candidate.dx), float(candidate.dy)
-    if not (math.isfinite(dx) and math.isfinite(dy)):
-        raise ValueError("dx/dy 必须是有限数")
-    sign = 1.0 if patrol_dir == DIR_RIGHT else -1.0
-    heading = dx * sign
-    if heading > 0.0:
-        factor = float(c.ahead_weight)       # 前方顺路：便宜
-    elif heading < 0.0:
-        factor = float(c.behind_weight)      # 身后：贵
-    else:
-        factor = 1.0
-    return (abs(dx) + float(c.vertical_weight) * abs(dy)) * factor
-
-
-class StableTargetSelector:
-    """带最短保持 + 切换门槛的目标选择器（纯状态机，无键鼠/无模型）。"""
-
-    def __init__(self, cfg: HumanlikeConfig | None = None) -> None:
-        self.cfg = cfg or HumanlikeConfig()
-        self.current_id: int | None = None
-        self.current_since: float | None = None
-
-    def reset(self) -> None:
-        self.current_id = None
-        self.current_since = None
-
-    def select(self, candidates: Sequence[TargetCandidate], patrol_dir: str, now: float) -> TargetChoice:
-        """选择目标。candidates 建议来自已确认的怪物框；track_id 必须唯一，否则抛 ValueError。"""
-        now = float(now)
-        if not math.isfinite(now):
-            raise ValueError("now 必须是有限数")
-        if patrol_dir not in DIRECTIONS:
-            raise ValueError(f"patrol_dir 必须是 {DIRECTIONS} 之一")
-        previous = self.current_id
-        cands: list[TargetCandidate] = []
-        seen: set[int] = set()
-        for cand in candidates:
-            tid = int(cand.track_id)
-            if tid in seen:
-                raise ValueError(f"重复的 track_id={tid}")
-            seen.add(tid)
-            cands.append(cand)
-
-        if not cands:
-            self.current_id = None
-            self.current_since = None
-            return TargetChoice(None, None, switched=previous is not None, held_by_min_time=False,
-                                reason="no candidates", current_since=None)
-
-        scores = {int(c.track_id): score_target(c, patrol_dir, self.cfg) for c in cands}
-        best_id = min(scores, key=lambda tid: (scores[tid], tid))
-
-        # 当前目标丢失或第一次选：立刻取当前最优，重新计时（不把旧目标的保持时间带给新目标）
-        if previous is None or previous not in scores:
-            self.current_id = best_id
-            self.current_since = now
-            return TargetChoice(best_id, scores[best_id], switched=best_id != previous, held_by_min_time=False,
-                                reason="acquire best", current_since=now)
-
-        cur_id = int(previous)
-        if best_id == cur_id:
-            return TargetChoice(cur_id, scores[cur_id], switched=False, held_by_min_time=False,
-                                reason="current still best", current_since=self.current_since)
-
-        elapsed = now - float(self.current_since if self.current_since is not None else now)
-        if elapsed < float(self.cfg.min_target_hold_sec):
-            return TargetChoice(cur_id, scores[cur_id], switched=False, held_by_min_time=True,
-                                reason=f"hold current ({elapsed:.2f}s < {self.cfg.min_target_hold_sec:g}s)",
-                                current_since=self.current_since)
-
-        improvement = scores[cur_id] - scores[best_id]
-        if improvement >= float(self.cfg.switch_improvement_px):
-            self.current_id = best_id
-            self.current_since = now
-            return TargetChoice(best_id, scores[best_id], switched=True, held_by_min_time=False,
-                                reason=f"switch: better by {improvement:.1f}px", current_since=now)
-        return TargetChoice(cur_id, scores[cur_id], switched=False, held_by_min_time=False,
-                            reason=f"keep current: challenger only better by {improvement:.1f}px", current_since=self.current_since)
 
 
 # =============================================================================
