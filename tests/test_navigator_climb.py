@@ -168,6 +168,30 @@ class ClimbUpClosedLoopTests(unittest.TestCase):
         sim.run(60)
         self.assertNotIn("CLIMB_UP", [c.kind for _t, c in sim.rt.commands])
 
+    def test_stop_inside_hard_band_aligns_and_climbs_without_cooling_rope(self):
+        # 仅略超软 tol(8px)、但在硬带 tol*1.2(9.6px) 内：应允许抓绳，不再因几像素滑行误差误判并冷却整根绳。
+        class NearHardBandBody(ClimbBody):
+            def observe(self, t, active_token):
+                world = WorldPos(self.wx, self.feet + WORLD_SCREEN_DY, "test_world")
+                anchor = (self.ax, self.ay)
+                rope_screen_cx = self.ax + (self.rope_world_x - self.wx)
+                ropes = (rope_box(rope_screen_cx, 20.0, top=100.0, bottom=500.0),)
+                return Observation(t, anchor, world, (self.monster,), ropes, active_token, 1366.0)
+
+        nav = Navigator(_map(), config=synthetic_config(rope_grab_retries=1), rng=random.Random(12), hcfg=None)
+        body = NearHardBandBody("top", start_wx=291.4)       # 绳心300 - 锚点291.4 = +8.6px；绳宽20 -> soft=8.0 hard=9.6
+        sim = Sim(nav, body)
+        step = self._run_until(sim, lambda s: any("ROPE_ALIGNED" in e for e in s.events))
+        aligned = [e for e in step.events if "ROPE_ALIGNED" in e][0]
+        self.assertIn("gap=+8.6px<=hard±9.6px (soft±8.0px, hard)", aligned)
+        self.assertIsNone(nav.cooldown_until(rope_id="r1"), "硬带内对准成功，不得冷却绳")
+        self.assertFalse(any("CLIMB_ALIGN_FAILED" in line for line in sim.log), "\n".join(sim.log))
+        # 随后正常短停并抓绳到顶，全程只走这根静态图里的 r1。
+        self._run_until(sim, lambda s: s.state == "PATROL" and s.phase == "ENTER" and nav.current_platform.id == "p_high")
+        self.assertTrue(any(c.kind == "CLIMB_UP" for _t, c in sim.rt.commands))
+        self.assertEqual(sim.rt.held, set())
+        sim.rt.shutdown()
+
     # ------------------------------------------------------------------ 场景2：被挡卡住
     def test_blocked_alignment_exits_after_03s_without_jump(self):
         nav, body, sim = _make("blocked", lead_sec=0.10)
@@ -272,8 +296,8 @@ class ClimbUpClosedLoopTests(unittest.TestCase):
         self.assertIn("elapsed=0.40s", miss_lines[0])
         self.assertEqual(sim.rt.held, set())   # 首败已立即松 Up 进入干净补试等待
 
-    # ------------------------------------------------------------------ 刚离开的平台进入 5~10s 冷却，期间跳过它
-    def test_just_left_platform_is_skipped_during_cooldown(self):
+    # ------------------------------------------------------------------ 刚离开的平台进入 5~10s 冷却：战斗资格不再被巡逻冷却压制，看到上面/下面有怪立即去追
+    def test_just_left_platform_cooling_does_not_block_combat_target(self):
         nav, body, sim = _make("top", lead_sec=0.0, seed=5)
         self._run_until(sim, lambda s: s.state == "PATROL" and s.phase == "ENTER" and not s.command)
         self.assertEqual(nav.current_platform.id, "p_high")
@@ -284,17 +308,20 @@ class ClimbUpClosedLoopTests(unittest.TestCase):
         # 刚到 p_high，旧平台 p_low 立刻刷出一只已确认 observed 怪（世界中心x=300、脚底y=500 -> 屏幕 cx=783,cy=426）
         body.monster = make_track(8, 783.0, 426.0, 60.0, 60.0, now=finish_t, age=5.0)
         step = None
-        for _ in range(int((cd_until - finish_t) / sim.dt) + 240):
+        for _ in range(20):
             step = sim.tick()
             if step.state == "TRANSITION":
                 break
-            self.assertNotEqual(step.state, "TRANSITION")
         self.assertIsNotNone(step)
         self.assertEqual(step.state, "TRANSITION")
         self.assertEqual(step.transition_kind, "DROP_DOWN")
         self.assertEqual(step.target_platform_id, "p_low")
-        self.assertGreaterEqual(sim.rt.t, cd_until - 1e-6, "冷却未结束前不得把刚离开的平台当目标")
-        self.assertLessEqual(sim.rt.t, cd_until + 4.0 / 60.0 + 1e-6, "冷却一过、PATROL首查即应接管")
+        self.assertEqual(nav.target_id, 8)
+        self.assertLess(sim.rt.t, cd_until - 1e-6, "目标平台仍在巡逻冷却也必须立即作为战斗目标追击")
+        self.assertLessEqual(sim.rt.t - finish_t, 4.0 / 60.0 + 1e-6, "看到已确认可达怪下一拍就去，不先待机")
+        self.assertTrue(any("TARGET #8 route=drop" in line for line in sim.log), "\n".join(sim.log[-16:]))
+        self.assertTrue(any("target #8 route=drop" in line for line in sim.log), "\n".join(sim.log[-16:]))
+        self.assertFalse(any("IDLE_KEEP" in line or "IDLE_WAKE" in line for line in sim.log), "\n".join(sim.log[-16:]))
         sim.rt.shutdown()
         self.assertEqual(sim.rt.held, set())
 

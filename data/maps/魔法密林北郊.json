@@ -1175,9 +1175,9 @@
     {
       "id": "p6",
       "x1": 15.5,
-      "x2": 63.58,
+      "x2": 63.88,
       "y_min": 144.42,
-      "y_max": 155.56,
+      "y_max": 155.51,
       "is_slope": true,
       "points": [
         [
@@ -1306,11 +1306,11 @@
         ],
         [
           49.43,
-          152.06
+          152.05
         ],
         [
           50.27,
-          152.55
+          152.52
         ],
         [
           51.33,
@@ -1318,15 +1318,15 @@
         ],
         [
           52.29,
-          152.87
+          152.85
         ],
         [
-          52.65,
-          153.38
+          52.63,
+          153.32
         ],
         [
           53.54,
-          153.72
+          153.69
         ],
         [
           54.54,
@@ -1357,19 +1357,19 @@
           154.87
         ],
         [
-          61.82,
-          155.37
+          61.84,
+          155.36
         ],
         [
-          62.53,
-          155.56
+          62.58,
+          155.51
         ],
         [
-          63.58,
-          155.56
+          63.88,
+          155.48
         ]
       ],
-      "y": 147.53
+      "y": 147.54
     },
     {
       "id": "p7",
@@ -1562,7 +1562,7 @@
       "id": "p8",
       "x1": 39.58,
       "x2": 93.43,
-      "y_min": 158.02,
+      "y_min": 157.99,
       "y_max": 166.58,
       "is_slope": true,
       "points": [
@@ -1651,40 +1651,44 @@
           158.81
         ],
         [
-          61.8,
+          62.38,
           158.54
         ],
         [
           63.38,
-          158.54
+          158.52
         ],
         [
           64.38,
-          158.55
+          158.48
+        ],
+        [
+          65.06,
+          158.48
         ],
         [
           65.58,
-          158.57
+          158.55
         ],
         [
-          66.58,
+          66.64,
           158.58
         ],
         [
-          67.58,
+          67.69,
           158.58
         ],
         [
           68.58,
-          158.57
+          158.54
         ],
         [
-          69.77,
-          158.31
+          69.86,
+          158.26
         ],
         [
-          70.58,
-          158.02
+          70.59,
+          157.99
         ],
         [
           72.06,
@@ -2282,5 +2286,562 @@
       "needs_jump_grab": true,
       "avg_yolo_w": 6.5
     }
-  ]
+  ],
+  "connectivity": {
+    "version": 1,
+    "params": {
+      "jump_max_height_px": 75.0,
+      "jump_band_max_px": 85.0,
+      "px_per_mm_x": 15.73,
+      "px_per_mm_y": 14.08
+    },
+    "edges": [
+      {
+        "from": "p0",
+        "to": "p1",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            76.5939,
+            84.8236
+          ]
+        ]
+      },
+      {
+        "from": "p0",
+        "to": "p1",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            76.5939,
+            84.8236
+          ]
+        ]
+      },
+      {
+        "from": "p0",
+        "to": "p1",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            84.8775,
+            105.53
+          ]
+        ]
+      },
+      {
+        "from": "p0",
+        "to": "p3",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            53.6937,
+            84.7932
+          ],
+          [
+            105.6126,
+            112.61
+          ]
+        ]
+      },
+      {
+        "from": "p0",
+        "to": "p4",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            43.5,
+            53.6257
+          ]
+        ]
+      },
+      {
+        "from": "p0",
+        "to": "p9",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            112.6645,
+            113.54
+          ]
+        ]
+      },
+      {
+        "from": "p1",
+        "to": "p0",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            84.8775,
+            91.4213
+          ]
+        ]
+      },
+      {
+        "from": "p1",
+        "to": "p0",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            84.8775,
+            91.4213
+          ]
+        ]
+      },
+      {
+        "from": "p1",
+        "to": "p0",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            75.27,
+            84.8397
+          ]
+        ]
+      },
+      {
+        "from": "p1",
+        "to": "p3",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            84.8775,
+            105.53
+          ]
+        ]
+      },
+      {
+        "from": "p2",
+        "to": "p0",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            38.1151,
+            41.61
+          ]
+        ]
+      },
+      {
+        "from": "p2",
+        "to": "p4",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            19.5,
+            41.61
+          ]
+        ]
+      },
+      {
+        "from": "p2",
+        "to": "p4",
+        "kind": "CLIMB_DOWN",
+        "rope_ids": [
+          "r0"
+        ]
+      },
+      {
+        "from": "p2",
+        "to": "p6",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            19.42,
+            19.4755
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p1",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            107.8271,
+            110.9094
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p4",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            45.7552,
+            53.6204
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p4",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            45.7552,
+            53.6204
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p4",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            53.7371,
+            80.335
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p5",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            80.4,
+            90.69
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p6",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            27.58,
+            53.6252
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p7",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            90.7268,
+            108.67
+          ]
+        ]
+      },
+      {
+        "from": "p3",
+        "to": "p9",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            108.6774,
+            112.61
+          ]
+        ]
+      },
+      {
+        "from": "p4",
+        "to": "p2",
+        "kind": "CLIMB_UP",
+        "rope_ids": [
+          "r0"
+        ]
+      },
+      {
+        "from": "p4",
+        "to": "p3",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            53.6822,
+            62.2068
+          ]
+        ]
+      },
+      {
+        "from": "p4",
+        "to": "p3",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            53.6822,
+            62.2068
+          ]
+        ]
+      },
+      {
+        "from": "p4",
+        "to": "p3",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            27.58,
+            53.6636
+          ]
+        ]
+      },
+      {
+        "from": "p4",
+        "to": "p6",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            19.5,
+            27.5439
+          ],
+          [
+            53.6726,
+            63.88
+          ]
+        ]
+      },
+      {
+        "from": "p4",
+        "to": "p7",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            63.901,
+            86.36
+          ]
+        ]
+      },
+      {
+        "from": "p5",
+        "to": "p4",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            80.4,
+            86.36
+          ]
+        ]
+      },
+      {
+        "from": "p5",
+        "to": "p7",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            86.3682,
+            90.69
+          ]
+        ]
+      },
+      {
+        "from": "p6",
+        "to": "p3",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            22.2127,
+            35.0939
+          ]
+        ]
+      },
+      {
+        "from": "p6",
+        "to": "p3",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            27.595,
+            35.0939
+          ]
+        ]
+      },
+      {
+        "from": "p6",
+        "to": "p7",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            63.53,
+            63.88
+          ]
+        ]
+      },
+      {
+        "from": "p6",
+        "to": "p8",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            39.58,
+            63.5155
+          ]
+        ]
+      },
+      {
+        "from": "p6",
+        "to": "p9",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            15.5,
+            39.5691
+          ]
+        ]
+      },
+      {
+        "from": "p7",
+        "to": "p4",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            85.6486,
+            86.3257
+          ]
+        ]
+      },
+      {
+        "from": "p7",
+        "to": "p4",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            85.6486,
+            91.7425
+          ]
+        ]
+      },
+      {
+        "from": "p7",
+        "to": "p6",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            63.53,
+            63.8685
+          ]
+        ]
+      },
+      {
+        "from": "p7",
+        "to": "p6",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            63.53,
+            69.2289
+          ]
+        ]
+      },
+      {
+        "from": "p7",
+        "to": "p8",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            63.53,
+            93.43
+          ]
+        ]
+      },
+      {
+        "from": "p7",
+        "to": "p9",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            93.4352,
+            108.67
+          ]
+        ]
+      },
+      {
+        "from": "p8",
+        "to": "p6",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            57.889,
+            63.8798
+          ]
+        ]
+      },
+      {
+        "from": "p8",
+        "to": "p6",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            57.889,
+            69.2648
+          ]
+        ]
+      },
+      {
+        "from": "p8",
+        "to": "p7",
+        "kind": "JUMP_UP",
+        "direction": "right",
+        "takeoff_ranges": [
+          [
+            58.1583,
+            76.7365
+          ]
+        ]
+      },
+      {
+        "from": "p8",
+        "to": "p7",
+        "kind": "JUMP_UP",
+        "direction": "left",
+        "takeoff_ranges": [
+          [
+            63.5433,
+            76.7365
+          ]
+        ]
+      },
+      {
+        "from": "p8",
+        "to": "p9",
+        "kind": "DROP_DOWN",
+        "drop_ranges": [
+          [
+            39.58,
+            93.43
+          ]
+        ]
+      },
+      {
+        "from": "p8",
+        "to": "p9",
+        "kind": "CLIMB_DOWN",
+        "rope_ids": [
+          "r1",
+          "r2"
+        ]
+      },
+      {
+        "from": "p9",
+        "to": "p8",
+        "kind": "CLIMB_UP",
+        "rope_ids": [
+          "r1",
+          "r2"
+        ]
+      }
+    ]
+  }
 }

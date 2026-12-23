@@ -8,8 +8,10 @@
 复用：ScreenCapturer(dxcam 优先) / ProgressiveNameplateAnchor / MinimapYellowDotProvider.detect_dot /
 可选 YoloOnnxModel(只取 rope 类别；模型仅有 monster/rope 两类，monster 忽略)。键盘用 pynput 只读 Listener，不注入/不拦截按键。
 游戏窗口不在前台时暂停写盘（不采样），回到前台继续；Ctrl+C 保存并退出。默认 OCR 小地图左上角地图名，
-直接输出 data/recordings/<map_name>.jsonl（不追加时间戳，同名覆盖）；--name 仅诊断用可选覆盖。
+直接输出 data/recordings/<map_name>.jsonl；同名文件**有则追加、无则新建**（不覆盖旧数据），追加段的时间 t
+自动接在文件已有最大 t 之后（间隔 APPEND_TIME_GAP_SEC），保证 build_map 按 t 排序/分段不会把两次录制混在一起。
 录制进程只读键盘钩子与提权游戏同权限才可靠，默认像 main.py 一样自动请求 UAC；--no-elevate 仅诊断用。
+debug.py 也复用本模块的 KeyState / MapRecordingWriter / ropes_from_detections 做被动录制。
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -40,6 +43,7 @@ from screen_capture import ScreenCapturer  # noqa: E402
 
 KEY_ORDER = ("left", "right", "up", "down", "jump")
 ANCHOR_VALID_SOURCES = ("nameplate", "last_pixel")
+APPEND_TIME_GAP_SEC = 1.0     # 追加录制时新段首帧 t = 已有最大 t + 此间隔；> build_map 的 0.5s 连续段阈值
 
 
 class KeyState:
@@ -133,17 +137,22 @@ def load_rope_model(enabled: bool):
         return None
 
 
-def detect_ropes(model, frame) -> list[dict]:
-    """只取 cls_name == 'rope' 的框，转成 [{"cx","w","y1","y2"}]；其它类别一律忽略。"""
-    if model is None:
-        return []
+def ropes_from_detections(detections) -> list[dict]:
+    """从已推理的 Detection 列表只取 cls_name == 'rope' 的框，转成 [{"cx","w","y1","y2"}]；其它类别忽略。"""
     out: list[dict] = []
-    for d in model.detect(frame):
+    for d in detections or ():
         if getattr(d, "cls_name", None) != "rope":
             continue
         x1, y1, x2, y2 = float(d.x1), float(d.y1), float(d.x2), float(d.y2)
         out.append({"cx": (x1 + x2) / 2.0, "w": x2 - x1, "y1": y1, "y2": y2})
     return out
+
+
+def detect_ropes(model, frame) -> list[dict]:
+    """只取 cls_name == 'rope' 的框，转成 [{"cx","w","y1","y2"}]；其它类别一律忽略。"""
+    if model is None:
+        return []
+    return ropes_from_detections(model.detect(frame))
 
 
 def build_record(t: float, dot, anchor_xy, keys: list[str], ropes: list[dict]) -> dict:
@@ -157,6 +166,109 @@ def build_record(t: float, dot, anchor_xy, keys: list[str], ropes: list[dict]) -
         "keys": list(keys),
         "ropes": list(ropes),
     }
+
+
+def inspect_recording_file(path: str | Path | None) -> tuple[int, float | None]:
+    """只读扫描已有 JSONL：返回 (有效记录行数, 最大有限 t)；文件不存在/空/无有效 t 返回 (0, None)。"""
+    if path is None:
+        return 0, None
+    p = Path(path)
+    if not p.is_file():
+        return 0, None
+    count = 0
+    max_t: float | None = None
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                try:
+                    t = float(obj.get("t"))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(t):
+                    continue
+                count += 1
+                max_t = t if max_t is None else max(max_t, t)
+    except OSError:
+        return 0, None
+    return count, max_t
+
+
+class MapRecordingWriter:
+    """record_map JSONL 追加写入器：有文件则追加、无则新建，绝不覆盖已有历史。
+
+    每行与 record_map.build_record 完全同构：t/mx/my/ax/ay/keys/ropes。
+    构造时读取已有文件最大 t；本次会话传入的 elapsed（相对秒）会加 time_offset：
+      * 新文件/空文件：time_offset=0；
+      * 已有记录：time_offset=已有最大 t + gap_sec（默认 1.0s），新帧严格排在旧帧之后。
+    写一行 flush 一行，进程异常退出最多只丢当前未写入帧，不破坏已落盘历史。
+    """
+
+    def __init__(self, path: str | Path, *, gap_sec: float = APPEND_TIME_GAP_SEC) -> None:
+        gap = float(gap_sec)
+        if not math.isfinite(gap) or gap < 0.0:
+            raise ValueError(f"gap_sec 必须是非负有限数，实际 {gap_sec!r}")
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.existed = self.path.exists()
+        self.existing_lines, self.previous_end_t = inspect_recording_file(self.path)
+        self.time_offset = 0.0 if self.previous_end_t is None else float(self.previous_end_t) + gap
+        self.lines_written = 0
+        self.closed = False
+        needs_newline = False
+        if self.existed:
+            try:
+                if self.path.stat().st_size > 0:
+                    with open(self.path, "rb") as raw:
+                        raw.seek(-1, 2)
+                        needs_newline = raw.read(1) != b"\n"
+            except OSError:
+                needs_newline = False
+        # 文本追加模式 "a"：文件不存在时自动新建；存在时从末尾继续，不截断。
+        self._fh = open(self.path, "a", encoding="utf-8", newline="\n")
+        if needs_newline:
+            self._fh.write("\n")
+            self._fh.flush()
+
+    @property
+    def created(self) -> bool:
+        return not self.existed
+
+    def write(self, elapsed: float, dot, anchor_xy, keys, ropes) -> dict:
+        if self.closed:
+            raise ValueError("MapRecordingWriter 已关闭")
+        elapsed = float(elapsed)
+        if not math.isfinite(elapsed):
+            raise ValueError(f"elapsed 必须是有限秒数，实际 {elapsed!r}")
+        t = self.time_offset + max(0.0, elapsed)
+        rec = build_record(t, dot, anchor_xy, list(keys or ()), list(ropes or ()))
+        self._fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self._fh.flush()
+        self.lines_written += 1
+        return rec
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self._fh.flush()
+        finally:
+            self._fh.close()
+
+    def __enter__(self) -> "MapRecordingWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def _safe_name(name: str) -> str:
@@ -212,7 +324,7 @@ def run_record(args) -> int:
     yolo_errors = 0
     ocr_fails = 0
     next_debug_at = 0.0
-    fh = None
+    writer: MapRecordingWriter | None = None
     out_path: Path | None = None
     print(f"[record] 只读录制就绪（不发任何键）| {float(args.hz):g}Hz | YOLO rope={'ON' if rope_model is not None else 'OFF'} | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}", flush=True)
 
@@ -251,13 +363,17 @@ def run_record(args) -> int:
                         time.sleep(0.05)
                         continue
                 out_path = output_dir / f"{map_name}.jsonl"
-                fh = open(out_path, "w", encoding="utf-8", newline="\n")
+                writer = MapRecordingWriter(out_path)   # 有文件则追加，无则创建；绝不覆盖旧录制
                 started = True
                 active = True
                 start_wall = time.perf_counter()
                 next_tick = start_wall
                 next_debug_at = start_wall
-                print(f"[record] 小地图地图名=「{map_name}」 -> {out_path}", flush=True)
+                if writer.existed:
+                    mode_txt = f"追加（已有 {writer.existing_lines} 条有效记录，新段 t 从 {writer.time_offset:.2f}s 起）"
+                else:
+                    mode_txt = "新建"
+                print(f"[record] 小地图地图名=「{map_name}」 -> {out_path} | {mode_txt}", flush=True)
                 print("[record] 游戏在前台：开始录制。Ctrl+C 保存并退出。", flush=True)
             else:
                 if not in_game:
@@ -311,9 +427,7 @@ def run_record(args) -> int:
                         print(f"[record] WARN YOLO rope 单帧推理失败（记 [] 继续）：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             if not ke.game_is_foreground(title, hwnd):
                 continue
-            rec = build_record(sample_t, dot, None if ax is None else (ax, ay), held_now, ropes)
-            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
-            fh.flush()
+            writer.write(sample_t, dot, None if ax is None else (ax, ay), held_now, ropes)
             lines += 1
             next_tick = max(next_tick + period, time.perf_counter())
             remain = next_tick - time.perf_counter()
@@ -326,10 +440,9 @@ def run_record(args) -> int:
         print(f"[record] 录制异常终止：{type(exc).__name__}: {exc}；已保存 {lines} 行 -> {out_path if out_path is not None else '（未写盘）'}", file=sys.stderr, flush=True)
         return 1
     finally:
-        if fh is not None:
+        if writer is not None:
             try:
-                fh.flush()
-                fh.close()
+                writer.close()
             except Exception:
                 pass
         keys.stop()

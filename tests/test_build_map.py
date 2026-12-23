@@ -268,13 +268,48 @@ class BuildMapTests(unittest.TestCase):
             self.assertEqual(rope["attach_bottom_y"], 40.0)
             self.assertGreater(rope["climb_top_y"], rope["visual_top_y"])
             self.assertLess(rope["climb_bottom_y"], rope["attach_bottom_y"])
+            # 平台/绳子定稿后连通图已由 build_map 写入产物；Navigator 加载即得到权威图，不在 init 现场建。
+            self.assertIn("connectivity", doc)
+            self.assertEqual(doc["connectivity"]["version"], 1)
+            self.assertIsInstance(doc["connectivity"]["edges"], list)
+            self.assertEqual(doc["connectivity"]["params"]["jump_max_height_px"], 75.0)
             # 直接交给 navigator.load_map：绳身用视觉范围，接地拓扑另行保留。
             md = load_map(json_path)
             self.assertIsInstance(md.platforms[0], Platform)
+            self.assertIsNotNone(md.connectivity)
             self.assertEqual((md.platforms[0].x1, md.platforms[0].x2, md.platforms[0].y), (10.0, 35.5, 40.0))
             rp = md.ropes[0]
             self.assertEqual((rp.x, rp.top_y, rp.bottom_y, rp.attach_bottom_y), (31.0, 31.0, 38.0, 40.0))
 
+
+    def test_preview_shows_node_link_diagram_in_right_sidebar_not_on_map(self):
+        import cv2
+        import numpy as np
+        doc = json.loads((ROOT / "data" / "maps" / "魔法密林北郊.json").read_text(encoding="utf-8"))
+        conn = doc.get("connectivity")
+        self.assertIsInstance(conn, dict)
+        self.assertGreater(len(conn.get("edges") or []), 0)
+        with tempfile.TemporaryDirectory() as td:
+            plain, with_graph = Path(td) / "plain.png", Path(td) / "node_link.png"
+            bm.render_preview([], doc["platforms"], doc["ropes"], plain, title="preview test")
+            bm.render_preview([], doc["platforms"], doc["ropes"], with_graph, title="preview test", connectivity=conn)
+            for path in (plain, with_graph):
+                self.assertEqual(path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertGreater(path.stat().st_size, 10000)
+            self.assertNotEqual(plain.read_bytes(), with_graph.read_bytes(), "Node-Link Diagram 必须真正画进预览 PNG")
+            image = cv2.imread(str(with_graph))
+            self.assertIsNotNone(image)
+            height, width = image.shape[:2]
+            rgb = image[:, :, ::-1].astype("int16")
+            # 三类有向连线主色只应出现在右侧图例下方的 Node-Link 侧栏，不能覆盖在地图本体上。
+            for name, target, minimum in (("JUMP teal", (0, 137, 123), 30), ("DROP purple", (142, 36, 170), 60), ("CLIMB blue", (21, 101, 192), 12)):
+                diff = abs(rgb - np.array(target, dtype="int16")).max(axis=2)
+                ys, xs = np.where(diff <= 12)
+                self.assertGreaterEqual(len(xs), minimum, name)
+                self.assertGreater(xs.min(), width * 0.80, f"{name} 应只在右侧 Node-Link 区域，不应叠在左侧地图上")
+                self.assertLess(xs.max(), width * 0.995, name)
+                self.assertGreater(ys.min(), height * 0.10, name)
+                self.assertLess(ys.max(), height * 0.60, name)
 
     def test_no_bottom_floor_connectivity_guess_two_walked_ends_stay_separate(self):
         """删除底部连通推断：即使中间有绳底落在同层，也只输出实际持续2s走过的左右两段平地，不跨空档造整条底地板。"""

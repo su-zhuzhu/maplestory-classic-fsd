@@ -1,9 +1,15 @@
 # -*- coding: utf-8 -*-
-"""scripts/debug.py —— 人工审核只读预览（不读取键盘、不发送任何按键/鼠标、不写学习账本）
+"""scripts/debug.py —— 人工审核只读预览 + 被动地图录制（不发送任何按键/鼠标、不写学习账本）
+
+除人工审核叠加层外，debug 默认还复用 record_map 的录制格式被动记录行走地图数据：只读旁听 left/right/up/down/
+space(记作 jump) 按键 + 名字牌锚点 + 小地图黄点 + rope 框，逐帧追加到 data/recordings/<地图名>.jsonl。
+规则与主动 record_map 一致：同地图文件有则追加、无则新建，不覆盖既有录制；追加段时间戳自动接在已有最大 t 之后。
+只读键盘钩子要与提权游戏同权限，因此默认录制开启且当前非管理员时，会像 record_map/main 一样请求 UAC 提权重启。
+只需看叠加层、不想录制也不想提权时传 --no-record。
 
 透明置顶叠加层直接浮在游戏客户区上，只保留人工审核需要的图形信息：
   * monster 默认细红框；FIGHT_ON_PLATFORM 的锁定目标按意图改画粗绿框（ATTACK(D)）或粗黄框（APPROACH）；
-    三种线宽在 config.py 的 DEBUG2_*_THICKNESS 配置；rope 细黄框（原始模型输出，置信度两位小数）；
+    三种线宽在 config.py 的 DEBUG_*_THICKNESS 配置；rope 细黄框（原始模型输出，置信度两位小数）；
   * 玩家亮粉色固定框：名字牌像素锚点；认不出且超过 stale_sec 不画；
   * 方向箭头：FIGHT_ON_PLATFORM 按 fight.direction、PATROL 按 Navigator 当前朝向，在角色框左侧画 ← 或右侧画 →；
   * TRANSITION 动作位置箭头（亮橙色）：JUMP_UP 在计划起跳阈值点画水平跳跃方向箭头；DROP_DOWN 在重叠
@@ -15,11 +21,12 @@
 
 顶部不再绘制任何调试 HUD；状态/阶段/意图/命令/锁定目标等非人工审核数据只打印到终端日志（决策变化时即时打印，
 另有原有的每秒状态汇总）。算法参数与 main.py 保持一致（NavigatorConfig / HumanlikeConfig / 只读学习器快照），
-debug2 仍然只预演决策，不执行 command、不写学习账本。
+debug 仍然只预演决策，不执行 command、不写学习账本。
 
-运行（无参数）： .venv\\Scripts\\python.exe scripts/debug2.py
-运行（存档）：   .venv\\Scripts\\python.exe scripts/debug2.py --snapshot
-  叠加层本身被系统排除在截屏/录屏之外；--snapshot 让 debug2.py 每 5 秒把「原始游戏帧 + 当前绘制结果」
+运行（无参数，默认预览+被动录制）： .venv\\Scripts\\python.exe scripts/debug.py
+只预览不录地图（也不提权）：       .venv\\Scripts\\python.exe scripts/debug.py --no-record
+运行（存档）：                     .venv\\Scripts\\python.exe scripts/debug.py --snapshot
+  叠加层本身被系统排除在截屏/录屏之外；--snapshot 让 debug.py 每 5 秒把「原始游戏帧 + 当前绘制结果」
   直接合成为带框 PNG 存到项目根 tmp/ 目录，不经过系统截屏 API，只增写盘、不影响推理与叠加层输入。
 游戏不在前台自动隐藏暂停，回前台恢复；Ctrl+C 结束。默认自动 OCR 小地图地图名并加载 data/maps/<地图名>.json。
 """
@@ -63,6 +70,13 @@ from navigator import (  # noqa: E402
     JUMP_UP, DROP_DOWN, CLIMB_UP, CLIMB_DOWN,
 )
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
+from logger import (  # noqa: E402
+    ANSI_RESET, PARAM_COLORS, colorize_event_params, colors_enabled,
+    enable_console_ansi, get_logger, log_kv, paint_param,
+)
+import keyboard_executor as ke  # noqa: E402
+from elevation import relaunch_elevated  # noqa: E402
+from record_map import KeyState, MapRecordingWriter, ropes_from_detections  # noqa: E402
 
 
 # =============================================================================
@@ -89,9 +103,9 @@ MONSTER_THIN_COLOR_BGRA = (0, 0, 255, 255)       # 纯红 RGB(255,0,0)
 TARGET_ATTACK_COLOR_BGRA = (0, 255, 0, 255)      # 纯绿 RGB(0,255,0)
 TARGET_APPROACH_COLOR_BGRA = (0, 255, 255, 255)  # 纯黄 RGB(255,255,0)
 ROPE_COLOR_BGRA = (0, 255, 255, 255)             # 纯黄（与接近目标同色，但线更细、框是绳）
-MONSTER_THIN_THICKNESS = _cfg_box_thickness("DEBUG2_MONSTER_THIN_THICKNESS")
-TARGET_ATTACK_THICKNESS = _cfg_box_thickness("DEBUG2_TARGET_ATTACK_THICKNESS")
-TARGET_APPROACH_THICKNESS = _cfg_box_thickness("DEBUG2_TARGET_APPROACH_THICKNESS")
+MONSTER_THIN_THICKNESS = _cfg_box_thickness("DEBUG_MONSTER_THIN_THICKNESS")
+TARGET_ATTACK_THICKNESS = _cfg_box_thickness("DEBUG_TARGET_ATTACK_THICKNESS")
+TARGET_APPROACH_THICKNESS = _cfg_box_thickness("DEBUG_TARGET_APPROACH_THICKNESS")
 ROPE_BOX_THICKNESS = int(cfg.DRAW_BOX_THICKNESS)
 
 # ---- 玩家粉框 ----
@@ -566,52 +580,68 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
 
 
 # =============================================================================
-# 3. 终端日志（原顶部 HUD 的非人工审核数据改为纯文本打印）
+# 3. 终端日志（原顶部 HUD 的非人工审核数据改为带参数着色的纯文本打印）
 # =============================================================================
-def _format_nav_log(step, nav: Navigator | None = None) -> str:
-    """把一帧 Navigator 决策整理成单行终端日志；字段含义与旧 HUD 相同，但不画到画面上。"""
+# 参数名配色/着色/终端 ANSI 全部由 logger.py 统一提供；这里保留别名便于日志格式函数调用。
+LOG_PARAM_COLORS = PARAM_COLORS
+_ANSI_RESET = ANSI_RESET
+_log_colors_enabled = colors_enabled
+_enable_console_ansi = enable_console_ansi
+_paint_param = paint_param
+_log_kv = log_kv
+_colorize_event_params = colorize_event_params
+log = get_logger("debug")
+
+
+def _format_nav_log(step, nav: Navigator | None = None, *, color: bool | None = None) -> str:
+    """把一帧 Navigator 决策整理成单行终端日志；参数名按 LOG_PARAM_COLORS 着色，值保持默认色。"""
+    use_color = _log_colors_enabled() if color is None else bool(color)
     if step is None:
-        return "state=DEBUG waiting first frame"
+        return f"{_paint_param('state', use_color)}=DEBUG waiting first frame"
+
+    def kv(name: str, value) -> str:
+        return _log_kv(name, value, use_color)
+
     state = str(getattr(step, "state", ""))
     phase = str(getattr(step, "phase", ""))
-    parts = [f"state={state}", f"phase={phase}"]
+    parts = [kv("state", state), kv("phase", phase)]
     if state == FIGHT_ON_PLATFORM:
         f = getattr(step, "fight", None)
         if f is None:
-            parts += ["target=-", "action=-", "direction=-", "abs_dx=-", "dy=-", "reason=-"]
+            parts += [kv("target", "-"), kv("action", "-"), kv("direction", "-"), kv("abs_dx", "-"), kv("dy", "-"), kv("reason", "-")]
         else:
             action_txt = "ATTACK(D)" if f.action == "attack" else str(f.action).upper()
             parts += [
-                f"target=#{f.target_id}", f"action={action_txt}",
-                f"direction={str(f.direction).upper()}", f"tag={_fight_display_tag(f)}",
-                f"abs_dx={float(f.abs_dx):.1f}", f"dy={float(f.dy):+.1f}", f"reason={f.attack_reason}",
+                kv("target", f"#{f.target_id}"), kv("action", action_txt),
+                kv("direction", str(f.direction).upper()), kv("tag", _fight_display_tag(f)),
+                kv("abs_dx", f"{float(f.abs_dx):.1f}"), kv("dy", f"{float(f.dy):+.1f}"), kv("reason", f.attack_reason),
             ]
-            parts.append("hint=preview only, no keys" if f.action == "attack" else f"hint=-> hold {f.direction}")
+            parts.append(kv("hint", "preview only, no keys") if f.action == "attack" else kv("hint", f"-> hold {f.direction}"))
     elif state == PATROL:
         facing = getattr(nav, "facing", "-") if nav is not None else "-"
         cur = getattr(nav, "current_platform", None) if nav is not None else None
         plat = getattr(cur, "id", "-") if cur is not None else "-"
-        parts += [f"direction={str(facing).upper()}", f"platform={plat}"]
+        parts += [kv("direction", str(facing).upper()), kv("platform", plat)]
     elif state == TRANSITION:
-        parts += [f"kind={getattr(step, 'transition_kind', None)}", f"target_platform={getattr(step, 'target_platform_id', None)}"]
+        parts += [kv("kind", getattr(step, "transition_kind", None)), kv("target_platform", getattr(step, "target_platform_id", None))]
     else:
-        parts.append(f"detail={state}")
+        parts.append(kv("detail", state))
     cmd = getattr(step, "command", None)
     if cmd is not None:
-        parts.append(f"command={cmd.kind}:{'+'.join(str(k) for k in cmd.keys)}")
+        parts.append(kv("command", f"{cmd.kind}:{'+'.join(str(k) for k in cmd.keys)}"))
     else:
-        parts.append("command=-")
+        parts.append(kv("command", "-"))
     if nav is not None:
         try:
             rx, ry = nav.bubble_radii()
-            parts.append("bubble=fixed full_screen" if (math.isinf(rx) or math.isinf(ry)) else f"bubble=fixed rx={rx:g} ry={ry:g}")
+            parts.append(kv("bubble", "fixed full_screen" if (math.isinf(rx) or math.isinf(ry)) else f"fixed rx={rx:g} ry={ry:g}"))
         except (AttributeError, TypeError, ValueError):
             pass
         lock = getattr(nav, "target_id", None)
-        parts.append(f"lock=#{lock}" if lock is not None else "lock=-")
+        parts.append(kv("lock", f"#{lock}") if lock is not None else kv("lock", "-"))
     events = [str(e).replace("[nav] ", "") for e in (getattr(step, "events", ()) or ())]
     if events:
-        parts.append("events=" + " ; ".join(events))
+        parts.append(kv("events", " ; ".join(events)))
     return " | ".join(parts)
 
 
@@ -707,9 +737,14 @@ def _game_is_foreground(game_title: str) -> bool:
 # 5. 主循环：抓屏 -> 推理 -> 名字牌/黄点 -> Navigator只读预演 -> 叠加层
 # =============================================================================
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="debug2.py 人工审核只读实时预览（不读键盘、不发键）")
+    parser = argparse.ArgumentParser(description="debug.py 人工审核只读实时预览 + 被动地图录制（只读旁听按键、不发键）")
     parser.add_argument("--snapshot", action="store_true",
                         help=f"每 {SNAPSHOT_INTERVAL_SEC:g} 秒保存一张带框合成图 PNG 到 {SNAPSHOT_DIR}")
+    parser.add_argument("--no-record", action="store_true",
+                        help="关闭 debug 期间被动地图录制（默认开启：追加/新建 data/recordings/<地图名>.jsonl）；同时不请求提权")
+    parser.add_argument("--no-elevate", action="store_true",
+                        help="诊断用：不请求 UAC 提权（非管理员时只读键盘监听可能读不到提权游戏按键，录制可能不完整）")
+    parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -717,15 +752,22 @@ def _snapshot_path(snapshot_dir: Path, seq: int) -> Path:
     return snapshot_dir / f"debug_{time.strftime('%Y%m%d_%H%M%S')}_{seq:04d}.png"
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def _pause_on_exit() -> None:
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            input("\n[debug] 按回车键退出...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _run_debug(args: argparse.Namespace) -> int:
     rx, ry, rw, rh = INFER_ROI
-    print("[debug2] 人工审核只读叠加层 + Navigator三状态预演（不读取键盘、不发送任何按键/鼠标输入、不写学习账本）", flush=True)
-    print(f"[debug2] 推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；monster普通=细红框(线宽{MONSTER_THIN_THICKNESS}) "
-          f"ATTACK目标=粗绿框(线宽{TARGET_ATTACK_THICKNESS}) APPROACH目标=粗黄框(线宽{TARGET_APPROACH_THICKNESS})；rope=细黄框 | 置信度只写数字", flush=True)
-    print("[debug2] 画面上不再绘制顶部调试 HUD；Navigator 的 state/phase/意图/命令等改为打印到本终端日志。", flush=True)
+    log.info("人工审核只读叠加层 + Navigator三状态预演（只读旁听按键用于地图录制、不发送任何按键/鼠标、不写学习账本）")
+    log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；monster普通=细红框(线宽{MONSTER_THIN_THICKNESS}) "
+             f"ATTACK目标=粗绿框(线宽{TARGET_ATTACK_THICKNESS}) APPROACH目标=粗黄框(线宽{TARGET_APPROACH_THICKNESS})；rope=细黄框 | 置信度只写数字")
+    log.info("画面上不再绘制顶部调试 HUD；Navigator 的 state/phase/意图/命令等改为打印到本终端日志。")
     if not MODEL_PATH.is_file():
-        print(f"[debug2] 启动失败：找不到合并视觉模型：{MODEL_PATH}")
+        log.error(f"启动失败：找不到合并视觉模型：{MODEL_PATH}")
         return 1
     try:
         model = YoloOnnxModel(
@@ -735,19 +777,19 @@ def main(argv: list[str] | None = None) -> int:
             nms_iou=NMS_IOU_THRESHOLD,
         )
     except Exception as exc:
-        print(f"[debug2] 启动失败，模型加载失败：{type(exc).__name__}: {exc}")
+        log.error(f"启动失败，模型加载失败：{type(exc).__name__}: {exc}")
         return 1
 
     player_anchor = None
     try:
         player_anchor = PlayerPixelAnchor()
         if not player_anchor.available:
-            print(f"[debug2] 玩家名字牌锚点不可用（{player_anchor.error}）；不画玩家粉框。", flush=True)
+            log.warn(f"玩家名字牌锚点不可用（{player_anchor.error}）；不画玩家粉框。")
             player_anchor = None
         else:
-            print(f"[debug2] 玩家=亮粉{PLAYER_BOX_WIDTH}×{PLAYER_BOX_HEIGHT}框；白箭头=FIGHT/PATROL角色朝向，橙箭头=TRANSITION动作位置", flush=True)
+            log.info(f"玩家=亮粉{PLAYER_BOX_WIDTH}×{PLAYER_BOX_HEIGHT}框；白箭头=FIGHT/PATROL角色朝向，橙箭头=TRANSITION动作位置")
     except Exception as exc:
-        print(f"[debug2] 名字牌锚点初始化失败（{type(exc).__name__}: {exc}）；不画玩家框。", flush=True)
+        log.warn(f"名字牌锚点初始化失败（{type(exc).__name__}: {exc}）；不画玩家框。")
 
     rcfg = ReactiveConfig(
         attack_skill_name="skill_d",
@@ -760,15 +802,15 @@ def main(argv: list[str] | None = None) -> int:
         feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX), same_layer_y_tol_px=float(rcfg.same_layer_y_tolerance_px),
         attack_skill_name=str(rcfg.attack_skill_name), provisional_range_px=float(rcfg.provisional_range_px),
         confirm_hits=int(rcfg.target_confirm_hits), confirm_age_sec=float(rcfg.target_confirm_age_sec),
-        bubble_scales=(1.0,),   # 多档注意力已废除：debug2 只使用固定单档 base_rx×1 / base_ry×1
+        bubble_scales=(1.0,),   # 多档注意力已废除：debug 只使用固定单档 base_rx×1 / base_ry×1
     )
     try:
         debug_learner = AttackRangeLearner(RangeLearnConfig(), learning_enabled=True)   # 只读加载快照；debug绝不 record/save
     except Exception as exc:
-        print(f"[debug2] 读取已学射程失败（{exc}）；预览用临时距离{rcfg.provisional_range_px:g}px。", flush=True)
+        log.warn(f"读取已学射程失败（{exc}）；预览用临时距离{rcfg.provisional_range_px:g}px。")
         debug_learner = AttackRangeLearner(RangeLearnConfig(persist_path=None), learning_enabled=True)
     for warning in debug_learner.load_warnings:
-        print(f"[debug2] WARN {warning}")
+        log.warn(f"{warning}")
     world_provider = MinimapYellowDotProvider()
     map_reader = MinimapNameReader()
     map_pending = True
@@ -777,11 +819,29 @@ def main(argv: list[str] | None = None) -> int:
     navigator = Navigator(map_data, learner=debug_learner, hcfg=hcfg, config=nav_cfg, rng=random.Random())
     debug_hit_tracker = MonsterTrackTracker(ReactiveConfig())
     debug_hit_detector = HitFeedbackDetector()
+
+    # ---- 被动地图录制（复用 record_map）：默认开启；只读旁听按键，不发送任何键 ----
+    record_enabled = not bool(args.no_record)
+    record_keys: KeyState | None = None
+    recorder: MapRecordingWriter | None = None
+    record_t0 = 0.0
+    record_stopped = False
+    if record_enabled:
+        if not ke.is_process_elevated():
+            log.warn("当前非管理员且已禁用提权：只读键盘监听可能读不到提权游戏按键，录制数据可能不完整。")
+        record_keys = KeyState()
+        if not record_keys.start():
+            log.warn(f"只读键盘监听启动失败（{record_keys.error}）-> 本次 debug 不录制地图，其余预览照常。")
+            record_keys = None
+            record_enabled = False
+        else:
+            log.info("地图录制：只读键盘旁听已就绪（left/right/up/down/jump），等待识别小地图地图名后写入 data/recordings/<地图名>.jsonl（有则追加、无则新建）。")
+
     _b_rx, _b_ry = navigator.bubble_radii()
-    print(f"[debug2] 选怪=固定单档注意力框(多档已废除)：base_rx={nav_cfg.base_rx:g} base_ry={nav_cfg.base_ry:g} -> rx={_b_rx:g} ry={_b_ry:g}；"
-          "注意力框仅是 Navigator 内部选怪范围，画面上不绘制灰遮罩/透明区域/边界线；"
-          f"黄点={type(world_provider).__name__}；地图自动OCR->data/maps/<地图名>.json", flush=True)
-    print(f"[debug2] Navigator只读预演：FIGHT_ON_PLATFORM(同层y2容差{nav_cfg.same_layer_y_tol_px:g}px,学习射程只读) / PATROL(固定注意力框+扫描待机) / TRANSITION(跳/落/爬绳)；不执行命令、不写账本", flush=True)
+    log.info(f"选怪=固定单档注意力框(多档已废除)：base_rx={nav_cfg.base_rx:g} base_ry={nav_cfg.base_ry:g} -> rx={_b_rx:g} ry={_b_ry:g}；"
+             "注意力框仅是 Navigator 内部选怪范围，画面上不绘制灰遮罩/透明区域/边界线；"
+             f"黄点={type(world_provider).__name__}；地图自动OCR->data/maps/<地图名>.json")
+    log.info(f"Navigator只读预演：FIGHT_ON_PLATFORM(同层y2容差{nav_cfg.same_layer_y_tol_px:g}px,学习射程只读) / PATROL(固定注意力框+扫描待机) / TRANSITION(跳/落/爬绳)；不执行命令、不写账本")
 
     capturer: ScreenCapturer | None = None
     overlay: TransparentOverlay | None = None
@@ -801,29 +861,29 @@ def main(argv: list[str] | None = None) -> int:
         try:
             SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            print(f"[debug2] WARN --snapshot 无法创建目录 {SNAPSHOT_DIR}（{exc}），本次不存图。", flush=True)
+            log.warn(f"--snapshot 无法创建目录 {SNAPSHOT_DIR}（{exc}），本次不存图。")
             snapshot_enabled = False
         else:
-            print(f"[debug2] --snapshot 已开启：每 {SNAPSHOT_INTERVAL_SEC:g} 秒存一张带框合成图 -> {SNAPSHOT_DIR}", flush=True)
+            log.info(f"--snapshot 已开启：每 {SNAPSHOT_INTERVAL_SEC:g} 秒存一张带框合成图 -> {SNAPSHOT_DIR}")
     game_title = str(cfg.WINDOW_TITLE_KEYWORD)
     try:
         capturer = ScreenCapturer()
         game_hwnd = _find_game_window_exact(game_title)
         if not game_hwnd:
-            print(f"[debug2] 启动失败：没有找到标题正好为“{game_title}”的可见游戏窗口，请先启动游戏。")
+            log.error(f"启动失败：没有找到标题正好为“{game_title}”的可见游戏窗口，请先启动游戏。")
             return 2
         capturer._hwnd = game_hwnd
         try:
             region = capturer.locate_client()
         except RuntimeError as exc:
-            print("[debug2] 启动失败：" + str(exc))
+            log.error("启动失败：" + str(exc))
             return 2
         overlay = TransparentOverlay(region["left"], region["top"], region["width"], region["height"])
         if not overlay.capture_excluded:
-            print("[debug2] 警告：系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。", flush=True)
-        print("=" * 82)
-        print("[debug2] 实时预览已启动：透明置顶点击穿透；决策变化时即时打印 [nav] 日志，每秒打印 [status] 汇总。切出游戏自动隐藏暂停，Ctrl+C结束。")
-        print("=" * 82, flush=True)
+            log.warn("系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。")
+        log.info("=" * 82)
+        log.info("实时预览已启动：透明置顶点击穿透；决策变化时即时打印导航日志，每秒打印状态汇总。切出游戏自动隐藏暂停，Ctrl+C结束。")
+        log.info("=" * 82)
 
         while True:
             if not _game_is_foreground(game_title):
@@ -839,7 +899,7 @@ def main(argv: list[str] | None = None) -> int:
                     nav_step = None
                     last_nav_log_key = None
                     last_nav_events = ()
-                    print("[debug2] 游戏不在前台，已隐藏叠加层并暂停；切回游戏后自动继续。", flush=True)
+                    log.info("游戏不在前台，已隐藏叠加层并暂停；切回游戏后自动继续。")
                     paused = True
                 time.sleep(0.03)
                 continue
@@ -857,12 +917,26 @@ def main(argv: list[str] | None = None) -> int:
                         map_pending = False
                         last_nav_log_key = None
                         last_nav_events = ()
-                        print(f"[debug2] 小地图地图名=「{detected_name}」 -> {map_file} | 平台={len(map_data.platforms)} 绳子={len(map_data.ropes)}", flush=True)
+                        log.info(f"小地图地图名=「{detected_name}」 -> {map_file} | 平台={len(map_data.platforms)} 绳子={len(map_data.ropes)}")
+                        if record_enabled and record_keys is not None and recorder is None and not record_stopped:
+                            record_map_name = str(_name or detected_name)
+                            record_path = cfg.DATA_DIR / "recordings" / f"{record_map_name}.jsonl"
+                            try:
+                                recorder = MapRecordingWriter(record_path)   # 有则追加，无则新建，绝不覆盖
+                                record_t0 = now
+                                if recorder.existed:
+                                    log.info(f"地图录制：追加 -> {recorder.path}（已有 {recorder.existing_lines} 条有效记录，新段 t 从 {recorder.time_offset:.2f}s 起）")
+                                else:
+                                    log.info(f"地图录制：新建 -> {recorder.path}")
+                            except Exception as exc:
+                                record_stopped = True
+                                recorder = None
+                                log.error(f"地图录制文件打开失败：{record_path}（{type(exc).__name__}: {exc}）-> 本次只预览不录制。")
                     else:
                         map_ocr_fails += 1
                         if map_ocr_fails >= 5:
                             map_pending = False
-                            print("[debug2] WARN 小地图地图名OCR失败 -> 仅用临时平台预览；其余检测照常", flush=True)
+                            log.warn("小地图地图名OCR失败 -> 仅用临时平台预览；其余检测照常；无法确定地图名，本次也不录制行走地图")
                 detections: list[Detection] = []
                 for _m in (model,):
                     detections.extend(_m.detect(frame))
@@ -871,7 +945,8 @@ def main(argv: list[str] | None = None) -> int:
                     ax, ay, anchor_source = player_anchor.locate(frame, now, tuple(cfg.PLAYER_CENTER_FALLBACK))
                     if anchor_source in PLAYER_ANCHOR_VALID_SOURCES:
                         player_center = (ax, ay)
-                world_pos = world_provider.get_world_pos(frame, now, anchor=player_center, held_keys=())
+                held_now = record_keys.snapshot() if record_keys is not None else []
+                world_pos = world_provider.get_world_pos(frame, now, anchor=player_center, held_keys=held_now)
                 monster_dets = [d for d in detections if d.cls_name == "monster"]
                 rope_dets = [d for d in detections if d.cls_name == "rope"]
                 tracks = debug_hit_tracker.update(monster_dets, now)
@@ -879,7 +954,7 @@ def main(argv: list[str] | None = None) -> int:
                     if t.observed and t.det_index is not None and 0 <= t.det_index < len(monster_dets):
                         monster_dets[t.det_index].track_id = int(t.track_id)
                 if not map_pending or True:
-                    # 与 main 相同观测口径；debug2 不读取键盘，因此永不触发静态装饰拉黑。只预演，不执行 command。
+                    # 与 main 相同观测口径；只读键盘旁听仅用于地图录制和静态装饰过滤，只预演、不执行 command。
                     nav_step = navigator.update(Observation(
                         now=now, anchor=player_center, world=world_pos,
                         monsters=tracks if player_center is not None else (), ropes=rope_dets,
@@ -889,12 +964,12 @@ def main(argv: list[str] | None = None) -> int:
                 current_nav_key = _nav_log_key(nav_step, navigator)
                 if current_nav_key != last_nav_log_key:
                     last_nav_log_key = current_nav_key
-                    print(f"[debug2][nav] {time.strftime('%H:%M:%S')} {_format_nav_log(nav_step, navigator)}", flush=True)
+                    log.info(f"{time.strftime('%H:%M:%S')} {_format_nav_log(nav_step, navigator)}")
                 current_events = tuple(getattr(nav_step, "events", ()) or ())
                 if current_events:
                     if current_events != last_nav_events:
                         for _event in current_events:
-                            print(f"[debug2][nav-event] {time.strftime('%H:%M:%S')} {str(_event).replace('[nav] ', '')}", flush=True)
+                            log.info(f"{time.strftime('%H:%M:%S')} {_colorize_event_params(str(_event).replace('[nav] ', ''))}")
                     last_nav_events = current_events
                 else:
                     last_nav_events = ()
@@ -941,6 +1016,30 @@ def main(argv: list[str] | None = None) -> int:
                         hit_marks.append((tid, tr.x1, tr.y1, tr.x2, tr.y2))
                         bars_all.extend(rec.get("hp_bars", ()))
                 hit_hp_bars = tuple(bars_all)
+
+                # ---- 被动录制：每帧原样写一行 record_map 格式（缺黄点/锚点就记 null，不猜不补）----
+                if recorder is not None and _game_is_foreground(game_title):
+                    try:
+                        raw_dot = None
+                        if world_pos is not None and world_pos.source == "minimap_yellow_dot":
+                            raw_dot = (float(world_pos.x), float(world_pos.y))
+                        recorder.write(
+                            elapsed=max(0.0, now - record_t0),
+                            dot=raw_dot,
+                            anchor_xy=player_center,
+                            keys=held_now,
+                            ropes=ropes_from_detections(detections),
+                        )
+                    except Exception as exc:
+                        failed_path = recorder.path
+                        try:
+                            recorder.close()
+                        except Exception:
+                            pass
+                        recorder = None
+                        record_enabled = False
+                        record_stopped = True
+                        log.error(f"地图录制写入失败：{type(exc).__name__}: {exc} -> 已停止录制（{failed_path}），叠加层预览继续。")
             except Exception as exc:
                 if not paused:
                     overlay.hide()
@@ -954,7 +1053,7 @@ def main(argv: list[str] | None = None) -> int:
                     nav_step = None
                     last_nav_log_key = None
                     last_nav_events = ()
-                    print(f"[debug2] 已暂停：{type(exc).__name__}: {exc}", flush=True)
+                    log.error(f"已暂停：{type(exc).__name__}: {exc}")
                     paused = True
                 time.sleep(0.25)
                 continue
@@ -964,7 +1063,7 @@ def main(argv: list[str] | None = None) -> int:
                 paused = False
                 window_t = time.perf_counter()
                 frames = 0
-                print("[debug2] 已恢复显示。", flush=True)
+                log.info("已恢复显示。")
 
             overlay.x, overlay.y = region["left"], region["top"]
             layer = render_overlay_layer(int(region["width"]), int(region["height"]), detections, player_center,
@@ -975,7 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 if not paused:
                     overlay.hide()
-                    print(f"[debug2] 叠加层更新失败，已隐藏并暂停：{type(exc).__name__}: {exc}", flush=True)
+                    log.error(f"叠加层更新失败，已隐藏并暂停：{type(exc).__name__}: {exc}")
                     paused = True
                 time.sleep(0.25)
                 continue
@@ -987,9 +1086,9 @@ def main(argv: list[str] | None = None) -> int:
                     out_path = _snapshot_path(SNAPSHOT_DIR, snap_seq)
                     save_snapshot_png(out_path, shot)
                     snap_seq += 1
-                    print(f"[debug2] snapshot #{snap_seq} -> {out_path}", flush=True)
+                    log.info(f"snapshot #{snap_seq} -> {out_path}")
                 except Exception as exc:
-                    print(f"[debug2] WARN snapshot 保存失败：{type(exc).__name__}: {exc}", flush=True)
+                    log.warn(f"snapshot 保存失败：{type(exc).__name__}: {exc}")
 
             frames += 1
             if now - window_t >= 1.0:
@@ -997,15 +1096,41 @@ def main(argv: list[str] | None = None) -> int:
                 for det in detections:
                     counts[det.cls_name] = counts.get(det.cls_name, 0) + 1
                 nav_txt = _format_nav_log(nav_step, navigator)
-                print(f"[debug2][status] {frames / (now - window_t):4.1f} FPS | " + " | ".join(f"{name} {counts.get(name, 0)} 个" for name in PRINT_ORDER)
-                      + f" | {nav_txt} | dot={world_provider.last_status}"
-                      + f" | hit_scan={'#' + str(debug_hit_last_scanned_id) if debug_hit_last_scanned_id is not None else 'none'}/{len(candidates)}cand"
-                      + f" | hit_evidence {len(hit_marks)} 个" + (f" {[m[0] for m in hit_marks]}" if hit_marks else "") + " (preview only, no keys sent)", flush=True)
+                status_color = _log_colors_enabled()
+                hit_scan_txt = '#' + str(debug_hit_last_scanned_id) if debug_hit_last_scanned_id is not None else 'none'
+                if recorder is not None:
+                    record_txt = f"{recorder.lines_written}行 -> {recorder.path}"
+                elif record_stopped:
+                    record_txt = "stopped(error)"
+                elif record_enabled:
+                    record_txt = "waiting-map-name"
+                else:
+                    record_txt = "off"
+                log.info(f"{frames / (now - window_t):4.1f} FPS | " + " | ".join(f"{name} {counts.get(name, 0)} 个" for name in PRINT_ORDER)
+                         + f" | {nav_txt} | {_log_kv('dot', world_provider.last_status, status_color)}"
+                         + f" | {_log_kv('hit_scan', f'{hit_scan_txt}/{len(candidates)}cand', status_color)}"
+                         + f" | {_paint_param('hit_evidence', status_color)} {len(hit_marks)} 个" + (f" {[m[0] for m in hit_marks]}" if hit_marks else "")
+                         + f" | {_log_kv('record', record_txt, status_color)} (preview only, no keys sent)")
                 frames = 0
                 window_t = now
     except KeyboardInterrupt:
-        print("\n[debug2] Ctrl+C，已停止显示。", flush=True)
+        log.info("Ctrl+C，已停止显示。")
     finally:
+        if recorder is not None:
+            done_writer = recorder
+            recorder = None
+            try:
+                done_writer.close()
+                log.info(f"地图录制已保存：本次写入 {done_writer.lines_written} 条 -> {done_writer.path}"
+                         + ("（追加到历史文件）" if done_writer.existed else "（新文件）"))
+            except Exception as exc:
+                log.warn(f"地图录制收尾关闭失败：{type(exc).__name__}: {exc}（已写 {done_writer.lines_written} 条 -> {done_writer.path}）")
+        if record_keys is not None:
+            try:
+                record_keys.stop()
+            except Exception:
+                pass
+            record_keys = None
         if overlay is not None:
             try:
                 overlay.close()
@@ -1017,6 +1142,30 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    _enable_console_ansi()
+    # 默认开启被动地图录制：只读键盘监听提权游戏需要管理员权限；与 record_map/main 一样自动请求 UAC 提权重启。
+    if not args.no_record and not args.no_elevate and not ke.is_process_elevated():
+        log.info("当前非管理员：默认地图录制需要只读键盘旁听提权游戏的按键（不发送任何键），即将请求 UAC 提权重启 debug。")
+        log.info("若只需预览叠加层、不需要录制行走地图：请按 Ctrl+C/关闭本窗口，改用 scripts\\debug.py --no-record（不提权）。")
+        extra_args = sys.argv[1:] if argv is None else list(argv)
+        ok, err = relaunch_elevated(__file__, extra_args)
+        if not ok:
+            log.error(f"提权启动失败：{err}")
+            if args.pause_on_exit:
+                _pause_on_exit()
+            return 2
+        log.info("已请求管理员权限并在新管理员窗口启动 debug；请到新窗口查看日志并在游戏前台行走。本窗口可关闭。")
+        if args.pause_on_exit:
+            _pause_on_exit()
+        return 0
+    rc = _run_debug(args)
+    if args.pause_on_exit:
+        _pause_on_exit()
+    return rc
 
 
 if __name__ == "__main__":

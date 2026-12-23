@@ -63,10 +63,10 @@ ATK_RANGE_ANCHOR_STALE_SEC = 0.75        # 匹配丢失后的宽限秒数：不�
 # 4. debug.py 绘制
 # -----------------------------------------------------------------------------
 DRAW_BOX_THICKNESS = 2                   # debug 只读叠加层矩形线宽（px）：monster/rope 模型框和玩家粉框使用
-# debug2.py 人工审核叠加层线宽（px，正整数）：只影响 scripts/debug2.py，不影响 debug.py / main.py。
-DEBUG2_MONSTER_THIN_THICKNESS = 1        # 普通怪物（非 FIGHT 锁定目标）的细红框线宽
-DEBUG2_TARGET_ATTACK_THICKNESS = 4       # FIGHT_ON_PLATFORM 建议 ATTACK(D) 的锁定目标：粗绿框线宽
-DEBUG2_TARGET_APPROACH_THICKNESS = 4     # FIGHT_ON_PLATFORM 建议 APPROACH 的锁定目标：粗黄框线宽
+# debug.py 人工审核叠加层线宽（px，正整数）：只影响 scripts/debug.py，不影响 debug.py / main.py。
+DEBUG_MONSTER_THIN_THICKNESS = 1        # 普通怪物（非 FIGHT 锁定目标）的细红框线宽
+DEBUG_TARGET_ATTACK_THICKNESS = 4       # FIGHT_ON_PLATFORM 建议 ATTACK(D) 的锁定目标：粗绿框线宽
+DEBUG_TARGET_APPROACH_THICKNESS = 4     # FIGHT_ON_PLATFORM 建议 APPROACH 的锁定目标：粗黄框线宽
 
 # -----------------------------------------------------------------------------
 # 5. 只读受击证据 HitFeedbackDetector（scripts/hit_feedback.py；main 命中确认 / debug 人工复核）
