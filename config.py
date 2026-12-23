@@ -37,7 +37,7 @@ CAPTURE_FOCUS_WAIT_SEC = 5.0             # 抓帧时若游戏不在前台，等�
 ORT_PROVIDERS = ["DmlExecutionProvider"]  # ONNX Runtime 执行提供者优先级：优先 DirectML GPU，其次 CPU
 YOLO_INPUT_SIZE = 640                    # 模型输入为动态尺寸时回退的方形边长；mc_vision_v2 固定 640×640，正常从模型输入 shape 读取
 INFER_ROI = (0, 0, 1366, 700)            # 送模型的推理活动带 (x, y, 宽, 高)：整宽、顶部 700 行；底部约 68 行不推理
-YOLO_CONF_THRESHOLD = 0.70               # monster 类检测框置信度门槛：低于此分的候选丢弃
+YOLO_CONF_THRESHOLD = 0.50               # monster 类检测框置信度门槛：低于此分的候选丢弃
 ROPE_CONF_THRESHOLD = 0.50               # rope 类检测框置信度门槛：低于此分的候选丢弃
 YOLO_NMS_IOU_THRESHOLD = 0.30            # 同类检测框 NMS 的 IoU 阈值；只在同一类别内抑制，monster 与 rope 互不抑制
 YOLO_MAX_DETECTIONS = 30                 # 每帧 monster 类经阈值过滤/NMS 后最多保留的检测框数量
@@ -62,11 +62,7 @@ ATK_RANGE_ANCHOR_STALE_SEC = 0.75        # 匹配丢失后的宽限秒数：不�
 # -----------------------------------------------------------------------------
 # 4. debug.py 绘制
 # -----------------------------------------------------------------------------
-DRAW_BOX_THICKNESS = 2                   # debug 只读叠加层矩形线宽（px）：monster/rope 模型框和玩家粉框使用
-# debug.py 人工审核叠加层线宽（px，正整数）：只影响 scripts/debug.py，不影响 debug.py / main.py。
-DEBUG_MONSTER_THIN_THICKNESS = 1        # 普通怪物（非 FIGHT 锁定目标）的细红框线宽
-DEBUG_TARGET_ATTACK_THICKNESS = 4       # FIGHT_ON_PLATFORM 建议 ATTACK(D) 的锁定目标：粗绿框线宽
-DEBUG_TARGET_APPROACH_THICKNESS = 4     # FIGHT_ON_PLATFORM 建议 APPROACH 的锁定目标：粗黄框线宽
+DRAW_BOX_THICKNESS = 2                   # debug 只读叠加层线宽（px）：supervision 普通怪物圆角框、手绘绳索/玩家框使用
 
 # -----------------------------------------------------------------------------
 # 5. 只读受击证据 HitFeedbackDetector（scripts/hit_feedback.py；main 命中确认 / debug 人工复核）

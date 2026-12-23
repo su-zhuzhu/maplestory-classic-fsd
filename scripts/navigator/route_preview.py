@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import math
 
 from .config import NavigatorConfig
+from humanlike_control import DIR_LEFT, DIR_RIGHT
 from .constants import CLIMB_DOWN, CLIMB_UP, DROP_DOWN, INTENT_ATTACK, INTENT_MOVE, INTENT_TRANSITION, JUMP_UP
 from .map_data import Platform
 from .observation import Decision, ScoreItem
@@ -88,6 +89,28 @@ def chosen_monster_item(decision: Decision | None) -> ScoreItem | None:
     return best
 
 
+def chosen_patrol_item(decision: Decision | None) -> ScoreItem | None:
+    """返回已提交跨平台巡逻探索（winner_kind=patrol_platform, intent=TRANSITION）实际选中的平台项。"""
+    if decision is None or decision.winner_kind != "patrol_platform" or decision.intent != INTENT_TRANSITION or decision.target_platform_id is None:
+        return None
+    pid = str(decision.target_platform_id)
+    best: ScoreItem | None = None
+    for it in decision.scores or ():
+        if it.kind != "patrol_platform" or it.target_platform_id is None or str(it.target_platform_id) != pid:
+            continue
+        if decision.direction is not None and it.direction is not None and str(it.direction) != str(decision.direction):
+            continue
+        try:
+            score = float(it.score)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
+            continue
+        if best is None or score > float(best.score):
+            best = it
+    return best
+
+
 def _surface_points(platform: Platform, x0: float, x1: float) -> tuple[tuple[float, float], ...]:
     """沿平台实际折线面取 x0->x1 的有序采样点；包含区间内真实折线拐点，坡面不画成直线弦。"""
     x0, x1 = float(x0), float(x1)
@@ -117,22 +140,62 @@ def _arc_points(p0: tuple[float, float], p1: tuple[float, float], apex_above_y: 
     return tuple(pts)
 
 
+def patrol_anchor_x(platform: Platform, ropes, cfg: NavigatorConfig) -> float:
+    """巡逻到达目标平台后的默认巡视起点：平台中心；若正压在执行/附着于该平台的绳列禁带内，向最近安全点偏移。"""
+    x1, x2 = float(platform.x1), float(platform.x2)
+    center = min(max(float(platform.center_x), x1), x2)
+    clearance = float(cfg.drop_rope_clearance_mm)
+    if clearance <= 0.0:
+        return center
+    bad = []
+    for rope in ropes or ():
+        try:
+            attached = {str(getattr(rope, "low_platform_id", "") or ""), str(getattr(rope, "high_platform_id", "") or "")}
+            if str(platform.id) not in attached:
+                continue
+            rx = float(getattr(rope, "x", getattr(rope, "mx", float("nan"))))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if math.isfinite(rx):
+            bad.append(rx)
+    if not bad or all(abs(center - rx) + 1e-9 >= clearance for rx in bad):
+        return center
+    candidates = [center]
+    for rx in bad:
+        candidates.extend((rx - clearance, rx + clearance, x1, x2))
+    safe = [min(max(c, x1), x2) for c in candidates]
+    safe = [c for c in safe if all(abs(c - rx) + 1e-9 >= clearance for rx in bad)]
+    return min(safe, key=lambda c: (abs(c - center), c)) if safe else center
+
+
 def build_route_preview(planner: TravelPlanner, current_platform: Platform | None, world: WorldPos | None,
                         item: ScoreItem | None, now: float, cfg: NavigatorConfig) -> RoutePreview | None:
-    """为当前原始最高分怪生成世界坐标路线示意；无世界坐标/无路网路线/非怪项返回 None。"""
-    if item is None or item.kind != "monster" or world is None or current_platform is None:
-        return None
-    if item.target_world_x is None or item.target_world_y is None:
+    """为目标怪或巡逻探索平台生成世界坐标路线；无世界坐标/无路网路线/其它 kind 返回 None。
+
+    - monster：最后沿目标平台走到怪脚底 target_world_x/y；
+    - patrol_platform（探索空平台）：最后走到目标平台的巡逻锚点（中心，避开附着绳列）；
+      完全不伪造怪坐标或怪分数，target_score 仍是原始巡逻探索分。
+    """
+    if item is None or item.kind not in ("monster", "patrol_platform") or world is None or current_platform is None:
         return None
     wx, wy = float(world.x), float(world.y)
-    twx, twy = float(item.target_world_x), float(item.target_world_y)
+    if item.kind == "patrol_platform":
+        goal = planner.by_id.get(str(item.target_platform_id))
+        if goal is None:
+            return None
+        twx = patrol_anchor_x(goal, planner.ropes.values(), cfg)
+        twy = float(goal.y_at(twx))
+    else:
+        if item.target_world_x is None or item.target_world_y is None:
+            return None
+        twx, twy = float(item.target_world_x), float(item.target_world_y)
+        goal = planner.by_id.get(str(item.target_platform_id))
+        if goal is None:
+            goal = current_platform if str(item.target_platform_id) == str(current_platform.id) else None
+        if goal is None:
+            return None
     px_x, px_y = float(cfg.px_per_mm_x), float(cfg.px_per_mm_y)
     weight = float(cfg.walk_cost_px_per_px)
-    goal = planner.by_id.get(str(item.target_platform_id))
-    if goal is None:
-        goal = current_platform if str(item.target_platform_id) == str(current_platform.id) else None
-    if goal is None:
-        return None
     segments: list[RouteSegment] = []
 
     if str(goal.id) == str(current_platform.id):
@@ -191,3 +254,28 @@ def build_route_preview(planner: TravelPlanner, current_platform: Platform | Non
         segments.append(RouteSegment(WALK, str(goal.id), str(goal.id), ((cur_x, float(goal.y_at(cur_x))),)))
     total_cost = float(plan.cost_px) + abs(twx - cur_x) * px_x * weight
     return RoutePreview(str(goal.id), twx, twy, float(item.score), float(total_cost), len(plan.steps), False, tuple(segments))
+
+
+def build_patrol_route_preview(planner: TravelPlanner, current_platform: Platform | None, world: WorldPos | None,
+                               direction: str | None, cfg: NavigatorConfig) -> RoutePreview | None:
+    """本层 PATROL：沿真实平台坡面从当前脚底画到当前方向的折返点（与执行器 _step_patrol 同一 margin 规则）。"""
+    if current_platform is None or world is None or str(current_platform.id) == "__temp__":
+        return None
+    if direction not in (DIR_LEFT, DIR_RIGHT):
+        return None
+    cur = current_platform
+    wx = float(world.x)
+    margin = min(float(cfg.patrol_edge_margin_mm), float(cur.width) * 0.25)
+    d = direction
+    # 执行器到边当帧反向：路线必须跟随实际保持键方向，而不是过时决策方向。
+    if wx >= float(cur.x2) - margin - 1e-9:
+        d = DIR_LEFT
+    elif wx <= float(cur.x1) + margin + 1e-9:
+        d = DIR_RIGHT
+    target_x = (float(cur.x2) - margin) if d == DIR_RIGHT else (float(cur.x1) + margin)
+    target_x = min(max(float(target_x), float(cur.x1)), float(cur.x2))
+    target_y = float(cur.y_at(target_x))
+    pts = _surface_points(cur, wx, target_x)
+    cost = abs(target_x - wx) * float(cfg.px_per_mm_x) * float(cfg.walk_cost_px_per_px)
+    seg = RouteSegment(WALK, str(cur.id), str(cur.id), pts)
+    return RoutePreview(str(cur.id), target_x, target_y, 0.0, float(cost), 0, True, (seg,))

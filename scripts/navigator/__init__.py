@@ -58,12 +58,13 @@ from .map_data import (
     _monster_platform,
     _parse_x_ranges,
     load_map,
+    canonicalize_map,
     map_data_from_document,
     resolve_rope_attachments,
 )
 from .minimap import MinimapCalibration, MinimapYellowDotProvider, locate_minimap_roi
 from .observation import Decision, FightIntent, NavCommand, NavStep, Observation, ScoreItem
-from .route_preview import RoutePreview, RouteSegment, build_route_preview, chosen_monster_item, highest_monster_item
+from .route_preview import RoutePreview, RouteSegment, build_patrol_route_preview, build_route_preview, chosen_monster_item, chosen_patrol_item, highest_monster_item
 from .routing import EdgePlan, RoutePlan, TravelPlanner
 from .utility import MonsterCandidate, UtilityDecider, classify_monsters, resolve_attack_direction
 from .world import WorldPos, WorldPositionProvider

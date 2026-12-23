@@ -104,6 +104,22 @@ class NavigationExecutor:
         self._platform_rebind_candidate: str | None = None
         self._platform_rebind_since: float | None = None
         self._land_unknown_since: float | None = None
+        self._transition_invalidations = 0
+
+    def _mark_transition_invalidated(self) -> None:
+        # 单调计数：换层失败/丢弃且旧目标承诺不再可靠；成功着陆/主动抢占不计。
+        self._transition_invalidations += 1
+
+    @property
+    def transition_invalidations(self) -> int:
+        return self._transition_invalidations
+
+    @property
+    def patrol_direction(self) -> str | None:
+        """只读：执行器当前 PATROL 保持键的实际方向（到边反向后的值，不在巡逻时为 None）。"""
+        if self.phase == "HOLD" and self._hold is not None and self._hold[2] == "PATROL":
+            return self._hold[1]
+        return None
 
     @property
     def token(self) -> int:
@@ -124,6 +140,11 @@ class NavigationExecutor:
     @property
     def macro_active(self) -> bool:
         return self.phase not in ("", "HOLD")
+
+    @property
+    def macro_final_target_id(self) -> str | None:
+        """只读诊断：正在执行的换层宏最终目标平台（多跳时不同于本跳 _target_platform）；空闲为 None。"""
+        return self._macro_final_target_id if self.macro_active else None
 
     @property
     def moving_direction(self) -> str | None:
@@ -434,6 +455,7 @@ class NavigationExecutor:
         actual_id = "unknown" if actual is None else str(actual.id)
         expected = "?" if target is None else str(target.id)
         self._emit(f"TRANSITION_FAILED kind={kind} expected={expected} actual={actual_id} reason={reason}")
+        self._mark_transition_invalidated()
         self._clear_hold()
         self._clear_transition_fields()
         return None, True
@@ -464,6 +486,7 @@ class NavigationExecutor:
                 return None
             keep = getattr(self.current_platform, "id", "?")
             self._emit(f"LANDING_UNKNOWN_CENSOR kind={kind_label} target={target.id} -> 观测无法确认落点，丢弃本次并保留平台={keep}（不封锁路线）")
+            self._mark_transition_invalidated()
             self._clear_hold()
             self._clear_transition_fields()
             return None, True
@@ -576,6 +599,7 @@ class NavigationExecutor:
             # 观测丢失不是物理落点错误：不立刻封锁路线，只放弃本次尝试回退空闲。
             pass
         self._emit(f"ABORT {kind} reason=tracking_or_world_lost")
+        self._mark_transition_invalidated()
         self._clear_hold()
         self._clear_transition_fields()
         return None, True
@@ -641,6 +665,7 @@ class NavigationExecutor:
         if src is not None and target is not None and kind in (JUMP_UP, DROP_DOWN):
             # 物理上仍在地面没有离地：只封锁这条失败路线，之后可立即改打附近怪或走其它路线。
             self.planner.mark_blocked(src.id, target.id, kind, now)
+        self._mark_transition_invalidated()
         self._clear_hold()
         self._align_hold = None
         self._clear_transition_fields()
@@ -863,6 +888,7 @@ class NavigationExecutor:
             self._emit(f"{prefix}{ref_txt} 连续{float(self.cfg.rope_stuck_sec):g}s水平位移<{float(self.cfg.rope_stuck_min_move_px):g}px -> 不硬顶，放弃并冷却")
         else:
             self._emit(f"{prefix} -> 放弃并冷却绳")
+        self._mark_transition_invalidated()
         self._clear_hold()
         self._clear_transition_fields()
         return None, True
@@ -1057,6 +1083,7 @@ class NavigationExecutor:
             self.phase = "RETRY_WAIT"
             return None, True
         self.planner.cool_rope(rope.id, now)
+        self._mark_transition_invalidated()
         self._clear_hold()
         self._clear_transition_fields()
         return None, True
@@ -1094,6 +1121,7 @@ class NavigationExecutor:
         target = self._target_platform
         if target is None:
             self._emit("LANDING_UNKNOWN_CENSOR kind=CLIMB_OFF target=? reason=no_target_platform -> 保留原平台")
+            self._mark_transition_invalidated()
             self._clear_hold()
             self._clear_transition_fields()
             return None, True
@@ -1137,6 +1165,7 @@ class NavigationExecutor:
                     if now - started + _EPS >= float(cfg.climb_down_grab_timeout_sec):
                         self.planner.cool_rope(rope.id, now)
                         self._emit(f"CLIMB_DOWN_FAILED rope={rope.id} reason=no_descent_after_{now - started:.2f}s -> 松开 Down，退出")
+                        self._mark_transition_invalidated()
                         self._clear_transition_fields()
                         return None, True
                     return None, False

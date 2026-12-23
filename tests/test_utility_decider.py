@@ -227,6 +227,36 @@ class UtilityDeciderTests(unittest.TestCase):
             self.assertFalse(any("track" in n or "bubble" in n or n in ("observed", "hits", "first_seen") for n in names), (dc.__name__, names))
 
 
+class CommitmentInvalidationTests(unittest.TestCase):
+    def test_invalidate_clears_only_transient_commitment_and_move_memory_keeps_learning_cooldown_visited(self):
+        md = MapData((P0,), (), None)
+        d = UtilityDecider(grid(), make_cfg(), md)
+        first = d.decide(10.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual(first.intent, INTENT_ATTACK)
+        self.assertEqual(d._last_exploratory_attack_at, 10.0)
+        d.note_visited("p0")
+        d._pending_key = ("MOVE_TO", "p0")
+        d._pending_since = 10.1
+        d._move_direction = DIR_RIGHT
+        d._move_direction_platform = "p0"
+        d._move_direction_since = 10.1
+        d.invalidate_commitment()
+        self.assertIsNone(d.committed)
+        self.assertIsNone(d._pending_key)
+        self.assertIsNone(d._pending_since)
+        self.assertIsNone(d._move_direction)
+        self.assertIsNone(d._move_direction_platform)
+        self.assertIsNone(d._move_direction_since)
+        # 长期状态不被误清：未知格全局探索冷却仍生效，visited 仍在。
+        self.assertEqual(d._last_exploratory_attack_at, 10.0)
+        self.assertIn("p0", d._visited)
+        after = d.decide(10.05, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
+        raw = next(it for it in d.last_items if it.kind == "monster")
+        self.assertIn("gate=unknown_cell_explore_cooldown", raw.detail)
+        self.assertEqual(after.intent, INTENT_MOVE)
+        self.assertEqual(d._last_exploratory_attack_at, 10.0)
+
+
 class AttackGateTests(unittest.TestCase):
     WIDE = Platform("wide", 0.0, 1000.0, 100.0)
 

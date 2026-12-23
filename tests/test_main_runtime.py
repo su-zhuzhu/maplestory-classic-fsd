@@ -158,9 +158,54 @@ class FakeWorldProvider:
         return WorldPos(25.5, 127.5, "minimap_yellow_dot")
 
 
+class FakeTransparentOverlay:
+    """假透明叠加层：只记录生命周期/收到的 BGRA 图层，不创建真实窗口。"""
+    instances: list["FakeTransparentOverlay"] = []
+    fail_updates = 0
+    pause_gate: dict | None = None
+
+    def __init__(self, x, y, width, height) -> None:
+        self.x, self.y, self.w, self.h = x, y, width, height
+        self.capture_excluded = True
+        self.updates: list = []
+        self.update_attempts = 0
+        self.events: list[str] = []
+        self.hidden = 0
+        self.shown = 0
+        self.closed = False
+        FakeTransparentOverlay.instances.append(self)
+
+    def update(self, layer) -> None:
+        self.update_attempts += 1
+        self.events.append("update")
+        if self.update_attempts <= int(FakeTransparentOverlay.fail_updates):
+            raise RuntimeError("injected overlay update failure")
+        self.updates.append(layer)
+        if FakeTransparentOverlay.pause_gate is not None:
+            FakeTransparentOverlay.pause_gate["fg"] = False
+
+    def hide(self) -> None:
+        self.hidden += 1
+        self.events.append("hide")
+        if FakeTransparentOverlay.pause_gate is not None:
+            FakeTransparentOverlay.pause_gate["fg"] = True
+
+    def show(self) -> None:
+        self.shown += 1
+        self.events.append("show")
+
+    def close(self) -> None:
+        self.closed = True
+        self.events.append("close")
+
+
 class MainRuntimeWiringTests(unittest.TestCase):
-    def _run(self, *, grid: HitRateGrid, max_loops: int = 12, map_path="__default_explicit__", extra_patches=()):
+    def _run(self, *, grid: HitRateGrid, max_loops: int = 12, map_path="__default_explicit__", extra_patches=(),
+             overlay: bool = False, overlay_fail_updates: int = 0, overlay_pause_gate=None):
         FakeExecutor.last = None
+        FakeTransparentOverlay.instances = []
+        FakeTransparentOverlay.fail_updates = int(overlay_fail_updates)
+        FakeTransparentOverlay.pause_gate = overlay_pause_gate
         loops = {"n": 0}
 
         def emergency_poll():
@@ -187,7 +232,7 @@ class MainRuntimeWiringTests(unittest.TestCase):
             for p in patches:
                 stack.enter_context(p)
             with contextlib.redirect_stdout(buf):
-                rc = main.run_live(map_path=explicit)
+                rc = main.run_live(map_path=explicit, overlay=overlay)
         return rc, buf.getvalue(), FakeExecutor.last, loops["n"]
 
     def test_in_range_monster_triggers_only_skill_d_with_fresh_direction_and_clean_shutdown(self):
@@ -273,6 +318,106 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertEqual((grid.total_hits, grid.total_attempts), (1, 1))
         cell = grid.cell(3, 0)
         self.assertEqual((cell.hits, cell.attempts), (1, 1))
+
+    def test_overlay_is_optional_and_disabled_path_never_creates_window(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        rc, log, ex, _loops = self._run(grid=grid, max_loops=5,
+                                        extra_patches=[mock.patch.object(main, "TransparentOverlay", FakeTransparentOverlay)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(FakeTransparentOverlay.instances, [], "默认不开启 --overlay，不创建窗口、不增加逐帧绘制")
+        self.assertNotIn("--overlay：", log)
+        self.assertEqual(len(ex.d_down_events), 1)
+
+    def test_overlay_enabled_draws_same_main_frame_scores_confidence_and_actual_attack_border(self):
+        import numpy as np
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        rc, log, ex, _loops = self._run(grid=grid, max_loops=10, overlay=True,
+                                        extra_patches=[mock.patch.object(main, "TransparentOverlay", FakeTransparentOverlay)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(FakeTransparentOverlay.instances), 1)
+        ov = FakeTransparentOverlay.instances[0]
+        self.assertTrue(ov.closed)
+        self.assertGreaterEqual(len(ov.updates), 1, "主循环每帧把真实状态交给同进程叠加层")
+        layer = ov.updates[0]
+        self.assertEqual(layer.shape, (768, 1366, 4))
+        # FakeModel 原始检测 confidence=0.92；main 的未知格 Utility 分 >0，且实际 step.fight 攻击这只怪 -> 粗绿边框。
+        import debug_overlay
+        col = debug_overlay.ATTACK_HINT_BGR
+        green = (layer[:, :, 0] == col[0]) & (layer[:, :, 1] == col[1]) & (layer[:, :, 2] == col[2]) & (layer[:, :, 3] == 255)
+        self.assertGreater(int(green.sum()), 250, "真实 step.fight 指向的怪应为粗亮绿圆角框")
+        self.assertIn("--overlay：本进程内置只读叠加层已启用", log)
+        self.assertEqual(len(ex.d_down_events), 1, "叠加层只是附件，不改变真实出招")
+        self.assertTrue(ex.closed)
+        self.assertNotIn("WARN debug overlay", log)
+
+    def test_overlay_init_failure_only_warns_and_main_still_attacks_cleanly(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        rc, log, ex, _loops = self._run(
+            grid=grid, max_loops=10, overlay=True,
+            extra_patches=[mock.patch.object(main, "TransparentOverlay", side_effect=OSError("no display window"))],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(FakeTransparentOverlay.instances, [])
+        self.assertEqual(len(ex.d_down_events), 1)
+        self.assertTrue(ex.closed)
+        self.assertEqual(log.count("[main] WARN debug overlay 初始化 失败"), 1)
+        self.assertIn("no display window", log)
+        self.assertIn("自动流程继续", log)
+        self.assertNotIn("找不到标题严格为", log)
+
+    def test_overlay_update_failure_only_disables_display_and_does_not_break_attack_or_cleanup(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        rc, log, ex, _loops = self._run(grid=grid, max_loops=12, overlay=True, overlay_fail_updates=1,
+                                        extra_patches=[mock.patch.object(main, "TransparentOverlay", FakeTransparentOverlay)])
+        self.assertEqual(rc, 0)
+        ov = FakeTransparentOverlay.instances[0]
+        self.assertTrue(ov.closed)
+        self.assertEqual(ov.update_attempts, 1, "失败一次后永久禁用显示，不每帧刷异常/重试")
+        self.assertEqual(len(ex.d_down_events), 1, "显示异常不能阻止 main 实际攻击")
+        self.assertTrue(ex.closed)
+        self.assertEqual(ex.held_keys, ())
+        self.assertEqual(log.count("[main] WARN debug overlay 绘制/更新 失败"), 1)
+        self.assertIn("仅禁用叠加层，自动流程继续", log)
+        self.assertIn("实际按D次数=1", log)
+        self.assertIn("退出码=0", log)
+
+    def test_overlay_hides_on_foreground_pause_shows_on_resume_and_resets_presenter(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        gate = {"fg": True}
+        created = []
+        OriginalPresenter = main.LiveOverlayPresenter
+
+        class CountingPresenter(OriginalPresenter):
+            def __init__(self):
+                super().__init__()
+                self.reset_calls = 0
+                created.append(self)
+
+            def reset(self):
+                self.reset_calls += 1
+                super().reset()
+
+        rc, log, ex, _loops = self._run(
+            grid=grid, max_loops=14, overlay=True, overlay_pause_gate=gate,
+            extra_patches=[mock.patch.object(main, "TransparentOverlay", FakeTransparentOverlay),
+                           mock.patch.object(main.ke, "game_is_foreground", lambda *a, **k: gate["fg"]),
+                           mock.patch.object(main, "LiveOverlayPresenter", CountingPresenter)],
+        )
+        self.assertEqual(rc, 0)
+        ov = FakeTransparentOverlay.instances[0]
+        self.assertGreaterEqual(ov.hidden, 1)
+        self.assertGreaterEqual(ov.shown, 1)
+        self.assertTrue(ov.closed)
+        # 第一次 update -> 假 Overlay 让游戏失焦 -> hide -> hide 让游戏回前台 -> show -> 继续 update。
+        first_hide = ov.events.index("hide")
+        first_show = ov.events.index("show")
+        self.assertLess(first_hide, first_show)
+        self.assertGreaterEqual(ov.events.count("update"), 2)
+        self.assertIn("游戏不在前台", log)
+        self.assertIn("游戏回到前台：恢复运行", log)
+        self.assertTrue(ex.closed)
+        self.assertEqual(len(created), 1)
+        self.assertGreaterEqual(created[0].reset_calls, 3, "启用时初始化1次 + 失焦暂停1次 + 回前台恢复1次，清理诊断用宏目标锁存")
 
     def test_default_main_ocrs_minimap_name_and_loads_matching_map_without_timestamp(self):
         import json

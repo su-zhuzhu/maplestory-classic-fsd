@@ -41,6 +41,7 @@ class MonsterCandidate:
     dx_px: float          # 怪框中心x - 玩家锚点x
     dy_px: float          # 怪框底边(脚底)y - 玩家脚底y
     platform: Platform | None
+    raw_platform_id: str | None = None   # 仅诊断：被规范化合并的原始碎片 id（如 p9 -> canonical p10）
 
 
 def box_xyxy(box) -> tuple[float, float, float, float] | None:
@@ -55,7 +56,8 @@ def box_xyxy(box) -> tuple[float, float, float, float] | None:
 
 def classify_monsters(monsters, *, anchor: tuple[float, float] | None, world: WorldPos | None,
                       current_platform: Platform | None, platforms: tuple[Platform, ...],
-                      cfg: NavigatorConfig) -> list[MonsterCandidate]:
+                      cfg: NavigatorConfig, raw_platforms: tuple[Platform, ...] | None = None,
+                      platform_aliases: dict[str, str] | None = None) -> list[MonsterCandidate]:
     """把当前帧怪框归属到平台并算脚底相对偏移；无 map/世界坐标时全部暂属当前临时平台。"""
     if anchor is None or current_platform is None:
         return []
@@ -79,9 +81,22 @@ def classify_monsters(monsters, *, anchor: tuple[float, float] | None, world: Wo
             mx = float(world.x) + dx / float(cfg.px_per_mm_x)
             my = float(world.y) + dy / float(cfg.px_per_mm_y)
             p = _monster_platform(platforms, mx, my, cfg)
+            raw_id = None
+            if raw_platforms and platform_aliases:
+                raw_p = _monster_platform(raw_platforms, mx, my, cfg)
+                if raw_p is not None:
+                    rid = str(raw_p.id)
+                    root_id = platform_aliases.get(rid, rid)
+                    if root_id != rid:
+                        # 脚底明确落在已合并碎片原表面上：稳定归其 canonical 主平台，不再随最近邻在多个主平台间抖。
+                        root = next((q for q in platforms if str(q.id) == root_id), None)
+                        if root is not None:
+                            p, raw_id = root, rid
+                    elif p is not None and str(p.id) != rid and root_id == str(p.id):
+                        raw_id = rid
             if p is None:
                 continue
-            out.append(MonsterCandidate(box, str(p.id), dx, dy, p))
+            out.append(MonsterCandidate(box, str(p.id), dx, dy, p, raw_id))
         else:
             out.append(MonsterCandidate(box, str(current_platform.id), dx, dy, current_platform))
     return out
@@ -134,6 +149,8 @@ class UtilityDecider:
         self.cfg = cfg
         md = map_data or MapData()
         self.platforms: tuple[Platform, ...] = tuple(md.platforms)
+        self.raw_platforms: tuple[Platform, ...] = tuple(md.raw_platforms or ())
+        self.platform_aliases: dict[str, str] = dict(md.platform_aliases or {})
         self.planner = planner or TravelPlanner(md, cfg)
         # 兼容只读诊断属性：硬平台锁已废除，恒为 None（平台 ID 仍作为动作目标参与 key/连续性加分）。
         self._locked_platform_id: str | None = None
@@ -168,6 +185,18 @@ class UtilityDecider:
         self._move_direction_platform = None
         self._move_direction_since = None
         self.last_items = ()
+
+    def invalidate_commitment(self) -> None:
+        """换层失败/未知时作废旧目标承诺，但保留学习、visited、未知格探索冷却等长期状态。
+
+        只清瞬态承诺与瞬态 MOVE 方向记忆；下一次 decide() 必须从真实落点重新比较所有候选。
+        """
+        self._committed = None
+        self._pending_key = None
+        self._pending_since = None
+        self._move_direction = None
+        self._move_direction_platform = None
+        self._move_direction_since = None
 
     def note_visited(self, platform_id: str | None) -> None:
         if platform_id is not None and str(platform_id) != TEMP_PLATFORM_ID:
@@ -222,8 +251,12 @@ class UtilityDecider:
         else:
             target_world_x = target_world_y = None
         gate = "attack_ok"
+        path_cost = 0.0
+        dest_walk = 0.0
+        hops = 0
         if same:
             walk = abs(c.dx_px) * float(cfg.walk_cost_px_per_px)
+            dest_walk = walk
             effective_dir = desired
             # Attack 硬资格门控与执行/采样复核共用同一方法：物理包络 + 未知格更紧水平包络 + 后验均值 + 未知探索冷却。
             allowed_attack, gate = self.attack_target_eligible(c.dx_px, c.dy_px, now=now)
@@ -234,11 +267,16 @@ class UtilityDecider:
             if route is None or not route.steps:
                 return (ScoreItem(kind="monster_unreachable", score=float("-inf"), target_platform_id=c.platform_id,
                                   dx_px=c.dx_px, dy_px=c.dy_px, p_mean=est.mean, p_ucb=est.ucb,
-                                  cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts, detail="no route"),
+                                  cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts,
+                                  detail=(f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} "
+                                          f"route=none gate=no_route reward={reward:.2f} walk=inf path=inf dest=inf turn=0.00 trend=0.00 continuity=0.00 net=-inf"
+                                          + (f" raw_platform={c.raw_platform_id}->{c.platform_id}" if c.raw_platform_id else ""))),
                         INTENT_PATROL, None, None)
             # 可到达距离 = 路网换层及落点前步行 + 落点后在目标平台走到怪脚下的剩余步行（同单位换算 px）。
+            path_cost = float(route.cost_px)
+            hops = len(route.steps)
             dest_walk = abs(float(target_world_x) - float(route.steps[-1].landing_x)) * float(cfg.px_per_mm_x) * float(cfg.walk_cost_px_per_px)
-            walk = float(route.cost_px) + float(dest_walk)
+            walk = path_cost + float(dest_walk)
             effective_dir = route.steps[0].direction or desired
             intent = INTENT_TRANSITION
         turn = float(cfg.turn_penalty_px) if effective_dir != heading and effective_dir in (DIR_LEFT, DIR_RIGHT) else 0.0
@@ -249,7 +287,11 @@ class UtilityDecider:
         # 同平台趋向目标的方向用目标侧；异平台 direction 提示用路网第一跳执行方向。
         direction_hint = desired if same else effective_dir
         score = reward - float(walk) - turn + trend + continuity
-        detail = f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} route={'same' if same else 'graph'} gate={gate}"
+        raw_txt = f" raw_platform={c.raw_platform_id}->{c.platform_id}" if c.raw_platform_id else ""
+        detail = (f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} "
+                  f"route={'same' if same else 'graph'} gate={gate} hops={hops} reward={reward:.2f} walk={float(walk):.2f} "
+                  f"path={float(path_cost):.2f} dest={float(dest_walk):.2f} turn={turn:.2f} trend={trend:.2f} "
+                  f"continuity={continuity:.2f} net={score:.2f}{raw_txt}")
         return (ScoreItem(kind="monster", score=score, target_platform_id=str(c.platform_id), direction=direction_hint,
                           dx_px=c.dx_px, dy_px=c.dy_px, walk_cost=float(walk), p_mean=est.mean, p_ucb=est.ucb,
                           cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts, detail=detail,
@@ -267,20 +309,23 @@ class UtilityDecider:
             pid = str(p.id)
             if pid == str(current_platform.id) or pid in covered_platforms:
                 continue
+            if pid in self._visited:
+                # 已访问平台不再产生“探索奖励”，否则净正分会让 p14↔p12 永远互相刷巡逻。
+                continue
             plan = self.planner.plan(current_platform, float(world.x), p, now)
             if plan is None or not plan.steps:
                 continue
             first = plan.steps[0].direction or heading
             turn = float(cfg.turn_penalty_px) if first != heading and first in (DIR_LEFT, DIR_RIGHT) else 0.0
             trend = float(cfg.movement_trend_bonus_px) if moving_direction is not None and first == moving_direction else 0.0
-            unvisited = pid not in self._visited
-            value = float(cfg.exploration_reward_px) + (float(cfg.explore_unvisited_bonus_px) if unvisited else -float(cfg.explore_revisit_penalty_px))
+            value = float(cfg.exploration_reward_px) + float(cfg.explore_unvisited_bonus_px)
             continuity = 0.0
             if committed is not None and committed.target_platform_id == pid and committed.intent == INTENT_TRANSITION:
                 continuity = float(cfg.action_continuity_bonus_px)
             score = value - float(plan.cost_px) - turn + trend + continuity
             out.append((ScoreItem(kind="patrol_platform", score=score, target_platform_id=pid, direction=first,
-                                  walk_cost=float(plan.cost_px), detail=("unvisited" if unvisited else "visited") + f" cost={plan.cost_px:.1f}"),
+                                  walk_cost=float(plan.cost_px),
+                                  detail=f"unvisited cost={plan.cost_px:.1f} reward={value:.1f} turn={turn:.1f} trend={trend:.1f} continuity={continuity:.1f} net={score:.1f}"),
                         plan))
         return out
 
@@ -295,7 +340,8 @@ class UtilityDecider:
         current_id = None if current_platform is None else str(current_platform.id)
         # 不按“锁定平台”过滤候选：当前帧所有可归属平台的怪都参与打分；靠近的贴脸怪不会被去别台的路线饿死。
         all_cands = classify_monsters(monsters, anchor=anchor, world=world, current_platform=current_platform,
-                                      platforms=self.platforms, cfg=cfg)
+                                      platforms=self.platforms, cfg=cfg, raw_platforms=self.raw_platforms,
+                                      platform_aliases=self.platform_aliases)
         cands = all_cands
 
         # ---------------- 单一列表打分 ----------------

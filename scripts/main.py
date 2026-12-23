@@ -34,6 +34,8 @@ from elevation import relaunch_elevated  # noqa: E402
 from run_logging import RunLogSession  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor as PlayerPixelAnchor  # noqa: E402
 from screen_capture import ScreenCapturer  # noqa: E402
+from transparent_overlay import TransparentOverlay  # noqa: E402
+from debug_overlay import LiveOverlayPresenter  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
 from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from hp_bar_sampling import HpBarSampler, SampleBar, SampleBox, SamplingConfig  # noqa: E402
@@ -102,8 +104,9 @@ def _print_pause() -> None:
         pass
 
 
-def run_live(map_path: str | Path | None = None) -> int:
-    print("[main] 启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF；不发送A", flush=True)
+def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> int:
+    print("[main] 启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF；不发送A"
+          + ("；--overlay 只读叠加层随主循环运行" if overlay else ""), flush=True)
     if not vc.MODEL_PATH.is_file():
         print(f"[main] 启动失败：找不到 {vc.MODEL_PATH}")
         return 1
@@ -258,6 +261,22 @@ def run_live(map_path: str | Path | None = None) -> int:
         print(f"[keys] START kind={cmd.kind} keys={'+'.join(cmd.keys)} token={cmd.token}", flush=True)
 
     rc = 0
+    debug_overlay = None
+    overlay_presenter: LiveOverlayPresenter | None = LiveOverlayPresenter() if overlay else None
+
+    def _disable_overlay(stage: str, exc: BaseException) -> None:
+        # 诊断附件故障隔离：只禁用显示，不动 main 的抓帧/决策/按键/学习。
+        nonlocal overlay_presenter
+        if overlay_presenter is None:
+            return
+        overlay_presenter = None
+        if debug_overlay is not None:
+            try:
+                debug_overlay.hide()
+            except Exception:
+                pass
+        print(f"[main] WARN debug overlay {stage} 失败：{type(exc).__name__}: {exc} -> 仅禁用叠加层，自动流程继续。", flush=True)
+
     try:
         capturer = ScreenCapturer()
         game_title = str(cfg.WINDOW_TITLE_KEYWORD)
@@ -268,6 +287,16 @@ def run_live(map_path: str | Path | None = None) -> int:
             return rc
         capturer._hwnd = game_hwnd
         region = capturer.locate_client()
+        if overlay_presenter is not None:
+            try:
+                debug_overlay = TransparentOverlay(region["left"], region["top"], region["width"], region["height"])
+                overlay_presenter.reset()
+                print("[main] --overlay：本进程内置只读叠加层已启用（同帧/同网格/真实决策与执行状态；不启动第二份模型/抓屏/录制）。", flush=True)
+                if not debug_overlay.capture_excluded:
+                    print("[main] WARN 系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。", flush=True)
+            except Exception as exc:
+                debug_overlay = None
+                _disable_overlay("初始化", exc)
         try:
             executor = ke.KeyboardTimelineExecutor(on_event=on_key_event, target_hwnd=game_hwnd)
         except Exception as exc:
@@ -320,6 +349,12 @@ def run_live(map_path: str | Path | None = None) -> int:
                         aim_state["direction"] = None
                         latest_snapshot.update({"anchor": None, "world": None, "monsters": (), "platform": None, "frame_at": None})
                     pending_nav = None
+                    if overlay_presenter is not None:
+                        overlay_presenter.reset()
+                        try:
+                            debug_overlay.hide()
+                        except Exception as exc:
+                            _disable_overlay("hide", exc)
                 if job_future is not None and job_future.done():
                     try:
                         _reap_job(time.perf_counter())
@@ -332,6 +367,13 @@ def run_live(map_path: str | Path | None = None) -> int:
             if paused:
                 paused = False
                 next_attack_at = 0.0
+                if overlay_presenter is not None:
+                    overlay_presenter.reset()
+                    try:
+                        debug_overlay.x, debug_overlay.y = region["left"], region["top"]
+                        debug_overlay.show()
+                    except Exception as exc:
+                        _disable_overlay("show", exc)
                 print("[main] 游戏回到前台：恢复运行。", flush=True)
 
             # ---------------- 抓帧 / 推理 / 锚点 / 世界位置 ----------------
@@ -348,6 +390,8 @@ def run_live(map_path: str | Path | None = None) -> int:
                         effective_map = map_file
                         navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
                         map_pending = False
+                        if overlay_presenter is not None:
+                            overlay_presenter.reset()
                         print(f"[main] 小地图地图名=「{detected_name}」 -> {map_file}", flush=True)
                         if loaded.platforms:
                             print(f"[main] 地图：{len(loaded.platforms)} 个平台 / {len(loaded.ropes)} 根粗绳 <- {map_file}", flush=True)
@@ -549,6 +593,19 @@ def run_live(map_path: str | Path | None = None) -> int:
                     tail_txt = f"后静默约{gap:.2f}s（本轮{anchor_recovery_round_attempts}/{ANCHOR_RECOVERY_MAX_CONSECUTIVE}）"
                 print(f"[main] ACTION ANCHOR_RECOVER #{anchor_recovery_attempts} src={anchor_src} -> 低频轻推 {direction} ({pulse_dur * 1000:.0f}ms) {tail_txt}；等待重新匹配名字牌", flush=True)
 
+            # ---------------- 可选只读叠加层（诊断附件，放真实动作调度之后，不延迟按键） ----------------
+            if overlay_presenter is not None:
+                try:
+                    layer = overlay_presenter.render(
+                        width=int(region["width"]), height=int(region["height"]), detections=detections,
+                        player_center=player_center, world=world_pos, bars=raw_bars,
+                        navigator=navigator, step=step, nav_cfg=nav_cfg, now=now,
+                    )
+                    debug_overlay.x, debug_overlay.y = region["left"], region["top"]
+                    debug_overlay.update(layer)
+                except Exception as exc:
+                    _disable_overlay("绘制/更新", exc)
+
     except StopRun as exc:
         print(f"[main] 停止：{exc.reason}", flush=True)
         rc = exc.code
@@ -565,6 +622,11 @@ def run_live(map_path: str | Path | None = None) -> int:
         print(f"[main] 运行异常：{type(exc).__name__}: {exc}", flush=True)
         rc = 1
     finally:
+        if debug_overlay is not None:
+            try:
+                debug_overlay.close()
+            except Exception as exc:
+                print(f"[main] WARN debug overlay 关闭异常：{exc}", flush=True)
         if executor is not None:
             try:
                 if job_cancel is not None:
@@ -607,15 +669,15 @@ def run_live(map_path: str | Path | None = None) -> int:
     return rc
 
 
-def _run_logged(map_path: str | Path | None = None) -> int:
+def _run_logged(map_path: str | Path | None = None, *, overlay: bool = False) -> int:
     """每次实际自动运行创建一个新时间戳日志；初始化失败不阻断流程，回退为仅终端输出。"""
     try:
         session = RunLogSession()
     except OSError as exc:
         print(f"[main] WARN 日志文件初始化失败（{type(exc).__name__}: {exc}）-> 本次仅终端输出，不写日志。", flush=True)
-        return run_live(map_path)
+        return run_live(map_path, overlay=overlay)
     with session:
-        rc = run_live(map_path)
+        rc = run_live(map_path, overlay=overlay)
     if session.error:
         print(f"[main] WARN 日志写入失败（{session.error}）-> 终端输出继续，日志可能不完整。", flush=True)
     return rc
@@ -624,6 +686,7 @@ def _run_logged(map_path: str | Path | None = None) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Utility 单列表决策自动打怪（持续运行不限时；F12/Ctrl+C急停）")
     parser.add_argument("--map", dest="map_path", default=None, help="可选覆盖；默认OCR小地图地图名并加载 data/maps/<地图名>.json")
+    parser.add_argument("--overlay", action="store_true", help="在本进程内置只读 debug 叠加层（同一帧/网格/真实决策与执行状态；不再另开独立 debug.py）")
     parser.add_argument("--no-elevate", action="store_true", help="诊断用：不提权（非管理员会被执行器拒绝）")
     parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -639,7 +702,7 @@ def main() -> int:
         if args.pause_on_exit:
             _print_pause()
         return 0
-    rc = _run_logged(args.map_path)
+    rc = _run_logged(args.map_path, overlay=bool(args.overlay))
     if args.pause_on_exit:
         _print_pause()
     return rc

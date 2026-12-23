@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -137,6 +137,85 @@ class MapData:
     ropes: tuple[Rope, ...] = ()
     # build_map 持久化的有向平台连通图：(src_id,dst_id) -> 边列表；None=旧地图未生成，只读内核不擅自建图。
     connectivity: dict[tuple[str, str], tuple[dict, ...]] | None = None
+    # 加载时保守归一化重复表面的别名（完整原 id -> canonical id，含 identity）；原 platforms 保留作只读诊断。
+    platform_aliases: dict[str, str] = field(default_factory=dict)
+    raw_platforms: tuple[Platform, ...] = ()
+
+
+def _freeze_edge_value(value):
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _freeze_edge_value(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_edge_value(v) for v in value)
+    return value
+
+
+def canonicalize_map(md: MapData, cfg: NavigatorConfig | None = None) -> MapData:
+    """保守合并被同一片更长表面完全覆盖的重复碎片，返回内存 canonical 地图（不改原 JSON）。
+
+    只合并同时满足：候选宽度 <= 主平台一半、90% 以上 x 范围被覆盖、两者表面在候选全范围
+    的 129 个等距采样点平均高度差 <= 0.75*平台归属容差。真实独立近层不合并。
+    多个候选主平台都满足时取平均高度差最小的；连通边端点同步别名映射、自环删除、完全重复边去重。
+    """
+    if md.platform_aliases:       # 已规范化
+        return md
+    c = cfg or NavigatorConfig()
+    plats = tuple(md.platforms)
+    aliases = {str(p.id): str(p.id) for p in plats}
+    parent: dict[str, str] = {}
+    tol = float(c.same_platform_y_tol_mm)
+    mean_limit = tol * 0.75
+    for p in plats:
+        if p.width <= _EPS:
+            continue
+        candidates = []
+        for q in plats:
+            if q.id == p.id or q.width < p.width * 2.0 - _EPS:
+                continue
+            overlap = max(0.0, min(p.x2, q.x2) - max(p.x1, q.x1))
+            if overlap / p.width + _EPS < 0.90:
+                continue
+            diffs = []
+            n = 128
+            for i in range(n + 1):
+                x = p.x1 + (p.x2 - p.x1) * i / n
+                diffs.append(abs(float(p.y_at(x)) - float(q.y_at(x))))
+            mean_diff = sum(diffs) / len(diffs)
+            if mean_diff <= mean_limit + _EPS:
+                candidates.append((mean_diff, -q.width, abs(float(q.y_at(p.center_x)) - float(p.y_at(p.center_x))), str(q.id), q))
+        if candidates:
+            candidates.sort(key=lambda t: t[:4])
+            parent[str(p.id)] = str(candidates[0][4].id)
+    for pid in list(aliases):
+        seen = set()
+        root = pid
+        while root in parent and root not in seen:
+            seen.add(root)
+            root = parent[root]
+        aliases[pid] = root
+    canonical_ids = {str(p.id) for p in plats if aliases[str(p.id)] == str(p.id)}
+    canonical = tuple(p for p in plats if str(p.id) in canonical_ids)
+    ropes = tuple(replace(r, low_platform_id=aliases.get(str(r.low_platform_id), r.low_platform_id),
+                          high_platform_id=aliases.get(str(r.high_platform_id), r.high_platform_id)) for r in md.ropes)
+    conn = None
+    if md.connectivity is not None:
+        rebuilt: dict[tuple[str, str], list[dict]] = {}
+        seen_edges: set[tuple] = set()
+        for (src, dst), edges in md.connectivity.items():
+            cs, cd = aliases.get(str(src), str(src)), aliases.get(str(dst), str(dst))
+            if cs == cd or cs not in canonical_ids or cd not in canonical_ids:
+                continue
+            for edge in edges:
+                norm = dict(edge)
+                if norm.get("kind") in (CLIMB_UP, CLIMB_DOWN) and "rope_ids" in norm:
+                    norm["rope_ids"] = tuple(norm["rope_ids"])
+                sig = (cs, cd, _freeze_edge_value(norm))
+                if sig in seen_edges:
+                    continue
+                seen_edges.add(sig)
+                rebuilt.setdefault((cs, cd), []).append(norm)
+        conn = {k: tuple(v) for k, v in rebuilt.items()}
+    return MapData(canonical, ropes, conn, aliases, plats)
 
 
 def load_map(path: str | Path | None) -> MapData:
@@ -147,7 +226,7 @@ def load_map(path: str | Path | None) -> MapData:
     if not p.is_file():
         return MapData()
     raw = json.loads(p.read_text(encoding="utf-8"))
-    return map_data_from_document(raw, source=str(p))
+    return canonicalize_map(map_data_from_document(raw, source=str(p)))
 
 
 def map_data_from_document(raw, *, source: str = "<map>") -> MapData:

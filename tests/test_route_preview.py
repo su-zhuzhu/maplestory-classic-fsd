@@ -205,32 +205,96 @@ class DebugActionHintTests(unittest.TestCase):
         self.assertEqual((chosen_move.target_platform_id, chosen_move.direction), ("p0", "right"))
         self.assertLess(chosen_move.score, chosen_attack.score)
 
-    def test_render_only_marks_actual_target_with_thick_green_and_keeps_all_score_labels(self):
+    def test_render_uses_supervision_for_border_only_attack_hint_and_score_confidence_labels(self):
         import debug
+        import supervision as sv
+        from unittest import mock
         from vision_core import Detection
         # 之前攻击距离框相关入口/常量已彻底移除。
         for name in ("_attack_range_rects", "_draw_attack_range", "ATTACK_RANGE_COLOR", "UNKNOWN_RANGE_COLOR"):
             self.assertFalse(hasattr(debug, name), name)
-        dets = [Detection("monster", 0.9, 40.0, 60.0, 140.0, 160.0),
-                Detection("monster", 0.9, 240.0, 60.0, 340.0, 160.0)]
-        layer = debug.render_overlay_layer(520, 240, dets, monster_scores={0: 906.5, 1: 700.0},
-                                           attack_hint=(0, 906.5))
-        col = debug.ATTACK_HINT_COLOR
-        green = (layer[:, :, 0] == col[0]) & (layer[:, :, 1] == col[1]) & (layer[:, :, 2] == col[2]) & (layer[:, :, 3] == col[3])
-        target_region = green[40:190, 20:180]
-        other_region = green[40:190, 220:380]
-        self.assertGreater(int(target_region.sum()), 300, "目标怪应有粗亮绿高亮 + ATTACK NOW 文字")
-        self.assertEqual(int(other_region.sum()), 0, "其它高分怪即使有score也不得出现攻击提示")
+        self.assertIsInstance(debug.MONSTER_BOX_ANNOTATOR, sv.RoundBoxAnnotator)
+        self.assertIsInstance(debug.ATTACK_BOX_ANNOTATOR, sv.RoundBoxAnnotator)
+        self.assertIsInstance(debug.MONSTER_LABEL_ANNOTATOR, sv.LabelAnnotator)
         self.assertEqual(debug.ATTACK_HINT_THICKNESS, 4)
-        score_col = debug.MONSTER_SCORE_COLOR
-        score_px = ((layer[:, :, 0] == score_col[0]) & (layer[:, :, 1] == score_col[1]) &
-                    (layer[:, :, 2] == score_col[2]) & (layer[:, :, 3] == score_col[3]))
-        self.assertGreater(int(score_px[40:190, 20:180].sum()), 10, "攻击目标仍保留原 score 标签")
-        self.assertGreater(int(score_px[40:190, 220:380].sum()), 10, "所有可见怪仍有普通 score 标签")
-        # 无攻击提示时不会出现任何亮绿高亮；只有攻击提示参数时生效。
+        dets = [Detection("monster", 0.93, 40.0, 80.0, 140.0, 180.0),
+                Detection("monster", 0.87, 240.0, 80.0, 340.0, 180.0)]
+        score_labels_seen, scenes_seen = [], []
+        orig_score = debug.MONSTER_LABEL_ANNOTATOR.annotate
+
+        def spy_score(*args, **kwargs):
+            score_labels_seen.append(list(kwargs.get("labels") or []))
+            scenes_seen.append(kwargs.get("scene"))
+            return orig_score(*args, **kwargs)
+
+        with mock.patch.object(debug.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy_score):
+            layer = debug.render_overlay_layer(520, 240, dets, monster_scores={0: 906.5, 1: 700.0},
+                                               attack_hint=(0, 906.5))
+        # 直接绘制在返回的透明 BGRA 图层上，不再创建临时 BGR 画布或整帧复制/diff 写回。
+        self.assertIs(scenes_seen[0], layer)
+        # 所有有分数的怪（包括 ATTACK 目标）统一显示“分数 · 置信度”；不显示 "score="，也没有额外 ATTACK 标签。
+        self.assertEqual(score_labels_seen, [["906.5 · 0.93", "700.0 · 0.87"]])
+        for name in ("ATTACK_LABEL_ANNOTATOR_ABOVE", "ATTACK_LABEL_ANNOTATOR_BELOW", "ATTACK_LABEL_TEXT_COLOR"):
+            self.assertFalse(hasattr(debug, name), name)
+        # 亮绿色只用于目标怪的粗边框；标签所在区域（框上方）不能出现任何绿色文字/标签底色。
+        col = debug.ATTACK_HINT_BGR
+        green = (layer[:, :, 0] == col[0]) & (layer[:, :, 1] == col[1]) & (layer[:, :, 2] == col[2]) & (layer[:, :, 3] == 255)
+        self.assertGreater(int(green[78:190, 20:180].sum()), 300, "目标怪应有 supervision 绿色粗圆角框")
+        self.assertEqual(int(green[:78, :].sum()), 0, "ATTACK 只变边框，不应有任何额外绿色文字/标签")
+        self.assertEqual(int(green[:, 220:380].sum()), 0, "其它高分怪没有攻击提示")
+        # 目标怪标签仍是普通珊瑚红底（内容为分数 · 置信度），没有变成绿色行动标签。
+        coral = debug.MONSTER_BGR
+        coral_px = (layer[:, :, 0] == coral[0]) & (layer[:, :, 1] == coral[1]) & (layer[:, :, 2] == coral[2]) & (layer[:, :, 3] == 255)
+        self.assertGreater(int(coral_px[58:78, 35:150].sum()), 100, "目标怪仍保留普通数字+置信度标签")
+        self.assertGreater(int(coral_px[58:78, 235:350].sum()), 100, "普通怪显示数字+置信度标签")
+        # 无攻击提示时不会出现任何亮绿色；普通怪仍是 supervision 圆角框。
         plain = debug.render_overlay_layer(520, 240, dets, monster_scores={0: 906.5, 1: 700.0})
-        g2 = (plain[:, :, 0] == col[0]) & (plain[:, :, 1] == col[1]) & (plain[:, :, 2] == col[2]) & (plain[:, :, 3] == col[3])
+        g2 = (plain[:, :, 0] == col[0]) & (plain[:, :, 1] == col[1]) & (plain[:, :, 2] == col[2]) & (plain[:, :, 3] == 255)
         self.assertEqual(int(g2.sum()), 0)
+        self.assertGreater(int(coral_px.sum()), 500)
+        self.assertEqual(set(int(v) for v in np.unique(plain[:, :, 3])), {0, 255}, "supervision 直接绘制后所有落笔像素必须完全不透明")
+
+
+class DebugPatrolRouteTests(unittest.TestCase):
+    def test_local_patrol_builder_follows_platform_surface_to_edge_margin_and_arrow_adds_ink(self):
+        import debug
+        from navigator import build_patrol_route_preview
+        c = cfg(patrol_edge_margin_mm=20.0)
+        p0 = Platform("p0", 0.0, 400.0, 100.0)
+        planner = TravelPlanner(MapData((p0,), (), None), c)
+        # P0 x=0..400；右巡到 x=380，左巡到 x=20，路径点沿平台真实 y。
+        r_right = build_patrol_route_preview(planner, p0, WorldPos(100.0, 100.0), "right", c)
+        r_left = build_patrol_route_preview(planner, p0, WorldPos(100.0, 100.0), "left", c)
+        self.assertEqual((r_right.target_platform_id, r_right.target_world_x, r_right.hops), ("p0", 380.0, 0))
+        self.assertEqual((r_left.target_platform_id, r_left.target_world_x, r_left.hops), ("p0", 20.0, 0))
+        self.assertEqual(r_right.segments[0].kind, WALK)
+        self.assertEqual(r_right.segments[0].points[0], (100.0, 100.0))
+        self.assertEqual(r_right.segments[0].points[-1], (380.0, 100.0))
+        # 到右边时即使旧 direction=right，也按执行器同帧反向规则改画向左折返点。
+        bounced = build_patrol_route_preview(planner, p0, WorldPos(395.0, 100.0), "right", c)
+        self.assertEqual(bounced.target_world_x, 20.0)
+        plain = debug.render_overlay_layer(320, 120, [], route_screen=(("WALK", ((40, 60), (280, 60))),), route_arrow=False)
+        arrow = debug.render_overlay_layer(320, 120, [], route_screen=(("WALK", ((40, 60), (280, 60))),), route_arrow=True)
+        self.assertGreater(int((arrow[:, :, 3] > 0).sum()), int((plain[:, :, 3] > 0).sum()) + 20, "PATROL 箭头必须在终点明显可见")
+
+    def test_standalone_debug_patrol_into_preview_routes_use_patrol_labels_not_seek(self):
+        # 独立 debug 的 preview_update 仍为无状态原始预览；最终路线选择复用 chosen_patrol_item/build_patrol_route_preview。
+        from navigator import chosen_patrol_item
+        from navigator.route_preview import RoutePreview, RouteSegment
+        p8 = Platform("p8", 98.8, 101.58, 139.57)
+        p11 = Platform("p11", 63.53, 108.67, 150.19)
+        c = cfg(px_per_mm_x=1.0, px_per_mm_y=1.0)
+        planner = TravelPlanner(MapData((p8, p11), (), {("p8", "p11"): ({"kind": DROP_DOWN, "drop_ranges": ((98.8, 101.58),)},)}), c)
+        it = ScoreItem(kind="patrol_platform", score=300.0, target_platform_id="p11", direction="right", walk_cost=80.0)
+        dec = Decision(intent=INTENT_TRANSITION, target_platform_id="p11", direction="right", score=300.0,
+                       winner_kind="patrol_platform", scores=(it,))
+        chosen = chosen_patrol_item(dec)
+        self.assertIs(chosen, it)
+        route = build_route_preview(planner, p8, WorldPos(100.0, 139.57), chosen, 0.0, c)
+        self.assertIsNotNone(route)
+        self.assertEqual((route.target_platform_id, route.hops), ("p11", 1))
+        self.assertTrue(any(seg.kind == DROP_DOWN for seg in route.segments))
+        self.assertEqual(route.target_score, 300.0)
 
 
 class DebugMonsterScoreLabelTests(unittest.TestCase):
@@ -264,22 +328,40 @@ class DebugMonsterScoreLabelTests(unittest.TestCase):
         dup = [dets[0], Detection("monster", 0.9, 516.0, 340.0, 576.0, 400.0)]
         self.assertEqual(len(debug._monster_score_map(dup, (items[0],), anchor, world, c)), 1)
 
-    def test_render_prints_score_label_on_each_thin_red_monster_box_only(self):
+    def test_render_uses_supervision_round_boxes_and_numeric_labels_only_for_scored_monsters(self):
         import debug
+        import supervision as sv
+        from unittest import mock
         from vision_core import Detection
-        dets = [Detection("monster", 0.9, 40.0, 60.0, 140.0, 160.0),    # idx0 有 score
-                Detection("monster", 0.9, 240.0, 60.0, 340.0, 160.0),   # idx1 无 score（例如新出现）
+        dets = [Detection("monster", 0.91, 40.0, 60.0, 140.0, 160.0),    # idx0 有 score
+                Detection("monster", 0.68, 240.0, 60.0, 340.0, 160.0),  # idx1 无 score（例如新出现）
                 Detection("rope", 0.8, 400.0, 40.0, 420.0, 180.0)]
-        layer = debug.render_overlay_layer(520, 240, dets, monster_scores={0: 906.5, 2: 700.0})
-        # 只有 idx0 怪物周围出现浅黄白 score 文本；idx1 上方区域不应有该颜色文字；绳即使 map 有值也不标
-        col = debug.MONSTER_SCORE_COLOR
-        mask = (layer[:, :, 0] == col[0]) & (layer[:, :, 1] == col[1]) & (layer[:, :, 2] == col[2]) & (layer[:, :, 3] == col[3])
-        self.assertGreater(int(mask[:, 0:170].sum()), 10, "idx0 细红框上应有 score 文本")
-        self.assertEqual(int(mask[:, 200:470].sum()), 0, "无 score 的怪/绳不显示任何分数")
-        # 仍然是细红框 MONSTER_THIN_THICKNESS，不再画粗框目标高亮
-        red = (layer[:, :, 0] == debug.MONSTER_COLOR[0]) & (layer[:, :, 1] == debug.MONSTER_COLOR[1]) & (layer[:, :, 2] == debug.MONSTER_COLOR[2])
-        self.assertGreater(int(red.sum()), 100)
-        self.assertEqual(debug.MONSTER_THIN_THICKNESS, 1)
+        seen = []
+        orig = debug.MONSTER_LABEL_ANNOTATOR.annotate
+
+        def spy(*args, **kwargs):
+            seen.append(list(kwargs.get("labels") or []))
+            return orig(*args, **kwargs)
+
+        self.assertIsInstance(debug.MONSTER_BOX_ANNOTATOR, sv.RoundBoxAnnotator)
+        with mock.patch.object(debug.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
+            layer = debug.render_overlay_layer(520, 240, dets, monster_scores={0: 906.5, 2: 700.0})
+        # 只有 idx0 怪物调用标签；idx1 无分不标（即使有置信度也不单独显示），绳即使 map 有值也不标。
+        # 格式严格为“分数 · 置信度”：分数1位小数、置信度2位小数，中间是 U+00B7。
+        self.assertEqual(seen, [["906.5 · 0.91"]])
+        self.assertEqual(seen[0][0].count("·"), 1)
+        self.assertNotIn("score=", seen[0][0])
+        col = debug.MONSTER_BGR
+        coral = (layer[:, :, 0] == col[0]) & (layer[:, :, 1] == col[1]) & (layer[:, :, 2] == col[2]) & (layer[:, :, 3] == 255)
+        # 两只怪都有珊瑚红圆角框（粗于旧1px手绘细红框）；标签底色仅在 idx0 框上方。
+        self.assertEqual(debug.MONSTER_BOX_THICKNESS, 2)
+        self.assertGreater(int(coral[70:175, 30:155].sum()), 400, "idx0 圆角框")
+        self.assertGreater(int(coral[70:175, 225:355].sum()), 400, "idx1 圆角框")
+        self.assertGreater(int(coral[30:58, 30:160].sum()), 100, "idx0 数字标签底")
+        self.assertEqual(int(coral[30:58, 220:380].sum()), 0, "无 score 的 idx1 不显示标签")
+        # 绳仍为手绘黄色细框，不参与怪物美化。
+        self.assertGreater(int(((layer[:, :, 0] == 0) & (layer[:, :, 1] == 255) & (layer[:, :, 2] == 255) & (layer[:, :, 3] == 255)).sum()), 100)
+        self.assertEqual(set(int(v) for v in np.unique(layer[:, :, 3])), {0, 255})
 
 
 class DebugPlatformLabelTests(unittest.TestCase):

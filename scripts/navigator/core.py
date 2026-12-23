@@ -110,6 +110,21 @@ class Navigator:
     def target_platform(self) -> Platform | None:
         return self.executor._target_platform
 
+    @property
+    def patrol_direction(self) -> str | None:
+        """只读：执行器当前 PATROL 保持键的实际方向（含到边反向），非巡逻为 None。"""
+        return self.executor.patrol_direction
+
+    @property
+    def macro_active(self) -> bool:
+        """只读：执行器是否正在推进换层/爬绳宏（不同于决策层 intent）。"""
+        return self.executor.macro_active
+
+    @property
+    def executing_transition_target_id(self) -> str | None:
+        """只读：正在执行的换层宏最终目标平台 ID；空闲为 None。"""
+        return self.executor.macro_final_target_id
+
     # ================================================================== 观测趋势 / 主入口
     def _record_motion(self, now: float, anchor: tuple[float, float] | None) -> str | None:
         if anchor is None:
@@ -132,6 +147,27 @@ class Navigator:
         # _record_motion 同时返回趋势；单独每帧调用保持短窗最新。
         self._record_motion(now, anchor)
 
+    def _decide_now(self, now: float, anchor: tuple[float, float], obs: Observation, moving: str | None) -> Decision:
+        """执行一次真实（有状态）决策并写决策事件；决策节拍与换层失败后的强制重决策共用。"""
+        decision = self.decider.decide(
+            now, anchor=anchor, world=obs.world, monsters=obs.monsters,
+            current_platform=self.executor.current_platform, facing=self.executor.facing,
+            moving_direction=moving, on_rope=self.executor.on_rope, rope_id=self.executor.rope_id,
+            in_transit_to=self.executor.in_transit_to,
+        )
+        self._last_decision_at = now
+        self._decision = decision
+        if self.executor.current_platform is not None and str(self.executor.current_platform.id) != TEMP_PLATFORM_ID:
+            self.decider.note_visited(str(self.executor.current_platform.id))
+        sig = (decision.intent, decision.target_platform_id, decision.direction, decision.locked_platform_id)
+        if sig != self._last_decision_announced:
+            self._last_decision_announced = sig
+            self._events.append(
+                f"[nav] DECISION {decision.intent} platform={decision.target_platform_id or '-'} dir={decision.direction or '-'} "
+                f"score={decision.score:.1f} lock={decision.locked_platform_id or '-'} ({decision.reason})"
+            )
+        return decision
+
     def update(self, obs: Observation) -> NavStep:
         now = float(obs.now)
         self._events = []
@@ -145,8 +181,15 @@ class Navigator:
                 anchor = None
         if anchor is None:
             self._motion_hist = []
+            invalid_before = int(self.executor.transition_invalidations)
             cmd, release, fight, events = self.executor.step(obs, None, now)
             self._events.extend(events)
+            if int(self.executor.transition_invalidations) != invalid_before:
+                # 锚点丢失导致换层中止：作废旧目标承诺，待锚点恢复立即重新决策，不能重启旧 final。
+                self.decider.invalidate_commitment()
+                self._decision = None
+                self._last_decision_at = None
+                self._last_decision_announced = None
             return NavStep(decision=self._decision, command=cmd, release=release, fight=fight, events=tuple(self._events),
                            phase=self.executor.phase, intent=self._decision.intent if self._decision is not None else "")
 
@@ -157,25 +200,15 @@ class Navigator:
         moving = self._record_motion(now, anchor) or self.executor.moving_direction
         need_decision = self._last_decision_at is None or now - self._last_decision_at + _EPS >= float(self.cfg.decision_period_sec)
         if need_decision:
-            decision = self.decider.decide(
-                now, anchor=anchor, world=obs.world, monsters=obs.monsters,
-                current_platform=self.executor.current_platform, facing=self.executor.facing,
-                moving_direction=moving, on_rope=self.executor.on_rope, rope_id=self.executor.rope_id,
-                in_transit_to=self.executor.in_transit_to,
-            )
-            self._last_decision_at = now
-            self._decision = decision
-            if self.executor.current_platform is not None and str(self.executor.current_platform.id) != TEMP_PLATFORM_ID:
-                self.decider.note_visited(str(self.executor.current_platform.id))
-            sig = (decision.intent, decision.target_platform_id, decision.direction, decision.locked_platform_id)
-            if sig != self._last_decision_announced:
-                self._last_decision_announced = sig
-                self._events.append(
-                    f"[nav] DECISION {decision.intent} platform={decision.target_platform_id or '-'} dir={decision.direction or '-'} "
-                    f"score={decision.score:.1f} lock={decision.locked_platform_id or '-'} ({decision.reason})"
-                )
+            self._decide_now(now, anchor, obs, moving)
+        invalid_before = int(self.executor.transition_invalidations)
         cmd, release, fight, events = self.executor.step(obs, self._decision, now, keep_events=True)
         self._events.extend(events)
+        if int(self.executor.transition_invalidations) != invalid_before:
+            # 换层失败/落点未知：当帧立即作废旧承诺并按真实平台/世界位置重新决策；旧 final 不再自动续跳。
+            # decider.invalidate_commitment 只清瞬态承诺，不调用 reset，保留学习/visited/探索冷却。
+            self.decider.invalidate_commitment()
+            self._decide_now(now, anchor, obs, moving)
         if self.executor.current_platform is not None and str(self.executor.current_platform.id) != TEMP_PLATFORM_ID:
             self.decider.note_visited(str(self.executor.current_platform.id))
         intent = self._decision.intent if self._decision is not None else ""

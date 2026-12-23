@@ -7,6 +7,8 @@
 onnxruntime-directml==1.24.4
 numpy>=1.26
 opencv-python>=4.9
+# debug.py 怪物圆角框/标签/攻击提示美化（仅呈现层使用，不引入 tracker/ID）
+supervision==0.34.2
 mss==10.2.0
 # 高速抓屏（Direct3D Desktop Duplication）。装不上时 scripts/screen_capture.py 会自动退回 mss。
 dxcam==0.3.0
