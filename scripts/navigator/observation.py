@@ -22,7 +22,6 @@ class Observation:
     anchor: tuple[float, float] | None = None
     world: WorldPos | None = None
     monsters: Sequence[Any] = ()
-    ropes: Sequence[Any] = ()
     active_token: int | None = None
     viewport_width: float = 1366.0
 

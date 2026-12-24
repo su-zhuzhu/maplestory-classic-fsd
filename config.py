@@ -32,16 +32,14 @@ CAPTURE_REQUIRE_FOREGROUND = True        # True=每次抓帧前要求游戏窗�
 CAPTURE_FOCUS_WAIT_SEC = 5.0             # 抓帧时若游戏不在前台，等待用户点击切回游戏的最长秒数；超时抛错。仅 CAPTURE_REQUIRE_FOREGROUND=True 时生效
 
 # -----------------------------------------------------------------------------
-# 2. v2 单模型推理（models/mc_vision_v2.onnx；阈值由 scripts/vision_core.py 读取）
+# 2. v2 单模型推理（models/mc_vision_v2.onnx；阈值由 scripts/vision.py 读取）
 # -----------------------------------------------------------------------------
 ORT_PROVIDERS = ["DmlExecutionProvider"]  # ONNX Runtime 执行提供者优先级：优先 DirectML GPU，其次 CPU
 YOLO_INPUT_SIZE = 640                    # 模型输入为动态尺寸时回退的方形边长；mc_vision_v2 固定 640×640，正常从模型输入 shape 读取
 INFER_ROI = (0, 0, 1366, 700)            # 送模型的推理活动带 (x, y, 宽, 高)：整宽、顶部 700 行；底部约 68 行不推理
 YOLO_CONF_THRESHOLD = 0.50               # monster 类检测框置信度门槛：低于此分的候选丢弃
-ROPE_CONF_THRESHOLD = 0.50               # rope 类检测框置信度门槛：低于此分的候选丢弃
-YOLO_NMS_IOU_THRESHOLD = 0.30            # 同类检测框 NMS 的 IoU 阈值；只在同一类别内抑制，monster 与 rope 互不抑制
+YOLO_NMS_IOU_THRESHOLD = 0.30            # 同类检测框 NMS 的 IoU 阈值；只在同一类别内抑制
 YOLO_MAX_DETECTIONS = 30                 # 每帧 monster 类经阈值过滤/NMS 后最多保留的检测框数量
-ROPE_MAX_DETECTIONS = 10                 # 每帧 rope 类经阈值过滤/NMS 后最多保留的检测框数量
 YOLO_END2END_MAX_ROWS = 1000             # 输出格式判别：输出列为 6 且行数≤此值时按端到端 [N,6] 解析；否则按 [4+类别数,N] 自行过滤+NMS
 
 # -----------------------------------------------------------------------------
@@ -62,7 +60,7 @@ ATK_RANGE_ANCHOR_STALE_SEC = 0.75        # 匹配丢失后的宽限秒数：不�
 # -----------------------------------------------------------------------------
 # 4. debug.py 绘制
 # -----------------------------------------------------------------------------
-DRAW_BOX_THICKNESS = 2                   # debug 只读叠加层线宽（px）：supervision 普通怪物圆角框、手绘绳索/玩家框使用
+DRAW_BOX_THICKNESS = 2                   # debug 只读叠加层线宽（px）：supervision 普通怪物圆角框、手绘玩家框使用
 
 # -----------------------------------------------------------------------------
 # 5. 只读受击证据 HitFeedbackDetector（scripts/hit_feedback.py；main 命中确认 / debug 人工复核）

@@ -24,8 +24,11 @@ import record_map as rm  # noqa: E402
 from navigator import Platform, load_map  # noqa: E402
 
 
-def _rec(t, mx, my, keys=(), ax=700.0, ay=400.0, ropes=()):
-    return {"t": round(t, 4), "mx": mx, "my": my, "ax": ax, "ay": ay, "keys": list(keys), "ropes": list(ropes)}
+def _rec(t, mx, my, keys=(), ax=700.0, ay=400.0, ropes=None):
+    rec = {"t": round(t, 4), "mx": mx, "my": my, "ax": ax, "ay": ay, "keys": list(keys)}
+    if ropes is not None:
+        rec["ropes"] = list(ropes)          # 仅用于合成“旧录制兼容”测试；新采集不写此键
+    return rec
 
 
 def _write(tmp: Path, records, name="demo_20261222_120000.jsonl", raw_extra: str = "") -> Path:
@@ -37,28 +40,83 @@ def _write(tmp: Path, records, name="demo_20261222_120000.jsonl", raw_extra: str
 
 class RecordHelperTests(unittest.TestCase):
     def test_build_record_field_shape_and_null_policy(self):
-        r = rm.build_record(1.25, None, None, ["up", "jump"], [])
-        self.assertEqual(r, {"t": 1.25, "mx": None, "my": None, "ax": None, "ay": None, "keys": ["up", "jump"], "ropes": []})
-        r2 = rm.build_record(2.0, (25.5, 127.5), (683.0, 434.0), ["right"], [{"cx": 100.0, "w": 20.0, "y1": 10.0, "y2": 90.0}])
+        r = rm.build_record(1.25, None, None, ["up", "jump"])
+        self.assertEqual(r, {"t": 1.25, "mx": None, "my": None, "ax": None, "ay": None, "keys": ["up", "jump"]})
+        r2 = rm.build_record(2.0, (25.5, 127.5), (683.0, 434.0), ["right"])
         self.assertEqual((r2["mx"], r2["my"], r2["ax"], r2["ay"]), (25.5, 127.5, 683.0, 434.0))
-        self.assertEqual(set(r2), {"t", "mx", "my", "ax", "ay", "keys", "ropes"})
+        self.assertEqual(set(r2), {"t", "mx", "my", "ax", "ay", "keys"})
+        self.assertNotIn("ropes", r2)
 
-    def test_detect_ropes_only_keeps_rope_class(self):
-        class D:
-            def __init__(self, cls, x1, y1, x2, y2):
-                self.cls_name, self.x1, self.y1, self.x2, self.y2 = cls, x1, y1, x2, y2
+    def test_recorder_has_no_vision_model_or_rope_annotation_path(self):
+        for name in ("load_rope_model", "ropes_from_detections", "detect_ropes"):
+            self.assertFalse(hasattr(rm, name), name)
+        src = (SCRIPTS / "record_map.py").read_text(encoding="utf-8")
+        for token in ("vision as", "import vision", "YoloOnnxModel", "rope_model", "--no-yolo"):
+            self.assertNotIn(token, src)
+        with tempfile.TemporaryDirectory() as td:
+            w = rm.MapRecordingWriter(Path(td) / "r.jsonl")
+            rec = w.write(0.0, (25.5, 127.5), (683.0, 434.0), ["right"])
+            w.close()
+            self.assertEqual(set(rec), {"t", "mx", "my", "ax", "ay", "keys"})
+            self.assertNotIn("ropes", json.loads((Path(td) / "r.jsonl").read_text(encoding="utf-8")))
 
-        class M:
-            def detect(self, frame):
-                return [D("monster", 0, 0, 10, 10), D("rope", 90, 20, 110, 220)]
 
-        out = rm.detect_ropes(M(), object())
-        self.assertEqual(out, [{"cx": 100.0, "w": 20.0, "y1": 20.0, "y2": 220.0}])
-        self.assertEqual(rm.detect_ropes(None, object()), [])
+class RopeFreeCollectionTests(unittest.TestCase):
+    def test_legacy_rope_keys_are_ignored_byte_for_byte_in_inferred_frames(self):
+        legacy = {"t": 1.0, "mx": 31.0, "my": 35.0, "ax": 705.0, "ay": 400.0, "keys": ["up"],
+                  "ropes": [{"cx": 706.0, "w": 16.0, "y1": 12.0, "y2": 130.0}]}
+        clean = {k: v for k, v in legacy.items() if k != "ropes"}
+        with tempfile.TemporaryDirectory() as td:
+            a = _write(Path(td), [legacy], name="legacy.jsonl")
+            b = _write(Path(td), [clean], name="clean.jsonl")
+            fa, sa = bm.load_frames(a)
+            fb, sb = bm.load_frames(b)
+        self.assertEqual(fa, fb)
+        self.assertEqual(sa, sb)
+        self.assertFalse(hasattr(fa[0], "ropes"))
+
+    def test_only_complete_two_platform_traversal_emits_rope_without_visual_fields(self):
+        low = {"id": "low", "x1": 0.0, "x2": 100.0, "y": 40.0, "points": [[0.0, 40.0], [100.0, 40.0]]}
+        high = {"id": "high", "x1": 0.0, "x2": 100.0, "y": 32.0, "points": [[0.0, 32.0], [100.0, 32.0]]}
+        c = bm.BuildConfig()
+        only_one_end = [{"mx": 52.0, "y_top": 33.5, "y_bottom": 39.5, "anchors": [(52.0, 40.0)]}]
+        both_same = [{"mx": 52.0, "y_top": 33.5, "y_bottom": 39.5, "anchors": [(52.0, 40.0), (60.0, 40.0)]}]
+        self.assertEqual(bm.build_ropes(only_one_end, [low, high], c), [])
+        self.assertEqual(bm.build_ropes(both_same, [low, high], c), [])
+        both = [{"mx": 52.0, "y_top": 33.5, "y_bottom": 39.5, "anchors": [(52.0, 40.0), (55.0, 32.0)]},
+                {"mx": 70.0, "y_top": 33.5, "y_bottom": 39.5, "anchors": [(70.0, 40.0)]}]
+        ropes = bm.build_ropes(both, [low, high], c)
+        self.assertEqual(len(ropes), 1)
+        r = ropes[0]
+        self.assertEqual((r["id"], r["x"], r["y_top"], r["y_bottom"]), ("r0", 52.0, 33.5, 39.5))
+        self.assertEqual((r["low_platform_id"], r["high_platform_id"]), ("low", "high"))
+        self.assertEqual((r["attach_top_y"], r["attach_bottom_y"]), (32.0, 40.0))
+        self.assertFalse({"visual_top_y", "visual_bottom_y", "avg_yolo_w", "needs_jump_grab", "launch_jump"} & set(r))
+
+    def test_checked_in_map_comes_from_traversal_without_visual_rope_fields(self):
+        doc = json.loads((ROOT / "data" / "maps" / "魔法密林北郊.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(doc["ropes"]), 3)
+        gone = {"visual_top_y", "visual_bottom_y", "avg_yolo_w", "needs_jump_grab", "launch_jump"}
+        expected = {
+            "r0": (21.5, "p6", "p4", (111.37, 123.37)),
+            "r1": (43.67, "p16", "p15", (165.58, 180.58)),
+            "r2": (90.55, "p16", "p15", (164.29, 178.58)),
+        }
+        for r in doc["ropes"]:
+            x, low, high, attach = expected[r["id"]]
+            self.assertEqual((r["x"], r["low_platform_id"], r["high_platform_id"]), (x, low, high))
+            self.assertEqual((r["attach_top_y"], r["attach_bottom_y"]), attach)
+            self.assertEqual((r["y_top"], r["y_bottom"], r["top_y"], r["bottom_y"]),
+                             (r["climb_top_y"], r["climb_bottom_y"], r["climb_top_y"], r["climb_bottom_y"]))
+            self.assertFalse(gone & set(r))
+        climb_edges = [e for e in doc["connectivity"]["edges"] if str(e["kind"]).startswith("CLIMB")]
+        self.assertEqual({(e["from"], e["to"], e["kind"], tuple(e["rope_ids"])) for e in climb_edges},
+                         {("p6", "p4", "CLIMB_UP", ("r0",)), ("p4", "p6", "CLIMB_DOWN", ("r0",)),
+                          ("p16", "p15", "CLIMB_UP", ("r1", "r2")), ("p15", "p16", "CLIMB_DOWN", ("r1", "r2"))})
 
 
 class BuildMapTests(unittest.TestCase):
-    def test_flat_plus_rope_and_yolo_width(self):
+    def test_flat_plus_traversal_rope_has_no_visual_fields(self):
         dt = 0.04
         cfg = bm.BuildConfig()
         frames = []
@@ -70,12 +128,7 @@ class BuildMapTests(unittest.TestCase):
         for _ in range(26):                          # 按住 up 纯稳态爬升 mx=52, my 40->34 (约6mm/s)
             u = min(1.0, (t - tb) / 1.0)
             my = round((40 - 6 * u) * 2) / 2
-            feet = 400.0 + cfg.yolo_feet_offset_px
-            # 视觉绳身真实世界范围约 33.2..39.2mm（贴地），按 px_per_mm_y 投影回屏幕框
-            y1 = feet + (33.2 - my) * cfg.px_per_mm_y
-            y2 = feet + (39.2 - my) * cfg.px_per_mm_y
-            frames.append(bm.RawFrame(round(t, 4), 52.0, my, 703.0, 400.0, frozenset(["up"]),
-                                      ({"cx": 703.0, "w": 18.0, "y1": y1, "y2": y2},)))
+            frames.append(bm.RawFrame(round(t, 4), 52.0, my, 703.0, 400.0, frozenset(["up"])))
             t += dt
         frames.append(bm.RawFrame(round(t, 4), 52.0, 34.0, 703.0, 400.0, frozenset()))
         t += dt
@@ -91,29 +144,29 @@ class BuildMapTests(unittest.TestCase):
         self.assertEqual(len(ropes), 1)
         r = ropes[0]
         self.assertAlmostEqual(r["mx"], 52.0)
-        # 视觉绳身 vs 清洗轨迹 vs 接地拓扑三分：本合成例无 jump，贴地。
-        self.assertAlmostEqual(r["visual_top_y"], 33.2, delta=0.15)
-        self.assertAlmostEqual(r["visual_bottom_y"], 39.2, delta=0.15)
-        self.assertEqual((r["y_top"], r["y_bottom"]), (r["visual_top_y"], r["visual_bottom_y"]))
-        self.assertEqual((r["x"], r["top_y"], r["bottom_y"]), (52.0, r["y_top"], r["y_bottom"]))
+        # 无视觉标注：可爬范围就是实际走过的稳定爬升 y，兼容别名指向同一范围；拓扑来自上下接地。
         self.assertGreaterEqual(r["climb_top_y"], 34.0)
         self.assertLessEqual(r["climb_bottom_y"], 39.5)
-        self.assertLess(r["climb_bottom_y"], r["attach_bottom_y"])       # 纯爬升帧不含底部接地等待帧
-        self.assertEqual((r["low_platform_id"], r["high_platform_id"]), ("p1", "p0"))   # 按 y 排序：p0上/p1下
+        self.assertEqual((r["y_top"], r["y_bottom"]), (r["climb_top_y"], r["climb_bottom_y"]))
+        self.assertEqual((r["x"], r["top_y"], r["bottom_y"]), (52.0, r["y_top"], r["y_bottom"]))
+        self.assertLess(r["climb_bottom_y"], r["attach_bottom_y"])       # 纯爬升帧不含接地等待帧
+        self.assertEqual((r["low_platform_id"], r["high_platform_id"]), ("p1", "p0"))
         self.assertEqual((r["attach_bottom_y"], r["attach_top_y"]), (40.0, 34.0))
-        self.assertEqual((r["needs_jump_grab"], r["launch_jump"], r["avg_yolo_w"]), (False, False, 18.0))
+        for gone in ("visual_top_y", "visual_bottom_y", "needs_jump_grab", "avg_yolo_w", "launch_jump"):
+            self.assertNotIn(gone, r)
         self.assertGreaterEqual(info["qualified_seeds"], 2)
         self.assertGreaterEqual(info["stable_episodes"], 2)
 
-    def test_rope_merge_close_x_keeps_max_coverage_and_avg_width(self):
-        runs = [bm.RopeRun(52.0, 30.0, 40.0, [18.0, 18.0], {1, 2}), bm.RopeRun(53.2, 28.0, 41.0, [22.0], {5}),
-                bm.RopeRun(70.0, 10.0, 25.0, [], {8})]
+    def test_rope_merge_close_x_keeps_max_coverage_without_visual_stats(self):
+        runs = [bm.RopeRun(52.0, 30.0, 40.0, {1, 2}, [(51.0, 40.0), (52.0, 29.0)]),
+                bm.RopeRun(53.2, 28.0, 41.0, {5}, [(53.0, 42.0)]),
+                bm.RopeRun(70.0, 10.0, 25.0, {8}, [])]
         merged = bm.merge_rope_runs(runs, bm.BuildConfig())
         self.assertEqual(len(merged), 2)
         self.assertAlmostEqual(merged[0]["mx"], 52.6)
         self.assertEqual((merged[0]["y_top"], merged[0]["y_bottom"]), (28.0, 41.0))
-        self.assertAlmostEqual(merged[0]["avg_yolo_w"], 19.3333, places=3)
-        self.assertIsNone(merged[1]["avg_yolo_w"])
+        self.assertEqual(merged[0]["anchors"], [(51.0, 40.0), (52.0, 29.0), (53.0, 42.0)])
+        self.assertTrue(all(not any(k.startswith("visual") or "yolo" in k or k == "widths" for k in m) for m in merged))
 
     def test_gentle_monotone_slope_is_fitted_as_ordered_polyline(self):
         dt = 0.04
@@ -236,15 +289,15 @@ class BuildMapTests(unittest.TestCase):
             recs.append(_rec(t, round((10 + 8 * t) * 2) / 2, 40.0, ("right",)))
             t += dt
         tb = t
-        cfg = bm.BuildConfig()
         for _ in range(26):
             u = min(1.0, (t - tb) / 1.0)
             my = round((40 - 8 * u) * 2) / 2
-            feet = 400.0 + cfg.yolo_feet_offset_px
-            # YOLO 框投影到世界约 31..38mm；爬升只到约32mm，拓扑接地在下方平台y40。
-            y1 = feet + (31.0 - my) * cfg.px_per_mm_y
-            y2 = feet + (38.0 - my) * cfg.px_per_mm_y
-            recs.append(_rec(t, 31.0, my, ("up",), ax=705.0, ropes=[{"cx": 706.0, "w": 16.0, "y1": y1, "y2": y2}]))
+            # 新采集只有位置/锚点/按键；爬升只写实际走过的世界轨迹，没有视觉框。
+            recs.append(_rec(t, 31.0, my, ("up",), ax=705.0))
+            t += dt
+        t_upper = t
+        for _ in range(80):                          # 爬到上层后离开绳并稳定走动：提供另一端平台锚点
+            recs.append(_rec(t, round((31.0 + 8 * (t - t_upper)) * 2) / 2, 32.0, ("right",), ax=705.0))
             t += dt
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -260,26 +313,35 @@ class BuildMapTests(unittest.TestCase):
             doc = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(doc["map_name"], "测试坡")
             self.assertEqual(doc["coord_space"], "minimap")
-            self.assertEqual(len(doc["platforms"]), 1)
+            self.assertEqual(len(doc["platforms"]), 2)
             self.assertEqual(len(doc["ropes"]), 1)
             rope = doc["ropes"][0]
-            self.assertEqual((rope["visual_top_y"], rope["visual_bottom_y"]), (31.0, 38.0))
-            self.assertEqual((rope["y_top"], rope["y_bottom"], rope["top_y"], rope["bottom_y"]), (31.0, 38.0, 31.0, 38.0))
+            self.assertEqual((rope["y_top"], rope["y_bottom"], rope["top_y"], rope["bottom_y"]),
+                             (rope["climb_top_y"], rope["climb_bottom_y"], rope["climb_top_y"], rope["climb_bottom_y"]))
             self.assertEqual(rope["attach_bottom_y"], 40.0)
-            self.assertGreater(rope["climb_top_y"], rope["visual_top_y"])
+            self.assertGreaterEqual(rope["climb_top_y"], 32.0)
             self.assertLess(rope["climb_bottom_y"], rope["attach_bottom_y"])
+            for gone in ("visual_top_y", "visual_bottom_y", "needs_jump_grab", "avg_yolo_w", "launch_jump"):
+                self.assertNotIn(gone, rope)
+            self.assertTrue(all("ropes" not in json.loads(line) for line in inp.read_text(encoding="utf-8").splitlines()))
             # 平台/绳子定稿后连通图已由 build_map 写入产物；Navigator 加载即得到权威图，不在 init 现场建。
             self.assertIn("connectivity", doc)
             self.assertEqual(doc["connectivity"]["version"], 1)
             self.assertIsInstance(doc["connectivity"]["edges"], list)
             self.assertEqual(doc["connectivity"]["params"]["jump_max_height_px"], 75.0)
-            # 直接交给 navigator.load_map：绳身用视觉范围，接地拓扑另行保留。
+            # 直接交给 navigator.load_map：可爬范围来自轨迹，接地拓扑仍显式保留。
             md = load_map(json_path)
             self.assertIsInstance(md.platforms[0], Platform)
             self.assertIsNotNone(md.connectivity)
-            self.assertEqual((md.platforms[0].x1, md.platforms[0].x2, md.platforms[0].y), (10.0, 35.5, 40.0))
+            lower = next(pf for pf in md.platforms if pf.y == 40.0)
+            upper = next(pf for pf in md.platforms if pf.y == 32.0)
+            self.assertEqual((lower.x1, lower.x2), (10.0, 35.5))
+            self.assertGreaterEqual(upper.x1, 30.0)
             rp = md.ropes[0]
-            self.assertEqual((rp.x, rp.top_y, rp.bottom_y, rp.attach_bottom_y), (31.0, 31.0, 38.0, 40.0))
+            self.assertEqual((rp.x, rp.top_y, rp.bottom_y, rp.attach_bottom_y),
+                             (31.0, rope["climb_top_y"], rope["climb_bottom_y"], 40.0))
+            kinds = {(e["from"], e["to"], e["kind"]) for e in doc["connectivity"]["edges"] if e["kind"].startswith("CLIMB")}
+            self.assertEqual(kinds, {(lower.id, upper.id, "CLIMB_UP"), (upper.id, lower.id, "CLIMB_DOWN")})
 
 
     def test_preview_shows_node_link_diagram_in_right_sidebar_not_on_map(self):
@@ -324,6 +386,11 @@ class BuildMapTests(unittest.TestCase):
             add(t, 29.5 + 4.0 * t, 157.2, ("right",))
             t += dt
         t += 3.0
+        tu = t
+        while t - tu < 1.60:                         # 下降前确实站在上层平台走动，提供高端锚点
+            add(t, 80.5 + 5.0 * (t - tu), 143.5, ("right",))
+            t += dt
+        t += 0.20
         tb = t
         drop = 8.0
         duration = drop / 6.0                        # 稳态下降约6mm/s（纯垂直，不是地面帧）
@@ -331,7 +398,7 @@ class BuildMapTests(unittest.TestCase):
             u = (t - tb) / duration
             add(t, 80.5, 143.5 + drop * u, ("down",))
             t += dt
-        t += 3.0
+        t += 0.20                                    # 落地后短停即继续走，仍满足锚点连续性
         tr = t
         while t - tr < 2.40:                         # 底部右端稳定走动 2.4s
             u = (t - tr) / 2.40
@@ -353,6 +420,8 @@ class BuildMapTests(unittest.TestCase):
         self.assertLessEqual(ropes[0]["climb_top_y"], 145.0)
         self.assertGreater(ropes[0]["climb_bottom_y"], 150.5)
         self.assertLessEqual(ropes[0]["climb_bottom_y"], 152.0)
+        self.assertEqual((ropes[0]["attach_top_y"], ropes[0]["attach_bottom_y"]), (143.5, 157.2))
+        self.assertNotEqual(ropes[0]["low_platform_id"], ropes[0]["high_platform_id"])
 
     def test_no_args_batch_builds_every_jsonl_in_recordings_dir_and_skips_subdirs(self):
         with tempfile.TemporaryDirectory() as td:

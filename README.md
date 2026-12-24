@@ -6,7 +6,7 @@
 
 ## 特性
 
-- **单模型视觉感知**：`models/mc_vision_v2.onnx`（输入 640，`monster` / `rope` 两类），`onnxruntime-directml` 推理，`dxcam` 抓屏、`mss` 兜底。
+- **单模型视觉感知**：`models/mc_vision_v2.onnx`（输入 640；新版仅 `monster`，旧模型的 `rope` 输出也会被忽略），`onnxruntime-directml` 推理，`dxcam` 抓屏、`mss` 兜底。攀爬与地图采集只依据地图 JSON 和玩家轨迹。
 - **角色与全局定位**：名字牌模板锚点（整块相关匹配，底部被遮挡时用可见顶部行模糊匹配）+ 小地图黄点全局坐标（逐帧动态定位小地图内框）。
 - **三状态闭环决策**：同层压制战斗、平台巡逻、跨层 `JUMP_UP` / `DROP_DOWN` / `CLIMB_UP` / `CLIMB_DOWN`；同层最近优先并带切换防抖，异层最近可达优先。
 - **技能射程自学习**：主动向外试探、命中/未命中归因（只认血条新出现或同条填充确实减少）、`data/learned_attack_ranges.json` 持久化。
@@ -80,13 +80,13 @@ python -m venv .venv
 │   └── recordings/
 │       └── 魔法密林北郊.jsonl      # record_map 原始录制（约 5000 帧数值轨迹）
 ├── models/
-│   └── mc_vision_v2.onnx          # 唯一视觉模型（monster / rope）
+│   └── mc_vision_v2.onnx          # 唯一视觉模型（新版仅 monster）
 ├── scripts/
 │   ├── main.py                    # 自动打怪总控（UAC、真实键盘、日志）
 │   ├── debug.py                   # 只读叠加预览；--snapshot 定时存带框合成图到 tmp/
 │   ├── verify_keyboard_executor.py# 真实键盘执行器单次 D 冒烟
 │   ├── record_map.py / build_map.py  # 地图录制 / 离线地图推断
-│   ├── vision_core.py             # ONNX 推理、NMS、Detection
+│   ├── vision.py             # ONNX 推理、NMS、Detection
 │   ├── screen_capture.py          # dxcam 优先、mss 兜底的客户区抓屏
 │   ├── progressive_anchor.py      # 名字牌渐进扩搜锚点
 │   ├── nameplate_matcher.py       # 名字牌模板/遮挡模糊匹配

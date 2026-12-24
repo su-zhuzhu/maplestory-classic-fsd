@@ -80,9 +80,7 @@ class NavigationExecutor:
         self._align_ref_t: float | None = None
         self._align_settling = False
         self._align_release_at: float | None = None
-        self._align_no_visual_since: float | None = None
-        self._align_tol: float | None = None
-        self._align_width: float | None = None
+        self._align_wait_since: float | None = None
         self._align_pause_until: float | None = None
         self._grab_failures = 0
         self._grab_started_at: float | None = None
@@ -256,9 +254,7 @@ class NavigationExecutor:
         self._align_ref_t = None
         self._align_settling = False
         self._align_release_at = None
-        self._align_no_visual_since = None
-        self._align_tol = None
-        self._align_width = None
+        self._align_wait_since = None
         self._align_pause_until = None
 
     # ================================================================== 平台绑定 / 观测换算
@@ -823,28 +819,13 @@ class NavigationExecutor:
         outcome = self._resolve_landing(target, world, now, DROP_DOWN, "drop_landed_off_target")
         return (None, False) if outcome is None else outcome
 
-    # ================================================================== 绳对齐（CLIMB_UP / CLIMB_DOWN 共用）
-    def _match_visible_rope(self, obs: Observation, anchor: tuple[float, float], world: WorldPos | None):
-        rope = self._rope
-        if rope is None or world is None:
+    # ================================================================== 绳对齐（CLIMB_UP / CLIMB_DOWN 共用，只用地图绳）
+    @staticmethod
+    def _fresh_map_world(world: WorldPos | None) -> WorldPos | None:
+        """只有本帧小地图黄点直接定位才可对准；hold/屏幕估算不是地图位置。"""
+        if world is None or str(world.source) != "minimap_yellow_dot":
             return None
-        expected_x = float(anchor[0]) + (rope.x - float(world.x)) * float(self.cfg.px_per_mm_x)
-        best, best_key = None, None
-        for det in obs.ropes or ():
-            try:
-                x1, y1, x2, y2 = float(det.x1), float(det.y1), float(det.x2), float(det.y2)
-            except (AttributeError, TypeError, ValueError):
-                continue
-            if not all(math.isfinite(v) for v in (x1, y1, x2, y2)) or x2 <= x1 + _EPS or y2 <= y1 + _EPS:
-                continue
-            cx, width = (x1 + x2) / 2.0, x2 - x1
-            key = (abs(cx - expected_x), abs(width), cx)
-            if best_key is None or key < best_key:
-                best_key, best = key, (cx, width)
-        return best
-
-    def _rope_tolerance(self, width: float) -> float:
-        return max(float(self.cfg.rope_tol_min_px), float(width) * float(self.cfg.rope_tol_width_ratio))
+        return world
 
     def _issue_align_hold(self, direction: str, ax: float, now: float) -> NavCommand:
         cmd = self._make_command("CLIMB_ALIGN", self._dir_timeline(direction, "rope_align_hold"))
@@ -854,7 +835,7 @@ class NavigationExecutor:
         self._align_ref_t = float(now)
         self._align_settling = False
         self._align_release_at = None
-        self._align_no_visual_since = None
+        self._align_wait_since = None
         self._align_pause_until = None
         self._ax_hist = [(float(now), float(ax))]
         self.facing = direction
@@ -869,23 +850,35 @@ class NavigationExecutor:
         self._align_ref_t = None
         return True
 
-    def _fail_climb_align(self, now: float, reason: str, *, error: float | None = None, tol: float | None = None,
-                          x: float | None = None) -> tuple[None, bool]:
+    def _pause_align_for_world(self, now: float) -> bool:
+        """地图位置不可信时立即停药；返回是否确实释放了方向键。"""
+        released = self._align_hold is not None
+        self._align_hold = None
+        self._align_seen_active = False
+        self._align_ref_x = None
+        self._align_ref_t = None
+        self._align_settling = False
+        self._align_release_at = None
+        if self._align_wait_since is None:
+            self._align_wait_since = float(now)
+        return released
+
+    def _fail_climb_align(self, now: float, reason: str, *, error_mm: float | None = None,
+                          tol_mm: float | None = None, x: float | None = None) -> tuple[None, bool]:
         rope = self._rope
         assert rope is not None
         self.planner.cool_rope(rope.id, now)
-        gap_txt = "?" if error is None else f"{error:+.1f}px"
-        tol_txt = "?" if tol is None else f"±{tol:.1f}px"
+        gap_txt = "?" if error_mm is None else f"{error_mm:+.2f}mm"
+        tol_txt = "?" if tol_mm is None else f"±{tol_mm:.2f}mm"
         x_txt = "?" if x is None else f"{x:.1f}"
         prefix = f"CLIMB_ALIGN_FAILED rope={rope.id} reason={reason} gap={gap_txt} tol={tol_txt} x={x_txt}"
-        hard = ""
-        if error is not None and tol is not None and abs(error) > tol * float(self.cfg.rope_tol_hard_factor) + _EPS:
-            hard = f" > tol*{float(self.cfg.rope_tol_hard_factor):g}"
         if reason == "misaligned_stop":
-            self._emit(f"{prefix}{hard} -> 未对齐严禁 Up+Jump，放弃并冷却")
+            self._emit(f"{prefix} -> 停稳后超出地图对准带，严禁 Up+Jump，放弃并冷却")
         elif reason == "align_blocked":
             ref_txt = "" if self._align_ref_x is None else f" ref_x={float(self._align_ref_x):.1f}"
             self._emit(f"{prefix}{ref_txt} 连续{float(self.cfg.rope_stuck_sec):g}s水平位移<{float(self.cfg.rope_stuck_min_move_px):g}px -> 不硬顶，放弃并冷却")
+        elif reason == "world_position_unavailable":
+            self._emit(f"{prefix} 连续{float(self.cfg.rope_align_position_timeout_sec):g}s无新鲜小地图位置 -> 不盲走不盲抓，放弃并冷却")
         else:
             self._emit(f"{prefix} -> 放弃并冷却绳")
         self._mark_transition_invalidated()
@@ -894,10 +887,22 @@ class NavigationExecutor:
         return None, True
 
     def _update_rope_align(self, obs: Observation, anchor: tuple[float, float], world: WorldPos | None, now: float) -> tuple[NavCommand | None, bool]:
+        """用地图 rope.x 与小地图世界 x 的横向差对准；视觉绳框不参与。"""
         rope = self._rope
         assert rope is not None
         cfg = self.cfg
         ax = float(anchor[0])
+        px_per_mm = float(cfg.px_per_mm_x)
+        tol_mm = float(cfg.rope_align_tol_mm)
+        pos = self._fresh_map_world(world)
+        if pos is None:
+            released = self._pause_align_for_world(now)
+            wait_since = float(self._align_wait_since if self._align_wait_since is not None else now)
+            if now - wait_since + _EPS >= float(cfg.rope_align_position_timeout_sec):
+                return self._fail_climb_align(now, "world_position_unavailable", x=ax)
+            return None, released
+        self._align_wait_since = None
+        error_mm = float(rope.x) - float(pos.x)
         # A. 正按着方向键接近
         if self._align_hold is not None:
             token, direction = self._align_hold
@@ -910,31 +915,13 @@ class NavigationExecutor:
                     if abs(ax - self._align_ref_x) >= float(cfg.rope_stuck_min_move_px) - _EPS:
                         self._align_ref_x, self._align_ref_t = ax, now
                     elif now - self._align_ref_t + _EPS >= float(cfg.rope_stuck_sec):
-                        # 补齐阻塞时的诊断：优先用当前帧 YOLO 细坐标算 gap/tol；细坐标不可用时：
-                        # gap 用绳世界 x 投影到屏幕的粗偏差，tol 用上次已见绳宽算出的缓存值，否则取配置最小容差下界。
-                        diag_fine = self._match_visible_rope(obs, anchor, world)
-                        if diag_fine is not None:
-                            diag_gap: float | None = float(diag_fine[0]) - ax
-                            diag_tol: float | None = self._rope_tolerance(float(diag_fine[1]))
-                        else:
-                            diag_tol = self._align_tol if self._align_tol is not None else float(cfg.rope_tol_min_px)
-                            diag_gap = ((float(rope.x) - float(world.x)) * float(cfg.px_per_mm_x)) if world is not None else None
-                        return self._fail_climb_align(now, "align_blocked", error=diag_gap, tol=diag_tol, x=ax)
-            fine = self._match_visible_rope(obs, anchor, world)
-            if fine is not None:
-                self._align_tol = self._rope_tolerance(fine[1])
-                self._align_width = fine[1]
-                error = fine[0] - ax
-                sign = 1.0 if direction == DIR_RIGHT else -1.0
-                e_along = sign * error
-                v_along = max(0.0, sign * self._velocity_x())
-                coast = v_along * float(cfg.rope_coast_lead_sec)
-                if e_along - coast <= float(self._align_tol) + _EPS:
-                    return None, self._release_align_hold(now)
-            elif world is not None:
-                coarse_dist_px = abs(rope.x - float(world.x)) * float(cfg.px_per_mm_x)
-                if coarse_dist_px <= float(cfg.rope_coarse_run_px) + _EPS:
-                    return None, self._release_align_hold(now)
+                        return self._fail_climb_align(now, "align_blocked", error_mm=error_mm, tol_mm=tol_mm, x=ax)
+            sign = 1.0 if direction == DIR_RIGHT else -1.0
+            e_along_mm = sign * error_mm
+            v_along_px = max(0.0, sign * self._velocity_x())
+            coast_mm = v_along_px * float(cfg.rope_coast_lead_sec) / px_per_mm
+            if e_along_mm - coast_mm <= tol_mm + _EPS:
+                return None, self._release_align_hold(now)
             return None, False
         # B. 已松键：等惯性停稳
         settled_now = False
@@ -948,34 +935,17 @@ class NavigationExecutor:
             self._align_settling = False
             self._align_release_at = None
             settled_now = True
-        # C. 静止：用 YOLO 细坐标做最终判定
-        fine = self._match_visible_rope(obs, anchor, world)
-        if fine is None:
-            if world is None:
-                return None, False
-            coarse_dist_px = abs(rope.x - float(world.x)) * float(cfg.px_per_mm_x)
-            if coarse_dist_px > float(cfg.rope_coarse_run_px) + _EPS:
-                self._align_no_visual_since = None
-                return self._issue_align_hold(DIR_RIGHT if rope.x > float(world.x) else DIR_LEFT, ax, now), False
-            if self._align_no_visual_since is None:
-                self._align_no_visual_since = now
-            if now - self._align_no_visual_since + _EPS >= float(cfg.rope_visual_timeout_sec):
-                return self._fail_climb_align(now, "rope_not_visible", x=ax)
-            return None, False
-        self._align_no_visual_since = None
-        center_x, width = fine
-        tol = self._rope_tolerance(width)
-        self._align_tol, self._align_width = tol, width
-        error = center_x - ax
-        hard_tol = tol * float(cfg.rope_tol_hard_factor)
-        if abs(error) <= hard_tol + _EPS:
+        # C. 静止：地图目标带内才进入起抓短停；超硬容差直接失败
+        if abs(error_mm) <= tol_mm + _EPS:
             self._align_pause_until = now + float(cfg.rope_release_pause_sec)
             self.phase = "ALIGN_PAUSE"
-            self._emit(f"ROPE_ALIGNED rope={rope.id} gap={error:+.1f}px<=hard±{hard_tol:.1f}px -> 短停消惯性")
+            self._emit(f"ROPE_ALIGNED rope={rope.id} gap={error_mm:+.2f}mm<=±{tol_mm:.2f}mm -> 地图对准，短停消惯性")
             return None, False
+        hard_mm = float(cfg.rope_align_hard_tol_mm)
         if settled_now:
-            return self._fail_climb_align(now, "misaligned_stop", error=error, tol=tol, x=ax)
-        return self._issue_align_hold(DIR_RIGHT if error > 0 else DIR_LEFT, ax, now), False
+            if abs(error_mm) > hard_mm + _EPS:
+                return self._fail_climb_align(now, "misaligned_stop", error_mm=error_mm, tol_mm=tol_mm, x=ax)
+        return self._issue_align_hold(DIR_RIGHT if error_mm > 0.0 else DIR_LEFT, ax, now), False
 
     # ================================================================== CLIMB_UP
     def _update_climb_up(self, obs: Observation, anchor: tuple[float, float], world: WorldPos | None, now: float) -> tuple[NavCommand | None, bool]:

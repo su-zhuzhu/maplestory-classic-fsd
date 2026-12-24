@@ -93,8 +93,9 @@ class Platform:
 
 @dataclass(frozen=True)
 class Rope:
-    """地图里的绳子（世界坐标，竖直）。x 为绳心；top_y/bottom_y 是视觉绳身上下端；
-    拓扑锚点 attach_top_y/attach_bottom_y 与 low/high_platform_id 可显式给出悬空绳所连的真实平台。"""
+    """地图里的绳子（世界坐标，竖直）。x 是稳定爬行轨迹的绳心；top_y/bottom_y 是地图记录的可爬 y 范围
+    （新地图取自实际走过的轨迹，旧地图可能来自历史视觉数据）。拓扑锚点 attach_top_y/attach_bottom_y 与
+    low/high_platform_id 显式给出所连的真实上下平台；执行层只读地图，不再接收视觉绳框。"""
     id: str
     x: float
     top_y: float

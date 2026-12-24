@@ -2,7 +2,7 @@
 """scripts/debug.py —— 人工审核只读预览 + 被动地图录制（不发键/不写学习网格）。
 
 只读复用生产感知与新的无 ID Utility 决策：
-  * 抓帧 -> v2 ONNX(monster/rope) -> 名字牌锚点/小地图黄点 -> 当前帧无 ID 怪框 -> Navigator.update 只读预演；
+  * 抓帧 -> ONNX(仅 monster) -> 名字牌锚点/小地图黄点 -> 当前帧无 ID 怪框 -> Navigator.update 只读预演；
   * 透明叠加层只画：supervision 圆角怪物框（框上方标出该怪在最近预览拍单列表里的 Utility 分数与检测置信度，
     格式 `906.5 · 0.93`，即“分数 · 置信度”）、绳细黄框、玩家粉色锚点框、
     检测到的原始血条框（洋红，无 track_id/HIT 标签）、当前预览决策的行动提示，以及画面内可见平台在可见部分水平中点处的
@@ -40,8 +40,8 @@ import config as cfg  # noqa: E402
 from screen_capture import ScreenCapturer  # noqa: E402
 from transparent_overlay import TransparentOverlay  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor as PlayerPixelAnchor  # noqa: E402
-from vision_core import (  # noqa: E402,F401
-    MODEL_PATH, INFER_ROI, MONSTER_CONF_THRESHOLD, ROPE_CONF_THRESHOLD,
+from vision import (  # noqa: E402,F401
+    MODEL_PATH, INFER_ROI, MONSTER_CONF_THRESHOLD,
     NMS_IOU_THRESHOLD, MAX_DETECTIONS, Detection, YoloOnnxModel,
 )
 from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
@@ -56,7 +56,7 @@ from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
 from logger import enable_console_ansi, get_logger  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
 from elevation import relaunch_elevated  # noqa: E402
-from record_map import KeyState, MapRecordingWriter, ropes_from_detections  # noqa: E402
+from record_map import KeyState, MapRecordingWriter  # noqa: E402
 
 SNAPSHOT_DIR = ROOT_DIR / "tmp"
 SNAPSHOT_INTERVAL_SEC = 5.0
@@ -71,7 +71,7 @@ from debug_overlay import (  # noqa: E402,F401
     _clip_segment_to_rect, _clamp_box, _draw_platform_labels, _format_platform_label, _make_text_panel,
     _match_target_detection, _monster_score_map, _paste_opaque_panel, _put_label, _visible_platform_centers,
     _world_to_screen, compose_snapshot, project_route, render_overlay_layer, save_snapshot_png,
-    ROPE_BOX_THICKNESS, PLAYER_BOX_WIDTH, PLAYER_BOX_HEIGHT, PLAYER_BOX_THICKNESS, ROPE_COLOR, BAR_COLOR,
+    PLAYER_BOX_WIDTH, PLAYER_BOX_HEIGHT, PLAYER_BOX_THICKNESS, BAR_COLOR,
     PLAYER_COLOR, TEXT_COLOR, SCORE_MATCH_TOL_PX, MONSTER_BOX_COLOR, ATTACK_HINT_COLOR, MONSTER_BGR,
     ATTACK_HINT_BGR, MONSTER_BOX_THICKNESS, ATTACK_HINT_THICKNESS, MONSTER_BOX_ANNOTATOR,
     ATTACK_BOX_ANNOTATOR, MONSTER_LABEL_ANNOTATOR, ROUTE_WALK_COLOR, ROUTE_JUMP_COLOR, ROUTE_DROP_COLOR,
@@ -108,15 +108,15 @@ def _pause_on_exit() -> None:
 def _run_debug(args: argparse.Namespace) -> int:
     rx, ry, rw, rh = INFER_ROI
     log.info("只读 Utility 预演 + 被动地图录制（不发送任何按键/鼠标、不写命中率网格）")
-    log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；只画无 ID 框：怪物红/绳黄/玩家粉/原始血条洋红；决策只打印终端")
+    log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；只画无 ID 框：怪物红/玩家粉/原始血条洋红；绳只画地图数据；决策只打印终端")
     if not MODEL_PATH.is_file():
         log.error(f"启动失败：找不到合并视觉模型：{MODEL_PATH}")
         return 1
     try:
         model = YoloOnnxModel(
             MODEL_PATH, display_name="mc_vision_v2",
-            conf_thresholds={"monster": MONSTER_CONF_THRESHOLD, "rope": ROPE_CONF_THRESHOLD},
-            max_detections={"monster": MAX_DETECTIONS["monster"], "rope": MAX_DETECTIONS["rope"]},
+            conf_thresholds={"monster": MONSTER_CONF_THRESHOLD},
+            max_detections={"monster": MAX_DETECTIONS["monster"]},
             nms_iou=NMS_IOU_THRESHOLD,
         )
     except Exception as exc:
@@ -251,11 +251,10 @@ def _run_debug(args: argparse.Namespace) -> int:
                 held_now = record_keys.snapshot() if record_keys is not None else []
                 world_pos = world_provider.get_world_pos(frame, now, anchor=player_center, held_keys=held_now)
                 monster_dets = [d for d in detections if d.cls_name == "monster"]
-                rope_dets = [d for d in detections if d.cls_name == "rope"]
                 # 只读预览：只做平台同步与降频 Utility 打分；不调用有状态执行器 step，不推进/锁存任何宏动作。
                 nav_step = navigator.preview_update(Observation(
                     now=now, anchor=player_center, world=world_pos,
-                    monsters=tuple(monster_dets) if player_center is not None else (), ropes=rope_dets,
+                    monsters=tuple(monster_dets) if player_center is not None else (),
                     active_token=None, viewport_width=float(region["width"]),
                 ))
                 txt = _format_decision(nav_step, navigator)
@@ -273,7 +272,7 @@ def _run_debug(args: argparse.Namespace) -> int:
                     try:
                         raw_dot = (float(world_pos.x), float(world_pos.y)) if world_pos is not None and world_pos.source == "minimap_yellow_dot" else None
                         recorder.write(elapsed=max(0.0, now - record_t0), dot=raw_dot, anchor_xy=player_center,
-                                       keys=held_now, ropes=ropes_from_detections(detections))
+                                       keys=held_now)
                     except Exception as exc:
                         failed = recorder.path
                         try:
@@ -385,7 +384,7 @@ def _run_debug(args: argparse.Namespace) -> int:
                     log.warning(f"snapshot 保存失败：{type(exc).__name__}: {exc}")
             frames += 1
             if now - window_t >= 1.0:
-                counts = {"monster": 0, "rope": 0}
+                counts = {"monster": 0}
                 for det in detections:
                     counts[det.cls_name] = counts.get(det.cls_name, 0) + 1
                 rec_txt = "off"
@@ -394,7 +393,7 @@ def _run_debug(args: argparse.Namespace) -> int:
                 elif record_enabled and not record_stopped:
                     rec_txt = "waiting-map-name"
                 route_txt = route_label or "ROUTE -"
-                log.info(f"{frames / max(1e-6, now - window_t):4.1f} FPS | monster {counts['monster']} 个 | rope {counts['rope']} 个 | "
+                log.info(f"{frames / max(1e-6, now - window_t):4.1f} FPS | monster {counts['monster']} 个 | "
                          f"{_format_decision(nav_step, navigator) if nav_step is not None else 'DECISION -'} | {route_txt} | bars={len(bars)} | record={rec_txt} (preview only, no keys sent)")
                 frames = 0
                 window_t = now

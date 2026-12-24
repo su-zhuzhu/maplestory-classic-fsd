@@ -21,7 +21,7 @@ from navigator import (  # noqa: E402
 )
 from debug_overlay import LiveOverlayPresenter  # noqa: E402
 import debug_overlay as renderer  # noqa: E402
-from vision_core import Detection  # noqa: E402
+from vision import Detection  # noqa: E402
 
 
 def cfg(**kw):

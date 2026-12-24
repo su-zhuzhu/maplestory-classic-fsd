@@ -79,20 +79,19 @@ class NavigatorConfig:
     drop_release_pause_sec: float = 0.06
     drop_total_sec: float = 0.38
     drop_pre_sec: float = 0.06
-    rope_coarse_run_px: float = 80.0
     rope_stuck_sec: float = 0.30
     rope_stuck_min_move_px: float = 2.0
     rope_release_pause_sec: float = 0.08
-    rope_tol_min_px: float = 8.0
-    rope_tol_width_ratio: float = 0.35
-    rope_tol_hard_factor: float = 1.2
+    # 地图对准：只用小地图世界位置；容差单位 mm（rope_align_tol_mm*px_per_mm_x≈8px）
+    rope_align_tol_mm: float = 0.50            # 松键/最终对准的目标带宽
+    rope_align_hard_tol_mm: float = 0.62       # 停稳后落在此带内但超出目标带可再修正，更远直接失败
+    rope_align_position_timeout_sec: float = 0.80  # 无新鲜小地图位置的最长等待；期间不按键
     rope_coast_lead_sec: float = 0.10
     rope_velocity_window_sec: float = 0.20
     rope_velocity_min_span_sec: float = 0.04
     rope_stop_window_sec: float = 0.06
     rope_stop_disp_px: float = 1.0
     rope_settle_timeout_sec: float = 0.45
-    rope_visual_timeout_sec: float = 0.80
     rope_cooldown_min_sec: float = 10.0
     rope_cooldown_max_sec: float = 15.0
     rope_grab_retries: int = 1
@@ -127,11 +126,11 @@ class NavigatorConfig:
             "explore_unvisited_bonus_px", "explore_revisit_penalty_px", "jump_cost_px", "drop_cost_px",
             "climb_up_cost_px", "climb_down_cost_px", "failed_transition_cooldown_sec", "hold_max_sec",
             "jump_reverse_pause_sec", "land_stable_tol_px", "land_stable_sec", "land_min_air_sec",
-            "landing_unknown_timeout_sec", "ground_macro_stall_timeout_sec", "ground_macro_stall_min_progress_mm", "drop_point_tol_mm", "drop_rope_clearance_mm", "drop_release_pause_sec", "drop_total_sec", "drop_pre_sec", "rope_coarse_run_px",
-            "rope_stuck_sec", "rope_stuck_min_move_px", "rope_release_pause_sec", "rope_tol_min_px",
-            "rope_tol_width_ratio", "rope_tol_hard_factor", "rope_coast_lead_sec", "rope_velocity_window_sec",
+            "landing_unknown_timeout_sec", "ground_macro_stall_timeout_sec", "ground_macro_stall_min_progress_mm", "drop_point_tol_mm", "drop_rope_clearance_mm", "drop_release_pause_sec", "drop_total_sec", "drop_pre_sec",
+            "rope_stuck_sec", "rope_stuck_min_move_px", "rope_release_pause_sec", "rope_align_tol_mm",
+            "rope_align_hard_tol_mm", "rope_align_position_timeout_sec", "rope_coast_lead_sec", "rope_velocity_window_sec",
             "rope_velocity_min_span_sec", "rope_stop_window_sec", "rope_stop_disp_px", "rope_settle_timeout_sec",
-            "rope_visual_timeout_sec", "rope_cooldown_min_sec", "rope_cooldown_max_sec", "rope_grab_leave_px",
+            "rope_cooldown_min_sec", "rope_cooldown_max_sec", "rope_grab_leave_px",
             "rope_grab_fallback_tol_px", "rope_grab_near_tol_px", "rope_grab_still_fail_sec",
             "rope_top_min_elapsed_sec", "rope_top_no_improve_sec", "rope_top_min_rise_px",
             "rope_top_progress_eps_px", "climb_down_leave_px", "climb_down_slide_min_sec",
@@ -155,5 +154,9 @@ class NavigatorConfig:
             raise ValueError("rope_grab_retries 必须 >=0 的整数")
         if float(self.rope_cooldown_max_sec) < float(self.rope_cooldown_min_sec) or float(self.rope_cooldown_min_sec) <= 0.0:
             raise ValueError("rope_cooldown 范围无效")
+        if float(self.rope_align_hard_tol_mm) < float(self.rope_align_tol_mm):
+            raise ValueError("rope_align_hard_tol_mm 必须 >= rope_align_tol_mm")
+        if float(self.rope_align_position_timeout_sec) <= 0.0:
+            raise ValueError("rope_align_position_timeout_sec 必须 >0")
         if float(self.climb_down_slide_max_sec) < float(self.climb_down_slide_min_sec):
             raise ValueError("climb_down_slide 范围无效")

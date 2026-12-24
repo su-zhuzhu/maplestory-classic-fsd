@@ -180,7 +180,7 @@ class DebugActionHintTests(unittest.TestCase):
 
     def test_real_preview_decision_attack_and_seek_both_resolve_to_the_visible_target(self):
         from hit_rate_grid import HitRateConfig, HitRateGrid
-        from vision_core import Detection
+        from vision import Detection
         import random
         g = HitRateGrid(HitRateConfig(persist_path=None), load=False)
         g.record(60.0, 0.0, hit=True)
@@ -209,7 +209,7 @@ class DebugActionHintTests(unittest.TestCase):
         import debug
         import supervision as sv
         from unittest import mock
-        from vision_core import Detection
+        from vision import Detection
         # 之前攻击距离框相关入口/常量已彻底移除。
         for name in ("_attack_range_rects", "_draw_attack_range", "ATTACK_RANGE_COLOR", "UNKNOWN_RANGE_COLOR"):
             self.assertFalse(hasattr(debug, name), name)
@@ -300,7 +300,7 @@ class DebugPatrolRouteTests(unittest.TestCase):
 class DebugMonsterScoreLabelTests(unittest.TestCase):
     def test_scores_match_each_current_thin_red_box_by_projected_foot_without_track_id(self):
         import debug
-        from vision_core import Detection
+        from vision import Detection
         c = NavigatorConfig(px_per_mm_x=1.0, px_per_mm_y=1.0, feet_offset_y_px=0.0)
         anchor = (500.0, 400.0)
         world = WorldPos(100.0, 100.0)      # 屏幕脚底(sx,sy) -> 世界 = world + ((sx,sy)-anchor)
@@ -332,7 +332,7 @@ class DebugMonsterScoreLabelTests(unittest.TestCase):
         import debug
         import supervision as sv
         from unittest import mock
-        from vision_core import Detection
+        from vision import Detection
         dets = [Detection("monster", 0.91, 40.0, 60.0, 140.0, 160.0),    # idx0 有 score
                 Detection("monster", 0.68, 240.0, 60.0, 340.0, 160.0),  # idx1 无 score（例如新出现）
                 Detection("rope", 0.8, 400.0, 40.0, 420.0, 180.0)]
@@ -359,8 +359,8 @@ class DebugMonsterScoreLabelTests(unittest.TestCase):
         self.assertGreater(int(coral[70:175, 225:355].sum()), 400, "idx1 圆角框")
         self.assertGreater(int(coral[30:58, 30:160].sum()), 100, "idx0 数字标签底")
         self.assertEqual(int(coral[30:58, 220:380].sum()), 0, "无 score 的 idx1 不显示标签")
-        # 绳仍为手绘黄色细框，不参与怪物美化。
-        self.assertGreater(int(((layer[:, :, 0] == 0) & (layer[:, :, 1] == 255) & (layer[:, :, 2] == 255) & (layer[:, :, 3] == 255)).sum()), 100)
+        # 模型 rope 已退役：即使调用方塞入残留 rope 框也不画；黄色旧绳框像素必须为 0。
+        self.assertEqual(int(((layer[:, :, 0] == 0) & (layer[:, :, 1] == 255) & (layer[:, :, 2] == 255) & (layer[:, :, 3] == 255)).sum()), 0)
         self.assertEqual(set(int(v) for v in np.unique(layer[:, :, 3])), {0, 255})
 
 

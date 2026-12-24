@@ -23,7 +23,7 @@ for _p in (ROOT, SCRIPTS):
         sys.path.insert(0, str(_p))
 
 import main  # noqa: E402
-import vision_core as vc  # noqa: E402
+import vision as vc  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
 from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from navigator import WorldPos  # noqa: E402

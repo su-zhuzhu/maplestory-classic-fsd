@@ -21,19 +21,17 @@ from navigator import (
     INTENT_ATTACK, INTENT_MOVE, INTENT_PATROL, INTENT_TRANSITION, Navigator, NavigatorConfig, RoutePreview,
     ScoreItem, build_patrol_route_preview, build_route_preview, chosen_monster_item, chosen_patrol_item,
 )
-from vision_core import Detection
+from vision import Detection
 
 
 FONT_FACE = cv2.FONT_HERSHEY_SIMPLEX
 TEXT_OUTLINE_BGRA = (0, 0, 0, 235)
 
 
-ROPE_BOX_THICKNESS = int(cfg.DRAW_BOX_THICKNESS)
 PLAYER_BOX_WIDTH = 60
 PLAYER_BOX_HEIGHT = 96
 PLAYER_BOX_THICKNESS = int(cfg.DRAW_BOX_THICKNESS)
 
-ROPE_COLOR = (0, 255, 255, 255)        # 纯黄
 BAR_COLOR = (255, 0, 255, 235)         # 洋红：仅表示原始血条像素框
 PLAYER_COLOR = (180, 105, 255, 255)    # 亮粉
 TEXT_COLOR = (255, 255, 255, 255)
@@ -363,13 +361,8 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
                 break
         if sp is not None:
             _put_label(layer, route_label, int(sp[0]) + 8, int(sp[1]) - 12, ROUTE_WALK_COLOR)
-    # 1) 绳索仍由 OpenCV 手绘；怪物框/标签交给 supervision（当前帧原生框 -> sv.Detections，无 tracker/ID）。
-    for det in detections or ():
-        if str(getattr(det, "cls_name", "")) != "rope":
-            continue
-        x1, y1, x2, y2 = _clamp_box(det.x1, det.y1, det.x2, det.y2, width, height)
-        if x2 > x1 and y2 > y1:
-            cv2.rectangle(layer, (x1, y1), (x2, y2), ROPE_COLOR, ROPE_BOX_THICKNESS, cv2.LINE_8)
+    # 1) 模型只提供怪物框；怪物框/标签交给 supervision（当前帧原生框 -> sv.Detections，无 tracker/ID）。
+    #    绳只来自地图数据，由路线/决策层绘制，不在模型检测结果里画。
     # orig_indices 保存“有效怪物行 -> 原始 detections 下标”的映射，分数/ATTACK 目标仍按原始检测下标关联。
     orig_indices: list[int] = []
     monster_rows: list[tuple[float, float, float, float]] = []

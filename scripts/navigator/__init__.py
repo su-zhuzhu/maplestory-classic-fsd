@@ -3,7 +3,7 @@
 
 对外接口：
     Navigator(map_data, grid=HitRateGrid(...), config=NavigatorConfig(...)) -> update(Observation) -> NavStep
-    Observation(now, anchor, world, monsters=当前帧检测框, ropes=当前帧绳框, active_token, viewport_width)
+    Observation(now, anchor, world, monsters=当前帧检测框, active_token, viewport_width)；攀爬绳只来自地图 JSON
     NavStep.decision  : Decision(intent, target_platform_id, direction?, score, scores...)
     NavStep.command   : NavCommand(KeyTimeline)；NavStep.fight : FightIntent（仅 ATTACK）
     Decide 层降频（decision_period_sec）+ 滞回；执行层仍是每帧闭环。

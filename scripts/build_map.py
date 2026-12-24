@@ -17,9 +17,10 @@
   4. map.json 每个平台含 id, x1, x2, y_min, y_max, is_slope, points（另保留兼容字段 y：平地高度 /
      斜坡中点插值高度）。navigator.load_map 读 points 到 Platform，Platform.y_at(x) 提供线性插值。
 
-绳子分离三套 y：attach_top_y/attach_bottom_y + low/high_platform_id 是拓扑连通锚点；
-climb_top_y/climb_bottom_y 是剔除起跳/惯性后的持续爬升轨迹；visual_top_y/visual_bottom_y 是爬升帧 YOLO 框投影中位数。
-兼容别名 x/top_y/bottom_y 与 y_top/y_bottom 指向视觉绳身；needs_jump_grab 标记 up+jump 抓悬空绳。
+绳子完全来自玩家自身轨迹，不读取任何视觉标注：按 up/down 且小地图 y 稳定爬升/下降发现爬绳段，
+x 取这段世界 x 的中位数，可爬范围取实际经过的 y；只有爬前、爬后都稳定吸附到不同平台的轨迹才输出为
+可通行绳，带显式 attach_top_y/attach_bottom_y + low/high_platform_id。兼容别名 x/top_y/bottom_y 与
+y_top/y_bottom/climb_* 都指向这段已走过的可爬范围，不再声称是整根绳的视觉端点。旧录制多余的键直接忽略。
 输出可直接被 navigator.load_map 加载。无参数运行批量处理 data/recordings 顶层全部 *.jsonl。
 预览图的地图本体只画原始轨迹/平台/绳子；若已生成 connectivity，则在右侧图例下方增加 Node-Link Diagram：
   节点=平台，带箭头连线=聚合后的有向可达关系（JUMP_UP 青绿实线、DROP_DOWN 紫色虚线、CLIMB 蓝色点线、混合类型灰色点划线）。
@@ -59,17 +60,12 @@ class BuildConfig:
     rope_max_horizontal_drift_px: float = 1.5
     rope_max_frame_gap_sec: float = 0.50
     rope_merge_dx_px: float = 2.0
-    yolo_near_anchor_px: float = 80.0
     rope_velocity_half_window_sec: float = 0.22      # 居中回归半窗：识别稳定爬速
     rope_velocity_causal_window_sec: float = 0.24    # 短回溯回归窗：及时剔除到顶/落地前的加速惯性
     rope_causal_edge_tolerance_sec: float = 0.05
     rope_velocity_min_samples: int = 4
     rope_climb_speed_min_mm_s: float = 3.0            # 实测稳态爬绳约 5~7mm/s；过低是量化平台/停顿
     rope_climb_speed_max_mm_s: float = 9.0            # 实测 up+jump 起跳/离绳下坠约 15~28mm/s
-    px_per_mm_x: float = float(_NAV_DEFAULTS.px_per_mm_x)   # 实测 YOLO 屏幕 px -> 迷你地图 mm
-    px_per_mm_y: float = float(_NAV_DEFAULTS.px_per_mm_y)
-    yolo_feet_offset_px: float = float(_NAV_DEFAULTS.feet_offset_y_px)
-    rope_jump_grab_gap_mm: float = 1.0               # 视觉绳底高于起跳平台超过约14px且 up+jump -> needs_jump_grab
     rope_anchor_snap_tol_mm: float = 6.0
     rope_anchor_x_margin_mm: float = 2.0
     # ---- 帧级动作状态标注 ----
@@ -123,7 +119,6 @@ class RawFrame:
     ax: float | None
     ay: float | None
     keys: frozenset
-    ropes: tuple = ()
 
 
 @dataclass
@@ -131,12 +126,8 @@ class RopeRun:
     x_center: float
     y_top: float
     y_bottom: float
-    widths: list[float] = field(default_factory=list)
     frame_indices: set[int] = field(default_factory=set)
-    visual_tops: list[float] = field(default_factory=list)
-    visual_bottoms: list[float] = field(default_factory=list)
     anchors: list[tuple[float, float]] = field(default_factory=list)   # 起爬前最后接地 + 结束后的第一接地 (mx,my)
-    launch_jump: bool = False
 
 
 @dataclass
@@ -207,20 +198,8 @@ def load_frames(path: str | Path) -> tuple[list[RawFrame], dict]:
                 ax = ay = None
             raw_keys = obj.get("keys") if isinstance(obj.get("keys"), list) else []
             keys = frozenset(str(k).strip().lower() for k in raw_keys)
-            ropes: list[dict] = []
-            raw_ropes = obj.get("ropes") if isinstance(obj.get("ropes"), list) else []
-            for r in raw_ropes:
-                if not isinstance(r, dict):
-                    continue
-                try:
-                    cx, w = float(r.get("cx")), float(r.get("w"))
-                    y1 = float(r.get("y1", 0.0))
-                    y2 = float(r.get("y2", 0.0))
-                except (TypeError, ValueError):
-                    continue
-                if all(math.isfinite(v) for v in (cx, w, y1, y2)) and w > 0.0:
-                    ropes.append({"cx": cx, "w": w, "y1": y1, "y2": y2})
-            frames.append((t, lineno, RawFrame(t, mx, my, ax, ay, keys, tuple(ropes))))
+            # 攀爬只来自轨迹与按键 telemetry；旧录制即使带 ropes 键也不解析、不读取。
+            frames.append((t, lineno, RawFrame(t, mx, my, ax, ay, keys)))
     frames.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in frames], stats
 
@@ -246,8 +225,8 @@ def detect_rope_runs(frames: list[RawFrame], cfg: BuildConfig) -> list[RopeRun]:
     1) 当前帧须按 up(向上 y 减小) 或 down(向下 y 增大)，且不含相反垂直键；
     2) 居中窗口与回溯因果窗口算出的 my 速度(迷你地图 mm/s)均须同向且落在稳态爬速带：
        起跳抛物线/离绳坠落速度远高于稳态带，被自然剔除；平台量化停顿速度近0也被剔除；
-    3) 连续通过筛选的帧组成爬绳段；前后各回看最后一个非垂直按键帧的位置作为接地锚点；
-    4) 同时把匹配 YOLO 绳框 y1/y2 投影到迷你地图 mm，保存所有样本供 merge 用 median 聚合。
+    3) 连续通过筛选的帧组成爬绳段；前后各回看最后一个非垂直按键帧的位置作为接地锚点。
+       不读任何视觉标注；x、y 全部来自玩家自己的小地图轨迹和按键。
     """
     n = len(frames)
     if n < cfg.rope_velocity_min_samples:
@@ -326,35 +305,7 @@ def detect_rope_runs(frames: list[RawFrame], cfg: BuildConfig) -> list[RopeRun]:
             anchors.append(before[1])
         if after is not None:
             anchors.append(after[1])
-        launch_jump = bool(direction < 0 and before is not None
-                           and any("jump" in frames[k].keys for k in range(before[0] + 1, idxs[0] + 1)))
-        widths: list[float] = []
-        vtops: list[float] = []
-        vbots: list[float] = []
-        for f in seg:
-            if not f.ropes:
-                continue
-            chosen = None
-            if f.ax is not None:
-                expected_x = float(f.ax) + (x_center - float(f.mx)) * float(cfg.px_per_mm_x)
-                cands = [r for r in f.ropes if abs(float(r["cx"]) - expected_x) <= float(cfg.yolo_near_anchor_px) + _EPS]
-                if cands:
-                    chosen = min(cands, key=lambda r: (abs(float(r["cx"]) - expected_x), float(r["cx"]), float(r["w"])))
-            elif len(f.ropes) == 1:
-                chosen = f.ropes[0]
-            if chosen is None:
-                continue
-            widths.append(float(chosen["w"]))
-            if f.ay is not None:
-                y1, y2 = float(chosen.get("y1", 0.0)), float(chosen.get("y2", 0.0))
-                if y2 > y1:
-                    feet = float(f.ay) + float(cfg.yolo_feet_offset_px)
-                    wt = float(f.my) + (y1 - feet) / float(cfg.px_per_mm_y)
-                    wb = float(f.my) + (y2 - feet) / float(cfg.px_per_mm_y)
-                    if math.isfinite(wt) and math.isfinite(wb) and wb > wt:
-                        vtops.append(wt)
-                        vbots.append(wb)
-        runs.append(RopeRun(x_center, float(min(ys)), float(max(ys)), widths, set(idxs), vtops, vbots, anchors, launch_jump))
+        runs.append(RopeRun(x_center, float(min(ys)), float(max(ys)), set(idxs), anchors))
     return runs
 
 
@@ -379,16 +330,11 @@ def merge_rope_runs(runs: list[RopeRun], cfg: BuildConfig) -> list[dict]:
         groups[find(idx)].append(run)
     merged: list[dict] = []
     for group in groups.values():
-        widths = [w for run in group for w in run.widths]
         merged.append({
             "mx": sum(r.x_center for r in group) / len(group),
-            "y_top": min(r.y_top for r in group),           # climb_y：清洗后的真实爬升轨迹
+            "y_top": min(r.y_top for r in group),           # 观察到的可爬范围，不是视觉绳端
             "y_bottom": max(r.y_bottom for r in group),
-            "avg_yolo_w": (sum(widths) / len(widths)) if widths else None,
-            "visual_tops": [v for r in group for v in r.visual_tops],
-            "visual_bottoms": [v for r in group for v in r.visual_bottoms],
             "anchors": [a for r in group for a in r.anchors],
-            "launch_jump": any(r.launch_jump for r in group),
         })
     merged.sort(key=lambda r: (r["mx"], r["y_top"], r["y_bottom"]))
     return merged
@@ -922,51 +868,31 @@ def _anchor_platform(anchor: tuple[float, float], platforms: list[dict], cfg: Bu
 
 
 def build_ropes(rope_out: list[dict], platforms: list[dict], cfg: BuildConfig) -> list[dict]:
-    """分离输出三类 y：
-      attach_*_y + low/high_platform_id : 爬绳前/结束后的接地帧 -> 拓扑连通；
-      climb_*_y  : 清洗后的持续爬升轨迹范围（仅诊断/对照）；
-      visual_*_y : 真正爬升帧期间匹配 YOLO 框 y1/y2 的迷你地图投影中位数 -> 视觉绳身。
-    兼容别名 y_top/y_bottom/top_y/bottom_y 指向视觉绳身（无视觉样本时退回 climb）；拓扑另存不被缩短。
+    """把实际走过的攀爬段变成可通行绳；不读取视觉框、不推测未观察的端点。
+
+    x / 可爬 y 范围全部来自稳定爬行轨迹；low/high 平台只取爬前、爬后确实接地并被平台吸附的两端。
+    单端、同平台往返或吸附不到平台的轨迹不生成绳，避免仅凭长度猜测拓扑。
     """
     ropes: list[dict] = []
-    for idx, r in enumerate(rope_out):
+    for r in rope_out:
         mx = round(float(r["mx"]), 2)
         climb_top, climb_bottom = round(float(r["y_top"]), 2), round(float(r["y_bottom"]), 2)
         if climb_bottom <= climb_top:
             continue
-        vtops = list(r.get("visual_tops") or [])
-        vbots = list(r.get("visual_bottoms") or [])
-        vtop = float(statistics.median(vtops)) if vtops else None
-        vbot = float(statistics.median(vbots)) if vbots else None
-        has_visual = vtop is not None and vbot is not None and vbot > vtop
-        body_top = round(vtop, 2) if has_visual else climb_top
-        body_bottom = round(vbot, 2) if has_visual else climb_bottom
         anchors = list(r.get("anchors") or [])
-        grounded_ys = [float(a[1]) for a in anchors] + [climb_bottom, climb_top]
-        attach_bottom_y = max(grounded_ys)
-        attach_top_y = min(grounded_ys)
         matched = [(a, p) for a in anchors for p in [_anchor_platform(a, platforms, cfg)] if p is not None]
-        low_platform_id = high_platform_id = None
-        if matched:
-            low_anchor, low_p = max(matched, key=lambda item: (float(item[0][1]), str(item[1]["id"])))
-            high_anchor, high_p = min(matched, key=lambda item: (float(item[0][1]), str(item[1]["id"])))
-            if low_p["id"] != high_p["id"]:
-                low_platform_id, high_platform_id = str(low_p["id"]), str(high_p["id"])
-                attach_bottom_y, attach_top_y = float(low_anchor[1]), float(high_anchor[1])
-        attach_bottom_y, attach_top_y = round(attach_bottom_y, 2), round(attach_top_y, 2)
-        jump_gap = None if vbot is None else (attach_bottom_y - vbot)
-        needs_jump_grab = bool(r.get("launch_jump") and jump_gap is not None and jump_gap > float(cfg.rope_jump_grab_gap_mm) + _EPS)
+        if len(matched) < 2:
+            continue
+        low_anchor, low_p = max(matched, key=lambda item: (float(item[0][1]), str(item[1]["id"])))
+        high_anchor, high_p = min(matched, key=lambda item: (float(item[0][1]), str(item[1]["id"])))
+        if low_p["id"] == high_p["id"]:
+            continue
         ropes.append({
-            "id": f"r{idx}", "mx": mx, "x": mx,
-            "y_top": body_top, "y_bottom": body_bottom, "top_y": body_top, "bottom_y": body_bottom,
+            "id": f"r{len(ropes)}", "mx": mx, "x": mx,
+            "y_top": climb_top, "y_bottom": climb_bottom, "top_y": climb_top, "bottom_y": climb_bottom,
             "climb_top_y": climb_top, "climb_bottom_y": climb_bottom,
-            "visual_top_y": None if vtop is None else round(vtop, 2),
-            "visual_bottom_y": None if vbot is None else round(vbot, 2),
-            "attach_top_y": attach_top_y, "attach_bottom_y": attach_bottom_y,
-            "low_platform_id": low_platform_id, "high_platform_id": high_platform_id,
-            "launch_jump": bool(r.get("launch_jump")),
-            "needs_jump_grab": needs_jump_grab,
-            "avg_yolo_w": None if r["avg_yolo_w"] is None else round(r["avg_yolo_w"], 2),
+            "attach_top_y": round(float(high_anchor[1]), 2), "attach_bottom_y": round(float(low_anchor[1]), 2),
+            "low_platform_id": str(low_p["id"]), "high_platform_id": str(high_p["id"]),
         })
     return ropes
 
@@ -1011,11 +937,11 @@ def render_preview(frames: list[RawFrame], platforms: list[dict], ropes: list[di
         ax.annotate(str(p["id"]), (xs[mid], ys[mid]), textcoords="offset points", xytext=(0, 8), fontsize=9, color=color, fontweight="bold")
     for r in ropes:
         mx = r["mx"]
-        # 实线=视觉绳身（YOLO 中位数投影）；点线+端点=实际承接上下平台的拓扑连通（可含悬空距离）。
+        # 实线=玩家亲自走过的可爬范围（轨迹）；点线+三角=实际承接上下平台的地图拓扑锚点。
         ax.plot([mx, mx], [r["attach_top_y"], r["attach_bottom_y"]], ":", color="#8fbf98", lw=1.4, label="topology anchors" if r is ropes[0] else None)
-        ax.plot([mx, mx], [r["y_top"], r["y_bottom"]], "-", color="#16851d", lw=2.8, label="visual rope body" if r is ropes[0] else None)
+        ax.plot([mx, mx], [r["y_top"], r["y_bottom"]], "-", color="#16851d", lw=2.8, label="traversed climb range" if r is ropes[0] else None)
         ax.plot([mx, mx], [r["attach_top_y"], r["attach_bottom_y"]], "^", color="#4c9a58", ms=4.5, label="attach_y" if r is ropes[0] else None)
-        tag = f"{r['id']}" + (" (jump grab)" if r.get("needs_jump_grab") else "")
+        tag = f"{r['id']}"
         ax.annotate(tag, (mx, r["y_top"]), textcoords="offset points", xytext=(4, 0), fontsize=8, color="#1b7f1b")
 
     # ---- 连通性只在图例下方用 Node-Link Diagram 展示（不在地图本体叠加箭头） ----
@@ -1139,14 +1065,11 @@ def build_one_recording(in_path: Path, map_name: str, out_dir: Path, cfg_build: 
     print(f"[build_map] {in_path.name} -> {json_path} | 平台={len(platforms)}（平地={info['flats']}，斜坡={info['slopes']}） 绳子={len(ropes)} 连通边={len(connectivity['edges'])}")
     print(f"[build_map]   原始行={stats['lines']} 坏行={stats['bad_lines']} 缺黄点跳过={stats['missing_dot']} 有效={len(frames)} | 地面帧={info['ground_frames']} 跳跃空中={info['jump_frames']} 爬绳={info['rope_frames']} 被动/坠落={info['passive_frames']} 无输入自移={info['self_motion_frames']} | 地面轨迹={info['stable_episodes']} 采用={info['qualified_seeds']} 碎段过滤={info['ignored_unqualified']} 合并={info['merged_seed_clusters']}")
     if ropes:
-        print("[build_map]   绳子对比报告 attach_y(接地拓扑) vs climb_y(纯持续爬升) vs visual_y(YOLO框投影中位数):")
+        print("[build_map]   绳来自走过的轨迹（无视觉标注）：x=稳定爬行世界其中位数，范围=实际经过的可爬 y：")
     for r in ropes:
-        visual = ("n/a" if r["visual_top_y"] is None or r["visual_bottom_y"] is None
-                  else f"{r['visual_top_y']:.2f}..{r['visual_bottom_y']:.2f} mm")
         link = f"{r['low_platform_id']}<->{r['high_platform_id']}"
         print(f"[build_map]   {r['id']} x={r['mx']:.2f} 拓扑={link} | attach_y={r['attach_top_y']:.2f}..{r['attach_bottom_y']:.2f} mm"
-              f" | climb_y={r['climb_top_y']:.2f}..{r['climb_bottom_y']:.2f} mm | visual_y={visual}"
-              f" | needs_jump_grab={str(bool(r['needs_jump_grab'])).lower()} | avg_yolo_w={r['avg_yolo_w']}px")
+              f" | climb_y={r['climb_top_y']:.2f}..{r['climb_bottom_y']:.2f} mm")
     preview_path = None
     if preview:
         preview_path = out_dir / f"{map_name}_preview.png"

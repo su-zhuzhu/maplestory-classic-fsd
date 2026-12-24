@@ -3,22 +3,20 @@
 
 每帧原样写入一行 JSONL（约 20~30Hz，默认 25Hz，不做滤波/猜测/补帧/丢帧）：
     {"t": 相对秒, "mx": 黄点x|null, "my": 黄点y|null, "ax": 名字牌锚点x|null, "ay": ...,
-     "keys": ["up", "jump"], "ropes": [{"cx": 屏幕x, "w": 宽, "y1": 顶, "y2": 底}]}
+     "keys": ["up", "jump"]}
 
 复用：ScreenCapturer(dxcam 优先) / ProgressiveNameplateAnchor / MinimapYellowDotProvider.detect_dot /
-可选 YoloOnnxModel(只取 rope 类别；模型仅有 monster/rope 两类，monster 忽略)。键盘用 pynput 只读 Listener，不注入/不拦截按键。
+不加载任何视觉模型、不识别绳；只用玩家位置与按键轨迹，供 build_map 离线推断平台和走过的绳。键盘用 pynput 只读 Listener，不注入/不拦截按键。
 游戏窗口不在前台时暂停写盘（不采样），回到前台继续；Ctrl+C 保存并退出。默认 OCR 小地图左上角地图名，
 直接输出 data/recordings/<map_name>.jsonl；同名文件**有则追加、无则新建**（不覆盖旧数据），追加段的时间 t
 自动接在文件已有最大 t 之后（间隔 APPEND_TIME_GAP_SEC），保证 build_map 按 t 排序/分段不会把两次录制混在一起。
 录制进程只读键盘钩子与提权游戏同权限才可靠，默认像 main.py 一样自动请求 UAC；--no-elevate 仅诊断用。
-debug.py 也复用本模块的 KeyState / MapRecordingWriter / ropes_from_detections 做被动录制。
+debug.py 也复用本模块的 KeyState / MapRecordingWriter 做被动录制（同样不写任何视觉标注）。
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import json
 import math
 from pathlib import Path
@@ -117,45 +115,7 @@ class KeyState:
                 pass
 
 
-def load_rope_model(enabled: bool):
-    """可选 YOLO：只配置/只保留 rope 类。失败返回 None（录制继续，ropes 记为空列表）。"""
-    if not enabled:
-        return None
-    try:
-        import vision_core as vc
-        sink = io.StringIO()
-        with contextlib.redirect_stdout(sink):
-            model = vc.YoloOnnxModel(
-                vc.MODEL_PATH, display_name="record_rope",
-                conf_thresholds={"rope": vc.ROPE_CONF_THRESHOLD},
-                max_detections={"rope": vc.MAX_DETECTIONS["rope"]},
-                nms_iou=vc.NMS_IOU_THRESHOLD,
-            )
-        return model
-    except Exception as exc:
-        print(f"[record] WARN YOLO rope 不可用（{type(exc).__name__}: {exc}）-> ropes 恒为 []", file=sys.stderr, flush=True)
-        return None
-
-
-def ropes_from_detections(detections) -> list[dict]:
-    """从已推理的 Detection 列表只取 cls_name == 'rope' 的框，转成 [{"cx","w","y1","y2"}]；其它类别忽略。"""
-    out: list[dict] = []
-    for d in detections or ():
-        if getattr(d, "cls_name", None) != "rope":
-            continue
-        x1, y1, x2, y2 = float(d.x1), float(d.y1), float(d.x2), float(d.y2)
-        out.append({"cx": (x1 + x2) / 2.0, "w": x2 - x1, "y1": y1, "y2": y2})
-    return out
-
-
-def detect_ropes(model, frame) -> list[dict]:
-    """只取 cls_name == 'rope' 的框，转成 [{"cx","w","y1","y2"}]；其它类别一律忽略。"""
-    if model is None:
-        return []
-    return ropes_from_detections(model.detect(frame))
-
-
-def build_record(t: float, dot, anchor_xy, keys: list[str], ropes: list[dict]) -> dict:
+def build_record(t: float, dot, anchor_xy, keys: list[str]) -> dict:
     """一行记录的唯一构造处：缺什么写 null/[]，不猜、不沿用旧值。"""
     return {
         "t": float(t),
@@ -164,7 +124,6 @@ def build_record(t: float, dot, anchor_xy, keys: list[str], ropes: list[dict]) -
         "ax": None if anchor_xy is None else float(anchor_xy[0]),
         "ay": None if anchor_xy is None else float(anchor_xy[1]),
         "keys": list(keys),
-        "ropes": list(ropes),
     }
 
 
@@ -205,7 +164,7 @@ def inspect_recording_file(path: str | Path | None) -> tuple[int, float | None]:
 class MapRecordingWriter:
     """record_map JSONL 追加写入器：有文件则追加、无则新建，绝不覆盖已有历史。
 
-    每行与 record_map.build_record 完全同构：t/mx/my/ax/ay/keys/ropes。
+    每行与 record_map.build_record 完全同构：t/mx/my/ax/ay/keys；没有视觉绳标注。
     构造时读取已有文件最大 t；本次会话传入的 elapsed（相对秒）会加 time_offset：
       * 新文件/空文件：time_offset=0；
       * 已有记录：time_offset=已有最大 t + gap_sec（默认 1.0s），新帧严格排在旧帧之后。
@@ -242,14 +201,14 @@ class MapRecordingWriter:
     def created(self) -> bool:
         return not self.existed
 
-    def write(self, elapsed: float, dot, anchor_xy, keys, ropes) -> dict:
+    def write(self, elapsed: float, dot, anchor_xy, keys) -> dict:
         if self.closed:
             raise ValueError("MapRecordingWriter 已关闭")
         elapsed = float(elapsed)
         if not math.isfinite(elapsed):
             raise ValueError(f"elapsed 必须是有限秒数，实际 {elapsed!r}")
         t = self.time_offset + max(0.0, elapsed)
-        rec = build_record(t, dot, anchor_xy, list(keys or ()), list(ropes or ()))
+        rec = build_record(t, dot, anchor_xy, list(keys or ()))
         self._fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
         self._fh.flush()
         self.lines_written += 1
@@ -314,19 +273,17 @@ def run_record(args) -> int:
         print(f"[record] WARN 名字牌锚点不可用（{anchor.error}）-> ax/ay 记 null", file=sys.stderr, flush=True)
         anchor = None
     dot_provider = MinimapYellowDotProvider()
-    rope_model = load_rope_model(not args.no_yolo)
     name_reader = None if override_name else MinimapNameReader()
     started = False
     active = False
     start_wall = 0.0
     next_tick = time.perf_counter()
     lines = 0
-    yolo_errors = 0
     ocr_fails = 0
     next_debug_at = 0.0
     writer: MapRecordingWriter | None = None
     out_path: Path | None = None
-    print(f"[record] 只读录制就绪（不发任何键）| {float(args.hz):g}Hz | YOLO rope={'ON' if rope_model is not None else 'OFF'} | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}", flush=True)
+    print(f"[record] 只读录制就绪（不发任何键）| {float(args.hz):g}Hz | 无视觉标注 | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}", flush=True)
 
     try:
         while True:
@@ -416,18 +373,9 @@ def run_record(args) -> int:
                 y_txt = f"{dot[1]:.1f}" if dot_ok else "-"
                 print(f"[debug] 名字牌={'O' if name_ok else 'X'} 黄点={'O' if dot_ok else 'X'} x={x_txt} y={y_txt}", flush=True)
                 next_debug_at = now_perf + 1.0     # 录制仍按 --hz；debug 仅每秒一行
-            ropes: list[dict] = []
-            if rope_model is not None:
-                try:
-                    ropes = detect_ropes(rope_model, frame)
-                except Exception as exc:
-                    ropes = []
-                    yolo_errors += 1
-                    if yolo_errors == 1:
-                        print(f"[record] WARN YOLO rope 单帧推理失败（记 [] 继续）：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             if not ke.game_is_foreground(title, hwnd):
                 continue
-            writer.write(sample_t, dot, None if ax is None else (ax, ay), held_now, ropes)
+            writer.write(sample_t, dot, None if ax is None else (ax, ay), held_now)
             lines += 1
             next_tick = max(next_tick + period, time.perf_counter())
             remain = next_tick - time.perf_counter()
@@ -464,7 +412,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="只读地图录制：自动OCR小地图地图名，每帧原样写 data/recordings/<map_name>.jsonl")
     parser.add_argument("--name", default=None, help="诊断用可选覆盖；默认不填，自动读取小地图左上角地图名")
     parser.add_argument("--hz", type=float, default=25.0, help="采样频率，默认25（建议20~30）")
-    parser.add_argument("--no-yolo", action="store_true", help="关闭可选 YOLO rope 检测（ropes 记 []）")
     parser.add_argument("--debug", action="store_true", help="可选：每秒打印一行 名字牌=O/X 黄点=O/X x= y=（不影响录制帧率）")
     parser.add_argument("--out-dir", default=None, help="输出目录（默认 data/recordings）")
     parser.add_argument("--no-elevate", action="store_true", help="诊断用：不提权（可能读不到提权游戏的按键）")

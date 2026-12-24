@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""vision_core.py —— 新栈共享视觉核心（v2 单模型加载/推理/解码；不抓屏、不叠加、不发键）
+"""vision.py —— 新栈共享视觉（单模型加载/推理/解码；不抓屏、不叠加、不发键）
 
 被两类入口共同依赖：
   * scripts/main.py  自动化控制器：只用本核心做感知，不加载任何叠加层/框选可视化代码；
   * scripts/debug.py 人工审查调试图：核心 + 透明叠加层框选/巡逻HUD。
-模型固定为 models/mc_vision_v2.onnx（640x640，仅 monster/rope 两类）。
+模型固定为 models/mc_vision_v2.onnx（640x640；只为 monster 做输出解码，旧模型多出的 rope 类直接忽略）。
 """
 from __future__ import annotations
 
@@ -33,28 +33,24 @@ MODEL_PATH = MODELS_DIR / "mc_vision_v2.onnx"
 # 只把这块活动带送进模型；坐标是客户区坐标 (x, y, 宽, 高)
 INFER_ROI = tuple(int(v) for v in cfg.INFER_ROI)
 
-# 置信度门槛（用户确认：monster 0.40、rope 0.35）
+# monster 置信度门槛
 MONSTER_CONF_THRESHOLD = float(cfg.YOLO_CONF_THRESHOLD)          # 0.40
-ROPE_CONF_THRESHOLD = float(cfg.ROPE_CONF_THRESHOLD)             # 0.35
 
 # 同类去重（不同类别互不抑制）
 NMS_IOU_THRESHOLD = float(cfg.YOLO_NMS_IOU_THRESHOLD)            # 0.30
-# 单帧每类最多保留多少个框（monster 30 / rope 10）
-MAX_DETECTIONS = {
-    "monster": int(cfg.YOLO_MAX_DETECTIONS),
-    "rope": int(cfg.ROPE_MAX_DETECTIONS),
-}
+# 单帧最多保留多少个 monster 框
+MAX_DETECTIONS = {"monster": int(cfg.YOLO_MAX_DETECTIONS)}
 
 
 # 2. 推理结果
 # =============================================================================
 # 核心承认的模型类别名（颜色/画框只属于 debug.py，核心不依赖任何显示常量）
-OUTPUT_CLASS_NAMES = ("monster", "rope")
+OUTPUT_CLASS_NAMES = ("monster",)
 
 
 @dataclass
 class Detection:
-    cls_name: str          # "monster" / "rope"
+    cls_name: str          # 仅 "monster"
     conf: float            # 置信度 0~1，只用于显示数字
     x1: float              # 以下均为游戏客户区像素坐标
     y1: float
@@ -63,7 +59,7 @@ class Detection:
 
 
 def _parse_class_names(meta_map: dict) -> dict[int, str]:
-    """从 ONNX 元数据里解析 ultralytics 导出的 names，如 "{0: 'monster', 1: 'rope'}"。"""
+    """从 ONNX 元数据里解析 ultralytics 导出的 names，如 "{0: 'monster'}"；旧模型可含多余类别。"""
     raw = meta_map.get("names", "") if meta_map else ""
     if not raw:
         return {}
@@ -131,9 +127,9 @@ class YoloOnnxModel:
     """只负责：letterbox -> DirectML 推理 -> 解码/阈值过滤/NMS -> 客户区坐标的 Detection 列表。
 
     兼容两类导出：
-      * 普通导出 [1, 4+类别数, N]（mc_vision_v2.onnx 输出 4 坐标 + monster/rope 两类分数，需自己过滤 + 按类NMS）；
+      * 普通导出 [1, 4+类别数, N]（输出 4 坐标 + 各类别分数，只解码已配置的 monster，需过滤 + NMS）；
       * 端到端导出 [1, M, 6]（[x1,y1,x2,y2,conf,cls]，模型内已做 NMS），只做过滤 + 数量上限。
-    输入尺寸从模型本身读取（mc_vision_v2.onnx 固定 640x640，输入 [1,3,640,640]）；只有动态维度才回退到 config.YOLO_INPUT_SIZE。
+    输入尺寸从模型本身读取（通常为 640x640，输入 [1,3,H,W]）；只有动态维度才回退到 config.YOLO_INPUT_SIZE。
     """
 
     def __init__(self, model_path: Path, display_name: str, conf_thresholds: dict[str, float],
