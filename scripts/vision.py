@@ -4,7 +4,7 @@
 被两类入口共同依赖：
   * scripts/main.py  自动化控制器：只用本核心做感知，不加载任何叠加层/框选可视化代码；
   * scripts/debug.py 人工审查调试图：核心 + 透明叠加层框选/巡逻HUD。
-模型固定为 models/mc_vision_v2.onnx（640x640；只为 monster 做输出解码，旧模型多出的 rope 类直接忽略）。
+模型固定为 models/mc_vision_v3ss.onnx（高608×宽1152，即输入 [1,3,608,1152]；只为 monster 做输出解码，旧模型多出的 rope 类直接忽略）。
 """
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ MODELS_DIR = cfg.MODELS_DIR
 
 # 1. 本调试图的配置
 # =============================================================================
-# 唯一视觉模型：项目根目录 models/ 下的合并模型（文件名按用户给定的拼写：mc_vision_v2.onnx）
-MODEL_PATH = MODELS_DIR / "mc_vision_v2.onnx"
+# 唯一视觉模型：项目根目录 models/ 下的单类模型（v3s，非方形输入：高608×宽1152）
+MODEL_PATH = MODELS_DIR / "mc_vision_v3s.onnx"
 
 # 只把这块活动带送进模型；坐标是客户区坐标 (x, y, 宽, 高)
 INFER_ROI = tuple(int(v) for v in cfg.INFER_ROI)
@@ -129,7 +129,7 @@ class YoloOnnxModel:
     兼容两类导出：
       * 普通导出 [1, 4+类别数, N]（输出 4 坐标 + 各类别分数，只解码已配置的 monster，需过滤 + NMS）；
       * 端到端导出 [1, M, 6]（[x1,y1,x2,y2,conf,cls]，模型内已做 NMS），只做过滤 + 数量上限。
-    输入尺寸从模型本身读取（通常为 640x640，输入 [1,3,H,W]）；只有动态维度才回退到 config.YOLO_INPUT_SIZE。
+    输入尺寸从模型本身读取（输入 [1,3,H,W]；mc_vision_v3s 为高608×宽1152，letterbox 按高、宽分别适配）；只有动态维度才回退到 config.YOLO_INPUT_SIZE。
     """
 
     def __init__(self, model_path: Path, display_name: str, conf_thresholds: dict[str, float],
@@ -203,7 +203,7 @@ class YoloOnnxModel:
 
         print(f"[debug] 已加载 {self.model_path.name}（{self.display_name}）")
         print(f"        ExecutionProvider : {self.active_providers}")
-        print(f"        输入 {self.input_name} {shape} -> 实际推理尺寸 {self.input_w}x{self.input_h}")
+        print(f"        输入 {self.input_name} {shape} -> 实际推理尺寸（高×宽）{self.input_h}×{self.input_w}")
         print(f"        输出 {self.output_names[0]} {output_shape}")
         print(f"        类别：{self.names}")
         print(f"        DirectML 预热完成，耗时 {warm_ms:.1f} ms")

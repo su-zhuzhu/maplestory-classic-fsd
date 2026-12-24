@@ -1,0 +1,811 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>魔法密林北郊 · 平台连通性多种视图对比</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --jump: #38bdf8;
+    --drop: #fb923c;
+    --climb: #34d399;
+    --danger: #f87171;
+    --accent: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  header {
+    padding: 14px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--panel-border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+  }
+  .stats {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .controls {
+    padding: 10px 20px;
+    background: #162032;
+    border-bottom: 1px solid var(--panel-border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .tabs, .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  button.tab {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--panel-border);
+    padding: 6px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: all .15s;
+  }
+  button.tab:hover { color: var(--text); border-color: #64748b; }
+  button.tab.active {
+    background: #334155;
+    color: #fff;
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  label.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: #0f172a;
+    border: 1px solid var(--panel-border);
+    cursor: pointer;
+    user-select: none;
+  }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; display: inline-block;
+  }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 290px;
+    min-height: 580px;
+  }
+  @media (max-width: 980px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .canvas-wrap {
+    position: relative;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    overflow: auto;
+  }
+  svg#stage {
+    width: 100%;
+    max-width: 1080px;
+    height: auto;
+    background: #0b1220;
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    display: block;
+  }
+  .sidebar {
+    background: var(--panel);
+    border-left: 1px solid var(--panel-border);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+    max-height: calc(100vh - 110px);
+  }
+  .card {
+    background: #0f172a;
+    border: 1px solid var(--panel-border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .card h3 {
+    margin: 0 0 8px 0;
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+  .detail-text {
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text);
+  }
+  .badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    margin-right: 4px;
+  }
+  .b-jump { background: rgba(56,189,248,.18); color: var(--jump); }
+  .b-drop { background: rgba(251,146,60,.18); color: var(--drop); }
+  .b-climb { background: rgba(52,211,153,.18); color: var(--climb); }
+  .b-warn { background: rgba(248,113,113,.2); color: var(--danger); }
+  .edge-list {
+    max-height: 220px;
+    overflow-y: auto;
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .edge-row {
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: rgba(30,41,59,.7);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+  .plist {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .pbtn {
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 12px;
+    background: #1e293b;
+    color: var(--text);
+    border: 1px solid var(--panel-border);
+    cursor: pointer;
+  }
+  .pbtn.active {
+    background: var(--accent);
+    color: #0f172a;
+    border-color: var(--accent);
+    font-weight: 700;
+  }
+  .hint {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+  }
+  table.matrix {
+    border-collapse: collapse;
+    font-size: 11px;
+    margin: 0 auto;
+    background: #0b1220;
+    border: 1px solid var(--panel-border);
+  }
+  table.matrix th, table.matrix td {
+    border: 1px solid #1e293b;
+    width: 34px;
+    height: 28px;
+    text-align: center;
+    padding: 0;
+  }
+  table.matrix th {
+    background: #162032;
+    color: var(--muted);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  table.matrix th.sel, table.matrix td.diag { background: #1e293b; color: #475569; }
+  table.matrix td.cell {
+    cursor: pointer;
+    font-weight: 700;
+    transition: transform .1s, outline .1s;
+  }
+  table.matrix td.cell:hover { outline: 2px solid #fff; z-index: 2; position: relative; }
+  .matrix-wrap {
+    width: 100%;
+    overflow: auto;
+    padding: 8px;
+    display: none;
+  }
+  .legend-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11.5px;
+    color: var(--muted);
+    justify-content: center;
+    margin-top: 10px;
+  }
+  .warn-item {
+    font-size: 12px;
+    line-height: 1.5;
+    padding: 5px 8px;
+    border-left: 3px solid var(--danger);
+    background: rgba(248,113,113,.08);
+    border-radius: 0 4px 4px 0;
+    margin-bottom: 6px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>魔法密林北郊 · 平台连通性多种视图对比</h1>
+  <div class="stats" id="statsBar"></div>
+</header>
+
+<div class="controls">
+  <div class="tabs">
+    <button class="tab active" data-view="spatial">1. 真实空间叠加图</button>
+    <button class="tab" data-view="matrix" id="matrixTab">2. 邻接矩阵</button>
+    <button class="tab" data-view="layered">3. 分层拓扑有向图</button>
+    <button class="tab" data-view="geometry">4. 纯平台/绳子骨架</button>
+  </div>
+  <div class="filters">
+    <label class="chip"><input type="checkbox" id="fltJump" checked /><span class="dot" style="background:var(--jump)"></span>JUMP_UP</label>
+    <label class="chip"><input type="checkbox" id="fltDrop" checked /><span class="dot" style="background:var(--drop)"></span>DROP_DOWN</label>
+    <label class="chip"><input type="checkbox" id="fltClimb" checked /><span class="dot" style="background:var(--climb)"></span>CLIMB</label>
+    <label class="chip"><input type="checkbox" id="fltOutOnly" />仅看选中出发边</label>
+    <button class="tab" id="btnClear" style="padding:4px 9px;font-size:12px;">清除选中</button>
+  </div>
+</div>
+
+<main>
+  <div class="canvas-wrap">
+    <svg id="stage" viewBox="0 0 1080 640"></svg>
+    <div class="matrix-wrap" id="matrixWrap"></div>
+    <div class="hint" id="viewHint">点击任意平台或右侧按钮，可单独高亮该平台的入边/出边并查看详情</div>
+  </div>
+  <aside class="sidebar">
+    <div class="card">
+      <h3>快速选择平台</h3>
+      <div class="plist" id="platformButtons"></div>
+    </div>
+    <div class="card">
+      <h3>当前选中详情</h3>
+      <div class="detail-text" id="detailBox">尚未选中平台。点击图上的平台线段/节点，或矩阵里的任意格子即可查看精确区间与连通边。</div>
+    </div>
+    <div class="card">
+      <h3>自动体检（几何/避绳提示）</h3>
+      <div id="warnBox"></div>
+    </div>
+  </aside>
+</main>
+
+<script>
+const MAP_DATA = {"map_name":"魔法密林北郊","coord_space":"minimap","platforms":[{"id":"p0","x1":45.71,"x2":58.58,"y_min":149.47,"y_max":154.72,"is_slope":true,"points":[[45.71,149.47],[47.43,150.31],[48.47,151.21],[49.51,151.77],[50.44,152.15],[51.37,152.54],[52.45,152.96],[53.5,153.41],[54.54,153.6],[55.36,153.81],[56.54,154.42],[57.54,154.72],[58.58,154.63]],"y":152.84},{"id":"p1","x1":41.58,"x2":90.69,"y_min":158.03,"y_max":165.62,"is_slope":true,"points":[[41.58,165.58],[42.58,165.58],[43.58,165.61],[44.69,165.62],[46.37,165.51],[47.44,165.19],[48.46,164.79],[50.5,164.5],[51.5,164.15],[52.5,163.59],[53.18,163.12],[54.41,162.63],[55.54,161.79],[56.57,160.68],[57.54,160.06],[57.69,159.95],[58.64,159.26],[60.47,158.48],[62.36,158.31],[62.61,158.36],[64.38,158.48],[65.58,158.57],[66.58,158.57],[67.94,158.54],[69.77,158.3],[70.77,158.03],[72.41,158.28],[72.71,158.63],[74.5,158.68],[75.53,158.87],[76.47,159.54],[77.5,160.47],[78.41,161.22],[79.48,161.86],[80.29,162.4],[81.43,162.85],[82.35,163.4],[83.43,163.73],[83.7,163.72],[85.38,163.96],[86.54,164.47],[87.29,164.66],[88.58,164.6],[89.58,164.55],[90.69,164.49]],"y":158.57},{"id":"p2","x1":10.58,"x2":125.86,"y_min":172.56,"y_max":181.68,"is_slope":true,"points":[[10.58,180.58],[11.58,180.88],[13.54,181.43],[14.58,181.63],[15.58,181.58],[16.58,181.58],[17.58,181.58],[18.58,181.58],[19.58,181.58],[20.58,181.58],[21.58,181.58],[22.58,181.58],[23.58,181.58],[24.58,181.58],[25.58,181.58],[26.58,181.58],[27.58,181.63],[29.54,181.68],[30.58,181.63],[31.58,181.58],[32.58,181.58],[34.58,181.58],[35.58,181.33],[36.58,180.83],[37.58,180.58],[38.58,180.58],[39.58,180.58],[40.58,180.58],[41.58,180.58],[42.58,180.58],[43.58,180.58],[44.58,180.58],[45.58,180.58],[46.58,180.58],[47.58,180.58],[48.58,180.58],[49.58,180.58],[50.58,180.58],[51.58,180.58],[52.58,180.58],[53.58,180.58],[54.58,180.58],[55.58,180.58],[56.58,180.33],[57.58,179.83],[58.58,179.58],[60.29,179.79],[61.25,179.99],[62.42,179.75],[63.42,179.82],[64.54,180.45],[65.54,180.6],[66.03,180.13],[66.68,179.68],[67.58,179.57],[68.58,179.58],[69.58,179.58],[70.58,179.58],[71.58,179.53],[73.29,179.48],[73.58,179.49],[75.38,179.46],[76.53,179.39],[77.43,179.42],[77.98,179.52],[78.58,179.58],[79.58,179.58],[80.58,179.58],[81.58,179.53],[83.29,179.48],[83.58,179.53],[84.58,179.58],[85.58,179.33],[86.58,178.83],[87.58,178.58],[88.58,178.33],[89.58,177.83],[90.58,177.58],[91.58,177.33],[92.58,176.82],[93.77,176.55],[94.93,176.5],[95.88,176.45],[96.82,176.47],[98.08,176.48],[99.5,176.49],[100.5,176.48],[101.42,176.46],[102.5,176.47],[103.28,176.26],[104.39,175.83],[105.2,175.38],[106.27,174.94],[108.04,174.65],[109.58,174.61],[110.64,174.33],[111.69,173.8],[112.86,173.51],[114.43,173.49],[115.44,173.56],[116.59,173.57],[117.59,173.56],[118.98,173.57],[120.27,173.28],[121.36,172.79],[122.38,172.56],[123.58,172.57],[124.58,172.6],[125.86,172.63]],"y":179.58}],"ropes":[{"id":"r0","mx":90.54,"x":90.54,"y_top":165.71,"y_bottom":171.58,"top_y":165.71,"bottom_y":171.58,"climb_top_y":165.71,"climb_bottom_y":171.58,"attach_top_y":165.71,"attach_bottom_y":176.53,"low_platform_id":"p2","high_platform_id":"p1"}],"connectivity":{"version":1,"params":{"jump_max_height_px":75.0,"jump_band_max_px":85.0,"px_per_mm_x":15.73,"px_per_mm_y":14.08},"edges":[{"from":"p0","to":"p1","kind":"DROP_DOWN","drop_ranges":[[45.4643,45.9643]],"evidence":"observed_jump"},{"from":"p1","to":"p2","kind":"DROP_DOWN","drop_ranges":[[65.1786,65.6786]],"evidence":"observed_jump"},{"from":"p1","to":"p0","kind":"JUMP_UP","takeoff_ranges":[[63.1346,63.6346]],"evidence":"observed_jump","direction":"left"},{"from":"p0","to":"p1","kind":"DROP_DOWN","drop_ranges":[[45.9643,58.58]],"evidence":"inferred"},{"from":"p1","to":"p0","kind":"JUMP_UP","direction":"right","takeoff_ranges":[[57.6021,58.5229]],"evidence":"inferred"},{"from":"p1","to":"p0","kind":"JUMP_UP","direction":"left","takeoff_ranges":[[57.6021,63.1346],[63.6346,63.925]],"evidence":"inferred"},{"from":"p1","to":"p2","kind":"DROP_DOWN","drop_ranges":[[41.58,65.1786],[65.6786,90.69]],"evidence":"inferred"},{"from":"p1","to":"p2","kind":"CLIMB_DOWN","rope_ids":["r0"],"evidence":"observed_traversal"},{"from":"p2","to":"p1","kind":"CLIMB_UP","rope_ids":["r0"],"evidence":"observed_traversal"}]}};
+
+const platforms = MAP_DATA.platforms;
+const pMap = Object.fromEntries(platforms.map(p => [p.id, p]));
+const ropes = MAP_DATA.ropes;
+const rawEdges = MAP_DATA.connectivity.edges;
+
+const state = {
+  view: "spatial",
+  selected: null,
+  showJump: true,
+  showDrop: true,
+  showClimb: true,
+  outOnly: false,
+  selectedPair: null,
+};
+
+const PALETTE = [
+  "#60a5fa","#f472b6","#4ade80","#fbbf24","#a78bfa",
+  "#22d3ee","#fb7185","#34d399","#facc15","#818cf8",
+  "#38bdf8","#c084fc","#fb923c","#2dd4bf","#e879f9",
+  "#93c5fd","#fda4af"
+];
+
+function kindGroup(k) {
+  if (k === "JUMP_UP") return "jump";
+  if (k === "DROP_DOWN") return "drop";
+  return "climb";
+}
+function kindColor(k) {
+  const g = kindGroup(k);
+  if (g === "jump") return "#38bdf8";
+  if (g === "drop") return "#fb923c";
+  return "#34d399";
+}
+function edgeEnabled(e) {
+  const g = kindGroup(e.kind);
+  if (g === "jump") return state.showJump;
+  if (g === "drop") return state.showDrop;
+  return state.showClimb;
+}
+
+// Compute aggregated directed pairs
+const pairMap = new Map();
+for (const e of rawEdges) {
+  const key = `${e.from}->${e.to}`;
+  if (!pairMap.has(key)) pairMap.set(key, { from: e.from, to: e.to, edges: [], kinds: new Set() });
+  const item = pairMap.get(key);
+  item.edges.push(e);
+  item.kinds.add(e.kind);
+}
+
+// Compute stats
+const cntJump = rawEdges.filter(e => e.kind === "JUMP_UP").length;
+const cntDrop = rawEdges.filter(e => e.kind === "DROP_DOWN").length;
+const cntClimb = rawEdges.filter(e => e.kind.startsWith("CLIMB")).length;
+document.getElementById("matrixTab").textContent = `2. ${platforms.length}×${platforms.length} 邻接矩阵`;
+document.getElementById("statsBar").innerHTML = `
+  <span>平台 <b>${platforms.length}</b></span>
+  <span>绳子 <b>${ropes.length}</b></span>
+  <span>最终边 <b>${rawEdges.length}</b>（J:${cntJump} / D:${cntDrop} / C:${cntClimb}；观察跳跃 ${rawEdges.filter(e => e.evidence === "observed_jump").length} / 推断 ${rawEdges.filter(e => e.evidence === "inferred").length}）</span>
+  <span>有向点对 <b>${pairMap.size}</b></span>
+`;
+
+// Auto warnings: drop range near rope, and platform midpoint overlaps
+const warnings = [];
+for (const e of rawEdges) {
+  if (e.kind === "DROP_DOWN" && e.drop_ranges) {
+    for (const [x1, x2] of e.drop_ranges) {
+      const mid = (x1 + x2) / 2;
+      for (const r of ropes) {
+        const srcP = pMap[e.from];
+        if (!srcP) continue;
+        const closeY = srcP.y_min <= r.attach_bottom_y + 2 && srcP.y_max >= r.attach_top_y - 2;
+        if (closeY && Math.abs(mid - r.x) < 3.0) {
+          warnings.push(`<b>${e.from}→${e.to}</b> 下跳区间 [${x1.toFixed(1)}, ${x2.toFixed(1)}] 贴近绳 <b>${r.id}</b> (x=${r.x.toFixed(2)})，实机易挂绳`);
+        }
+      }
+    }
+  }
+}
+const overlaps = [];
+for (let i = 0; i < platforms.length; i++) {
+  for (let j = i + 1; j < platforms.length; j++) {
+    const a = platforms[i], b = platforms[j];
+    const ox = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+    const dy = Math.abs(a.y - b.y);
+    if (ox > 4 && dy < 1.2) {
+      overlaps.push(`<b>${a.id}</b> 与 <b>${b.id}</b> 高度接近 (y=${a.y.toFixed(2)} vs ${b.y.toFixed(2)}) 且横向重叠 ${ox.toFixed(1)}，归属易抖动`);
+    }
+  }
+}
+const degIn = {}, degOut = {};
+platforms.forEach(p => { degIn[p.id] = 0; degOut[p.id] = 0; });
+for (const item of pairMap.values()) {
+  degOut[item.from]++; degIn[item.to]++;
+}
+const islands = platforms.filter(p => degIn[p.id] === 0 || degOut[p.id] === 0).map(p => `${p.id}(入${degIn[p.id]}/出${degOut[p.id]})`);
+const warnHtml = [
+  ...overlaps.map(t => `<div class="warn-item">${t}</div>`),
+  ...warnings.slice(0, 6).map(t => `<div class="warn-item" style="border-left-color:#fbbf24;background:rgba(251,191,36,.08)">${t}</div>`),
+  islands.length ? `<div class="warn-item">存在入/出度为 0 的平台：${islands.join(", ")}</div>` : `<div class="detail-text" style="color:#34d399;margin-top:4px;">✓ 所有 ${platforms.length} 个平台均有入边和出边，无孤岛或死胡同。</div>`
+].join("");
+document.getElementById("warnBox").innerHTML = warnHtml;
+
+// Platform quick buttons
+const pBtns = document.getElementById("platformButtons");
+platforms.forEach((p, idx) => {
+  const b = document.createElement("button");
+  b.className = "pbtn";
+  b.textContent = p.id;
+  b.dataset.pid = p.id;
+  b.style.borderBottom = `2px solid ${PALETTE[idx % PALETTE.length]}`;
+  b.onclick = () => selectPlatform(state.selected === p.id ? null : p.id);
+  pBtns.appendChild(b);
+});
+
+function selectPlatform(pid) {
+  state.selected = pid;
+  state.selectedPair = null;
+  document.querySelectorAll(".pbtn").forEach(b => b.classList.toggle("active", b.dataset.pid === pid));
+  render();
+  renderDetail();
+}
+
+function selectPair(fromId, toId) {
+  state.selectedPair = [fromId, toId];
+  state.selected = null;
+  document.querySelectorAll(".pbtn").forEach(b => b.classList.remove("active"));
+  renderDetail();
+}
+
+function renderDetail() {
+  const box = document.getElementById("detailBox");
+  if (state.selectedPair) {
+    const [f, t] = state.selectedPair;
+    const item = pairMap.get(`${f}->${t}`);
+    if (!item) {
+      box.innerHTML = `<b>${f} → ${t}</b>：无直达连通边`;
+      return;
+    }
+    const rows = item.edges.map(e => {
+      const cls = e.kind === "JUMP_UP" ? "b-jump" : (e.kind === "DROP_DOWN" ? "b-drop" : "b-climb");
+      let info = "";
+      if (e.takeoff_ranges) info = `起跳[${e.takeoff_ranges.map(r => `${r[0].toFixed(1)}~${r[1].toFixed(1)}`).join(", ")}] ${e.direction || ""}`;
+      else if (e.drop_ranges) info = `下跳[${e.drop_ranges.map(r => `${r[0].toFixed(1)}~${r[1].toFixed(1)}`).join(", ")}]`;
+      else if (e.rope_ids) info = `绳: ${e.rope_ids.join(", ")}`;
+      const ev = e.evidence === "observed_jump" ? "实际跳跃观察" : (e.evidence === "inferred" ? "几何推断（未观察范围）" : (e.evidence === "observed_traversal" ? "实际走过" : "未标注"));
+      return `<div class="edge-row"><span class="badge ${cls}">${e.kind}</span><span style="color:#cbd5e1">${info} · ${ev}</span></div>`;
+    }).join("");
+    box.innerHTML = `<div style="margin-bottom:6px"><b>${f} → ${t}</b>（共 ${item.edges.length} 条）</div><div class="edge-list">${rows}</div>`;
+    return;
+  }
+  if (!state.selected) {
+    box.innerHTML = "尚未选中平台。点击图上的平台线段/节点，或矩阵里的任意格子即可查看精确区间与连通边。";
+    return;
+  }
+  const p = pMap[state.selected];
+  const outEdges = [...pairMap.values()].filter(x => x.from === p.id);
+  const inEdges = [...pairMap.values()].filter(x => x.to === p.id);
+  const fmtPair = (x, arrow, target) => {
+    const badges = [...x.kinds].map(k => {
+      const cls = k === "JUMP_UP" ? "b-jump" : (k === "DROP_DOWN" ? "b-drop" : "b-climb");
+      const short = k === "JUMP_UP" ? "J" : (k === "DROP_DOWN" ? "D" : "C");
+      return `<span class="badge ${cls}">${short}</span>`;
+    }).join("");
+    return `<div class="edge-row" style="cursor:pointer" onclick="selectPair('${x.from}','${x.to}')"><span>${arrow} <b>${target}</b></span><span>${badges}</span></div>`;
+  };
+  box.innerHTML = `
+    <div style="margin-bottom:6px"><b>${p.id}</b> · x=[${p.x1.toFixed(1)}, ${p.x2.toFixed(1)}] · y=${p.y.toFixed(2)} ${p.is_slope ? "(斜坡)" : "(平)"}</div>
+    <div style="color:var(--muted);margin:6px 0 3px;">出边 (${outEdges.length})：</div>
+    <div class="edge-list">${outEdges.map(x => fmtPair(x, "→", x.to)).join("") || "无"}</div>
+    <div style="color:var(--muted);margin:8px 0 3px;">入边 (${inEdges.length})：</div>
+    <div class="edge-list">${inEdges.map(x => fmtPair(x, "←", x.from)).join("") || "无"}</div>
+  `;
+}
+
+// Helper: midpoint of platform
+function pMid(p) {
+  const pts = p.points;
+  return pts[Math.floor(pts.length / 2)];
+}
+
+// Helper: SVG element factory
+function el(tag, attrs = {}, text = null) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (text !== null) node.textContent = text;
+  return node;
+}
+
+function addDefs(svg) {
+  const defs = el("defs");
+  for (const [id, col] of [["arr-jump", "#38bdf8"], ["arr-drop", "#fb923c"], ["arr-climb", "#34d399"]]) {
+    const m = el("marker", { id, markerWidth: "7", markerHeight: "7", refX: "6", refY: "3.5", orient: "auto" });
+    m.appendChild(el("path", { d: "M0,0 L7,3.5 L0,7 Z", fill: col }));
+    defs.appendChild(m);
+  }
+  svg.appendChild(defs);
+}
+
+// Bounds for spatial views
+// 空间视图范围完全由地图数据决定（小地图世界坐标，单位 mm；y 向下）。
+const _bounds = (() => {
+  const xs = [], ys = [];
+  for (const p of platforms) for (const pt of (p.points && p.points.length ? p.points : [[p.x1, p.y], [p.x2, p.y]])) { xs.push(pt[0]); ys.push(pt[1]); }
+  for (const r of ropes) { xs.push(r.x); ys.push(r.attach_top_y ?? r.y_top, r.attach_bottom_y ?? r.y_bottom); }
+  if (!xs.length) return [0, 100, 0, 100];
+  let x1 = Math.min(...xs), x2 = Math.max(...xs), y1 = Math.min(...ys), y2 = Math.max(...ys);
+  const px = Math.max(4, (x2 - x1) * 0.07), py = Math.max(4, (y2 - y1) * 0.07);
+  return [x1 - px, x2 + px, y1 - py, y2 + py];
+})();
+const minX = _bounds[0], maxX = _bounds[1], minY = _bounds[2], maxY = _bounds[3];
+const _gridStep = (() => { const raw = Math.max(maxX - minX, maxY - minY) / 12; const mag = Math.pow(10, Math.floor(Math.log10(raw))); const n = raw / mag; return (n <= 1 ? 1 : (n <= 2 ? 2 : (n <= 5 ? 5 : 10))) * mag; })();
+const W = 1080, H = 640, PAD_X = 58, PAD_Y = 38;
+const sx = x => PAD_X + (x - minX) / (maxX - minX) * (W - PAD_X * 2);
+const sy = y => PAD_Y + (y - minY) / (maxY - minY) * (H - PAD_Y * 2);
+
+function drawSpatial(svg, withEdges) {
+  addDefs(svg);
+  // Subtle coordinate grid
+  const gx0 = Math.ceil(minX / _gridStep) * _gridStep;
+  for (let gx = gx0; gx <= maxX; gx += _gridStep) {
+    svg.appendChild(el("line", { x1: sx(gx), y1: PAD_Y, x2: sx(gx), y2: H - PAD_Y, stroke: "#172235", "stroke-width": 1 }));
+    svg.appendChild(el("text", { x: sx(gx), y: H - 14, fill: "#475569", "font-size": 10, "text-anchor": "middle" }, gx.toFixed(1)));
+  }
+  const gy0 = Math.ceil(minY / _gridStep) * _gridStep;
+  for (let gy = gy0; gy <= maxY; gy += _gridStep) {
+    svg.appendChild(el("line", { x1: PAD_X, y1: sy(gy), x2: W - PAD_X, y2: sy(gy), stroke: "#172235", "stroke-width": 1 }));
+    svg.appendChild(el("text", { x: 24, y: sy(gy) + 3, fill: "#475569", "font-size": 10, "text-anchor": "middle" }, gy.toFixed(1)));
+  }
+
+  // Edges (under platforms for readability)
+  if (withEdges) {
+    const drawList = [];
+    for (const item of pairMap.values()) {
+      const hasSel = state.selected !== null;
+      const related = !hasSel || item.from === state.selected || (!state.outOnly && item.to === state.selected);
+      if (hasSel && !related) continue;
+      for (const e of item.edges) {
+        if (!edgeEnabled(e)) continue;
+        drawList.push(e);
+      }
+    }
+    const seen = new Set();
+    for (const e of drawList) {
+      const g = kindGroup(e.kind);
+      const dedupKey = `${e.from}|${e.to}|${g}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      const pA = pMap[e.from], pB = pMap[e.to];
+      let x1, y1, x2, y2;
+      if (g === "climb" && e.rope_ids && e.rope_ids.length) {
+        const r = ropes.find(rr => rr.id === e.rope_ids[0]);
+        x1 = sx(r.x); x2 = sx(r.x);
+        y1 = e.kind === "CLIMB_UP" ? sy(r.attach_bottom_y) : sy(r.attach_top_y);
+        y2 = e.kind === "CLIMB_UP" ? sy(r.attach_top_y) : sy(r.attach_bottom_y);
+      } else if (g === "drop" && e.drop_ranges && e.drop_ranges.length) {
+        const rg = e.drop_ranges[0];
+        const mx = (rg[0] + rg[1]) / 2;
+        x1 = sx(mx); x2 = sx(mx);
+        y1 = sy(pA.y); y2 = sy(pB.y);
+      } else {
+        const a = pMid(pA), b = pMid(pB);
+        x1 = sx(a[0]); y1 = sy(a[1]); x2 = sx(b[0]); y2 = sy(b[1]);
+      }
+
+      const col = kindColor(e.kind);
+      const opacity = state.selected ? 0.92 : (g === "climb" ? 0.85 : 0.30);
+      const sw = state.selected ? (g === "climb" ? 3 : 2) : (g === "climb" ? 2.5 : 1.15);
+      const midX = (x1 + x2) / 2;
+      const midY = (y1 + y2) / 2;
+      const dx = x2 - x1, dy = y2 - y1;
+      const curve = g === "jump" ? -0.14 : (g === "drop" ? 0.08 : 0);
+      const cx = midX - dy * curve;
+      const cy = midY + dx * curve;
+
+      const path = el("path", {
+        d: `M${x1},${y1} Q${cx},${cy} ${x2},${y2}`,
+        fill: "none",
+        stroke: col,
+        "stroke-width": sw,
+        "stroke-opacity": opacity,
+        "marker-end": state.selected || g === "climb" ? `url(#arr-${g})` : "none",
+      });
+      svg.appendChild(path);
+    }
+  }
+
+  // Ropes
+  for (const r of ropes) {
+    svg.appendChild(el("line", {
+      x1: sx(r.x), y1: sy(r.attach_top_y), x2: sx(r.x), y2: sy(r.attach_bottom_y),
+      stroke: "#34d399", "stroke-width": 4, "stroke-opacity": 0.45, "stroke-dasharray": "4,3"
+    }));
+    svg.appendChild(el("line", {
+      x1: sx(r.x), y1: sy(r.y_top), x2: sx(r.x), y2: sy(r.y_bottom),
+      stroke: "#34d399", "stroke-width": 5, "stroke-linecap": "round"
+    }));
+    svg.appendChild(el("text", {
+      x: sx(r.x) + 8, y: sy((r.y_top + r.y_bottom) / 2),
+      fill: "#6ee7b7", "font-size": 11, "font-weight": 700
+    }, r.id));
+  }
+
+  // Platforms
+  platforms.forEach((p, idx) => {
+    const col = PALETTE[idx % PALETTE.length];
+    const isSel = state.selected === p.id;
+    const dimmed = state.selected && !isSel && ![...pairMap.values()].some(x =>
+      (x.from === state.selected && x.to === p.id) || (!state.outOnly && x.to === state.selected && x.from === p.id)
+    );
+    const pts = p.points.map(pt => `${sx(pt[0]).toFixed(1)},${sy(pt[1]).toFixed(1)}`).join(" ");
+    const grp = el("g", { style: "cursor:pointer", opacity: dimmed ? 0.25 : 1 });
+    grp.appendChild(el("polyline", {
+      points: pts, fill: "none", stroke: col,
+      "stroke-width": isSel ? 7 : 4.2, "stroke-linecap": "round", "stroke-linejoin": "round"
+    }));
+    const mid = pMid(p);
+    // Label pill
+    const lx = sx(mid[0]), ly = sy(mid[1]) - (idx % 2 === 0 ? 11 : -15);
+    grp.appendChild(el("rect", {
+      x: lx - 15, y: ly - 9, width: 30, height: 14, rx: 3,
+      fill: isSel ? col : "#0b1220", stroke: col, "stroke-width": 1
+    }));
+    grp.appendChild(el("text", {
+      x: lx, y: ly + 1.5, fill: isSel ? "#0b1220" : col,
+      "font-size": 10, "font-weight": 700, "text-anchor": "middle"
+    }, p.id));
+    grp.addEventListener("click", () => selectPlatform(state.selected === p.id ? null : p.id));
+    svg.appendChild(grp);
+  });
+}
+
+function drawLayered(svg) {
+  addDefs(svg);
+  // Group platforms by approximate y elevation bands (top -> bottom)
+  const sorted = [...platforms].sort((a, b) => a.y - b.y || a.x1 - b.x1);
+  const bands = [];
+  for (const p of sorted) {
+    let placed = false;
+    for (const band of bands) {
+      if (Math.abs(band.y - p.y) < 7.5) {
+        band.items.push(p);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) bands.push({ y: p.y, items: [p] });
+  }
+  const pos = {};
+  const topPad = 48, botPad = 48;
+  bands.forEach((band, bi) => {
+    const y = topPad + (bi / Math.max(1, bands.length - 1)) * (H - topPad - botPad);
+    band.items.sort((a, b) => a.x1 - b.x1);
+    const step = W / (band.items.length + 1);
+    band.items.forEach((p, ii) => {
+      pos[p.id] = { x: step * (ii + 1), y };
+    });
+  });
+
+  // Edges
+  for (const item of pairMap.values()) {
+    const hasSel = state.selected !== null;
+    const related = !hasSel || item.from === state.selected || (!state.outOnly && item.to === state.selected);
+    if (hasSel && !related) continue;
+    const activeKinds = [...item.kinds].filter(k => edgeEnabled({ kind: k }));
+    if (!activeKinds.length) continue;
+
+    const a = pos[item.from], b = pos[item.to];
+    const mainKind = activeKinds.includes("CLIMB_UP") || activeKinds.includes("CLIMB_DOWN")
+      ? "CLIMB_UP"
+      : (activeKinds.includes("DROP_DOWN") ? "DROP_DOWN" : "JUMP_UP");
+    const g = kindGroup(mainKind);
+    const col = kindColor(mainKind);
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const curve = item.from < item.to ? 0.16 : -0.16;
+    const cx = (a.x + b.x) / 2 - dy * curve;
+    const cy = (a.y + b.y) / 2 + dx * curve;
+
+    svg.appendChild(el("path", {
+      d: `M${a.x},${a.y} Q${cx},${cy} ${b.x},${b.y}`,
+      fill: "none",
+      stroke: col,
+      "stroke-width": state.selected ? 2.1 : (g === "climb" ? 2.8 : 1.0),
+      "stroke-opacity": state.selected ? 0.9 : (g === "climb" ? 0.9 : 0.25),
+      "marker-end": state.selected || g === "climb" ? `url(#arr-${g})` : "none",
+    }));
+  }
+
+  // Nodes
+  platforms.forEach((p, idx) => {
+    const col = PALETTE[idx % PALETTE.length];
+    const { x, y } = pos[p.id];
+    const isSel = state.selected === p.id;
+    const grp = el("g", { style: "cursor:pointer" });
+    grp.appendChild(el("circle", {
+      cx: x, cy: y, r: isSel ? 23 : 19,
+      fill: isSel ? col : "#1e293b",
+      stroke: col, "stroke-width": isSel ? 3 : 2
+    }));
+    grp.appendChild(el("text", {
+      x, y: y + 4, fill: isSel ? "#0f172a" : "#f8fafc",
+      "font-size": 12, "font-weight": 700, "text-anchor": "middle"
+    }, p.id));
+    grp.appendChild(el("text", {
+      x, y: y + 31, fill: "#64748b", "font-size": 9.5, "text-anchor": "middle"
+    }, `y=${p.y.toFixed(0)}`));
+    grp.addEventListener("click", () => selectPlatform(state.selected === p.id ? null : p.id));
+    svg.appendChild(grp);
+  });
+}
+
+function drawMatrix() {
+  const wrap = document.getElementById("matrixWrap");
+  let html = `<table class="matrix"><thead><tr><th>起↓ \\ 终→</th>`;
+  for (const p of platforms) html += `<th class="${state.selected === p.id ? 'sel' : ''}" data-p="${p.id}">${p.id}</th>`;
+  html += `</tr></thead><tbody>`;
+  for (const fromP of platforms) {
+    html += `<tr><th class="${state.selected === fromP.id ? 'sel' : ''}" data-p="${fromP.id}">${fromP.id}</th>`;
+    for (const toP of platforms) {
+      if (fromP.id === toP.id) {
+        html += `<td class="diag">—</td>`;
+        continue;
+      }
+      const item = pairMap.get(`${fromP.id}->${toP.id}`);
+      const activeKinds = item ? [...item.kinds].filter(k => edgeEnabled({ kind: k })) : [];
+      if (!activeKinds.length) {
+        html += `<td></td>`;
+        continue;
+      }
+      const hasJ = activeKinds.includes("JUMP_UP");
+      const hasD = activeKinds.includes("DROP_DOWN");
+      const hasC = activeKinds.some(k => k.startsWith("CLIMB"));
+      const code = (hasC ? "C" : "") + (hasJ ? "J" : "") + (hasD ? "D" : "");
+      let bg = "rgba(56,189,248,.25)", fg = "#7dd3fc";
+      if (hasC) { bg = "rgba(52,211,153,.35)"; fg = "#6ee7b7"; }
+      else if (hasJ && hasD) { bg = "rgba(167,139,250,.32)"; fg = "#ddd6fe"; }
+      else if (hasD) { bg = "rgba(251,146,60,.28)"; fg = "#fdba74"; }
+      const dim = state.selected && state.selected !== fromP.id && (state.outOnly || state.selected !== toP.id);
+      html += `<td class="cell" data-f="${fromP.id}" data-t="${toP.id}" style="background:${bg};color:${fg};opacity:${dim ? 0.18 : 1}">${code}</td>`;
+    }
+    html += `</tr>`;
+  }
+  html += `</tbody></table>`;
+  html += `<div class="legend-row"><span><b style="color:#7dd3fc">J</b> 仅 JUMP_UP</span><span><b style="color:#fdba74">D</b> 仅 DROP_DOWN</span><span><b style="color:#ddd6fe">JD</b> 上跳+下跳双向直达</span><span><b style="color:#6ee7b7">C</b> 含爬绳 (CLIMB)</span></div>`;
+  wrap.innerHTML = html;
+
+  wrap.querySelectorAll("th[data-p]").forEach(th => {
+    th.onclick = () => selectPlatform(state.selected === th.dataset.p ? null : th.dataset.p);
+  });
+  wrap.querySelectorAll("td.cell").forEach(td => {
+    td.onclick = () => selectPair(td.dataset.f, td.dataset.t);
+  });
+}
+
+function render() {
+  const svg = document.getElementById("stage");
+  const mWrap = document.getElementById("matrixWrap");
+  const hint = document.getElementById("viewHint");
+  svg.innerHTML = "";
+
+  if (state.view === "matrix") {
+    svg.style.display = "none";
+    mWrap.style.display = "block";
+    drawMatrix();
+    hint.textContent = "零交叉矩阵：行=出发平台，列=目标平台。点击任意彩色格子可看精确起跳/下跳区间与绳子 ID。";
+  } else {
+    mWrap.style.display = "none";
+    svg.style.display = "block";
+    if (state.view === "spatial") {
+      drawSpatial(svg, true);
+      hint.textContent = "按游戏小地图真实坐标绘制（Y 轴向下）。默认连线半透明防乱，点击任意平台仅看它的所有出入边。";
+    } else if (state.view === "geometry") {
+      drawSpatial(svg, false);
+      hint.textContent = `纯几何核对视图：只看 ${platforms.length} 条最终平台折线 + ${ropes.length} 根实际走过的绳；不再叠加推断连线。`;
+    } else {
+      drawLayered(svg);
+      hint.textContent = "按平台高度分层排布节点、按有向点对聚合最终边（观察优先、推断只补未观察范围），适合观察上下层级流向与高连接度枢纽。";
+    }
+  }
+}
+
+document.querySelectorAll("button.tab[data-view]").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll("button.tab[data-view]").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.view = btn.dataset.view;
+    render();
+  };
+});
+document.getElementById("fltJump").onchange = e => { state.showJump = e.target.checked; render(); };
+document.getElementById("fltDrop").onchange = e => { state.showDrop = e.target.checked; render(); };
+document.getElementById("fltClimb").onchange = e => { state.showClimb = e.target.checked; render(); };
+document.getElementById("fltOutOnly").onchange = e => { state.outOnly = e.target.checked; render(); };
+document.getElementById("btnClear").onclick = () => selectPlatform(null);
+
+render();
+</script>
+</body>
+</html>

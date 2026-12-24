@@ -17,7 +17,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent  # 本文件所在目录=项目根目录；其余目录都相对它定位
 ASSETS_DIR = PROJECT_ROOT / "assets"          # 运行时静态素材目录（名字牌模板 nameplate.png 等）
 DATA_DIR = PROJECT_ROOT / "data"              # 运行期学习/持久化数据（data/maps 地图、学习账本等）
-MODELS_DIR = PROJECT_ROOT / "models"          # ONNX 模型目录（视觉模型 models/mc_vision_v2.onnx）
+MODELS_DIR = PROJECT_ROOT / "models"          # ONNX 模型目录（视觉模型 models/mc_vision_v3s.onnx）
 
 # -----------------------------------------------------------------------------
 # 1. 窗口与屏幕采集（scripts/screen_capture.py；debug/main/record_map 等入口共用）
@@ -32,10 +32,10 @@ CAPTURE_REQUIRE_FOREGROUND = True        # True=每次抓帧前要求游戏窗�
 CAPTURE_FOCUS_WAIT_SEC = 5.0             # 抓帧时若游戏不在前台，等待用户点击切回游戏的最长秒数；超时抛错。仅 CAPTURE_REQUIRE_FOREGROUND=True 时生效
 
 # -----------------------------------------------------------------------------
-# 2. v2 单模型推理（models/mc_vision_v2.onnx；阈值由 scripts/vision.py 读取）
+# 2. v3s 单模型推理（models/mc_vision_v3s.onnx；阈值由 scripts/vision.py 读取）
 # -----------------------------------------------------------------------------
 ORT_PROVIDERS = ["DmlExecutionProvider"]  # ONNX Runtime 执行提供者优先级：优先 DirectML GPU，其次 CPU
-YOLO_INPUT_SIZE = 640                    # 模型输入为动态尺寸时回退的方形边长；mc_vision_v2 固定 640×640，正常从模型输入 shape 读取
+YOLO_INPUT_SIZE = 640                    # 模型输入为动态尺寸时回退的方形边长；mc_vision_v3s 固定 [1,3,608,1152]（高608×宽1152），正常从模型输入 shape 读取
 INFER_ROI = (0, 0, 1366, 700)            # 送模型的推理活动带 (x, y, 宽, 高)：整宽、顶部 700 行；底部约 68 行不推理
 YOLO_CONF_THRESHOLD = 0.50               # monster 类检测框置信度门槛：低于此分的候选丢弃
 YOLO_NMS_IOU_THRESHOLD = 0.30            # 同类检测框 NMS 的 IoU 阈值；只在同一类别内抑制

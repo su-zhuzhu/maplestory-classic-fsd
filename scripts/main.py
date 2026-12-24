@@ -5,7 +5,7 @@
     .venv\\Scripts\\python.exe scripts/main.py [--map path\\to\\platforms.json]
 
 职责：
-  * 感知（只读）：抓帧 -> mc_vision_v2 ONNX(DirectML) 仅 monster -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框；绳位姿只读地图。
+  * 感知（只读）：抓帧 -> mc_vision_v3s ONNX(DirectML) 仅 monster -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框；绳位姿只读地图。
   * 决策：navigator.Navigator 内部 UtilityDecider 降频打分（单列表、平台锁、UCB），执行层原频率产出 NavCommand/FightIntent。
   * 执行：NavCommand 交 keyboard_executor 原样播放；ATTACK 用 play_attack_async 在 D 真正按下前一刻用最新帧同平台目标重新校验/覆盖方向。
   * 学习（无命中归因/无 track_id）：D 真实按下时 HpBarSampler 绑定被选目标格子；按前目标附近无血条、按后窗口内新血条出现 = HIT，
@@ -113,7 +113,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
     models: list[vc.YoloOnnxModel] = []
     try:
         models.append(vc.YoloOnnxModel(
-            vc.MODEL_PATH, display_name="mc_vision_v2",
+            vc.MODEL_PATH, display_name=vc.MODEL_PATH.stem,
             conf_thresholds={"monster": vc.MONSTER_CONF_THRESHOLD},
             max_detections={"monster": vc.MAX_DETECTIONS["monster"]},
             nms_iou=vc.NMS_IOU_THRESHOLD,

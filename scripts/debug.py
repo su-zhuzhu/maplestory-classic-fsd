@@ -114,7 +114,7 @@ def _run_debug(args: argparse.Namespace) -> int:
         return 1
     try:
         model = YoloOnnxModel(
-            MODEL_PATH, display_name="mc_vision_v2",
+            MODEL_PATH, display_name=MODEL_PATH.stem,
             conf_thresholds={"monster": MONSTER_CONF_THRESHOLD},
             max_detections={"monster": MAX_DETECTIONS["monster"]},
             nms_iou=NMS_IOU_THRESHOLD,

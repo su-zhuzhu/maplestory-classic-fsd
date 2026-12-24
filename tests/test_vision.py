@@ -93,6 +93,52 @@ class MonsterOnlyDecodeTests(unittest.TestCase):
         self.assertEqual([(d.cls_name, round(d.conf, 2)) for d in dets], [("monster", 0.92), ("monster", 0.75)])
 
 
+class V3sModelGeometryTests(unittest.TestCase):
+    def test_default_model_is_v3s(self):
+        self.assertEqual(vc.MODEL_PATH, ROOT / "models" / "mc_vision_v3s.onnx")
+        self.assertTrue(vc.MODEL_PATH.is_file())
+
+    def test_non_square_608x1152_letterbox_and_roundtrip(self):
+        # 新模型输入 [1,3,608,1152] = 高608 × 宽1152；ROI 1366×700 等比缩到 1152×590，上下各补 9 行灰边
+        raw = np.zeros((1, 5, 16), dtype=np.float32)
+        raw[0, :, 0] = [550.0, 325.0, 100.0, 80.0, 0.90]   # [cx, cy, w, h, score]，模型输入坐标
+
+        class FakeSession:
+            def __init__(self):
+                self.fed = None
+
+            def run(self, output_names, feed):
+                self.fed = next(iter(feed.values()))
+                return [raw]
+
+        model = _bare_model()
+        model.input_name = "images"
+        model.output_names = ["output0"]
+        model.input_h, model.input_w = 608, 1152
+        model.session = FakeSession()
+        frame = np.zeros((768, 1366, 3), dtype=np.uint8)
+        dets = model.detect(frame)
+
+        blob = model.session.fed
+        self.assertEqual(blob.shape, (1, 3, 608, 1152))
+        self.assertEqual(blob.dtype, np.float32)
+        np.testing.assert_allclose(blob[0, :, :9, :], 114.0 / 255.0, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(blob[0, :, 599:, :], 114.0 / 255.0, rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(blob[0, :, 9:599, :], 0.0)   # 有效区来自 ROI，无拉伸、无左右灰边
+
+        _, _, roi_w, roi_h = vc.INFER_ROI
+        scale = min(1152 / roi_w, 608 / roi_h)
+        pad_top = (608 - int(round(roi_h * scale))) // 2
+        self.assertEqual(len(dets), 1)
+        self.assertEqual(dets[0].cls_name, "monster")
+        self.assertAlmostEqual(dets[0].conf, 0.90, places=5)
+        # 模型内 xyxy=(500,285,600,365) -> 反向 letterbox 回 ROI/客户区
+        self.assertAlmostEqual(dets[0].x1, 500.0 / scale, places=3)
+        self.assertAlmostEqual(dets[0].y1, (285.0 - pad_top) / scale, places=3)
+        self.assertAlmostEqual(dets[0].x2, 600.0 / scale, places=3)
+        self.assertAlmostEqual(dets[0].y2, (365.0 - pad_top) / scale, places=3)
+
+
 class CleanupResidueTests(unittest.TestCase):
     def test_obsolete_patrol_module_removed(self):
         self.assertFalse((SCRIPTS / "visual_patrol.py").exists())
