@@ -61,6 +61,168 @@ class RecordHelperTests(unittest.TestCase):
             self.assertNotIn("ropes", json.loads((Path(td) / "r.jsonl").read_text(encoding="utf-8")))
 
 
+class RecorderIdleGateTests(unittest.TestCase):
+    def _drive(self, gate, samples):
+        out = []
+        for t, dot, anchor, keys in samples:
+            skipped = gate.decide(t, dot, anchor, keys)
+            out.append((t, skipped))
+        return out
+
+    def test_only_empty_keys_and_all_coordinates_unchanged_are_throttled(self):
+        dt = 0.036
+        gate = rm.IdleWriteGate(4.0, confirm_samples=2)
+        dot, anchor = (25.0, 127.0), (683.0, 432.0)
+        samples = [(i * dt, dot, anchor, []) for i in range(28)]            # 1s 静止
+        samples += [(28 * dt, (25.5, 127.0), anchor, [])]                  # 仅世界 x 变
+        samples += [(29 * dt, (25.5, 127.0), (684.0, 432.0), [])]          # 仅锚点 x 变
+        samples += [(30 * dt, (25.5, 127.0), (684.0, 432.0), ["right"])]   # 仅按键出现
+        samples += [(31 * dt, None, anchor, [])]                           # 黄点缺失
+        samples += [(32 * dt, (25.5, 127.0), anchor, [])]                  # 恢复
+        out = self._drive(gate, samples)
+        written = [t for t, sk in out if sk is not None]
+        self.assertEqual(out[0][1], 0)
+        self.assertEqual(out[1][1], 0)
+        idle_written = [t for t in written if t < 28 * dt - 1e-9]
+        self.assertLess(len(idle_written), 10)
+        self.assertTrue(all(b - a <= 0.29 for a, b in zip(idle_written, idle_written[1:])), idle_written)
+        for t in (28 * dt, 29 * dt, 30 * dt, 31 * dt, 32 * dt):
+            self.assertIsNotNone(out[round(t / dt)][1], f"change at {t:.3f} must write immediately")
+        # 被略去的样本计数只挂在下一真实行；键/坐标变化行携带的是此前空闲的欠账。
+        changed_skipped = out[28][1]
+        self.assertGreaterEqual(changed_skipped, 1)
+        self.assertEqual(out[29][1], 0)
+        self.assertEqual(out[30][1], 0)
+        self.assertEqual(out[31][1], 0)
+
+    def test_reset_on_pause_makes_first_sample_write_again(self):
+        gate = rm.IdleWriteGate(4.0)
+        dot, anchor = (25.0, 127.0), (683.0, 432.0)
+        samples = [(i * 0.036, dot, anchor, []) for i in range(20)]
+        self._drive(gate, samples)
+        gate.reset()
+        self.assertEqual(gate.decide(1.0, dot, anchor, []), 0)
+
+    def test_idle_compression_restores_same_frames_and_map(self):
+        dt = 0.04
+        samples = []
+        for i in range(25):                                   # 静止 1s（含跳过帧）
+            samples.append((i * dt, (10.0, 40.0), (700.0, 400.0), []))
+        for i in range(25, 76):                               # 平稳右走 2s，绝不可略
+            samples.append((i * dt, (round((10.0 + (i - 25) * 0.5) * 2) / 2, 40.0), (700.0, 400.0), ["right"]))
+        for i in range(76, 101):                              # 松键后再静止
+            samples.append((i * dt, (35.5, 40.0), (700.0, 400.0), []))
+        for i in range(101, 111):                             # 无键被推动：坐标变，必须立即写
+            samples.append((i * dt, (35.5 + (i - 100) * 0.5, 40.0), (700.0, 400.0), []))
+        with tempfile.TemporaryDirectory() as td:
+            full, packed = Path(td) / "full.jsonl", Path(td) / "packed.jsonl"
+            wf, wp = rm.MapRecordingWriter(full), rm.MapRecordingWriter(packed)
+            gate = rm.IdleWriteGate(4.0, confirm_samples=2)
+            for t, dot, anchor, keys in samples:
+                wf.write(t, dot, anchor, keys)
+                sk = gate.decide(t, dot, anchor, keys)
+                if sk is not None:
+                    wp.write(t, dot, anchor, keys, idle_skipped=sk)
+            wf.close(); wp.close()
+            physical = packed.read_text(encoding="utf-8").splitlines()
+            self.assertLess(len(physical), len(samples) * 0.75)
+            self.assertTrue(any('"idle_skipped"' in line for line in physical))
+            fa, sa = bm.load_frames(full)
+            fb, sb = bm.load_frames(packed)
+            self.assertEqual(len(fa), len(fb))
+            self.assertGreater(sb["idle_restored_frames"], 0)
+            for a, b in zip(fa, fb):
+                self.assertAlmostEqual(a.t, b.t, places=9)
+                self.assertEqual((a.mx, a.my, a.ax, a.ay, a.keys), (b.mx, b.my, b.ax, b.ay, b.keys))
+            ma = bm.infer_map(fa); mb = bm.infer_map(fb)
+            self.assertEqual(ma[0], mb[0])
+            self.assertEqual(ma[1], mb[1])
+            self.assertEqual(ma[2], mb[2])
+
+
+class EvidencePriorityTests(unittest.TestCase):
+    @staticmethod
+    def _walk(frames, t0, x0, x1, y, *, speed=10.0, dt=0.04):
+        n = int(round((x1 - x0) / speed / dt)) + 1
+        for i in range(n):
+            x = round((x0 + speed * i * dt) * 2) / 2
+            frames.append(bm.RawFrame(round(t0 + i * dt, 4), x, y, 700.0, 400.0, frozenset(["right"])))
+
+    def test_later_walk_bridges_and_upgrades_fragments_to_one_continuous_platform(self):
+        y = 40.0
+        a = []; self._walk(a, 0.0, 10.0, 25.0, y)
+        c = []; self._walk(c, 0.0, 35.0, 50.0, y)
+        b = []; self._walk(b, 0.0, 28.0, 32.0, y)
+        def combine(parts):
+            out = []
+            for k, part in enumerate(parts):
+                off = 0.0 if not out else out[-1].t + 2.0
+                out.extend(bm.RawFrame(round(f.t + off, 4), f.mx, f.my, f.ax, f.ay, f.keys) for f in part)
+            return out
+        p_before, _, _ = bm.infer_map(combine([a, c]))
+        self.assertEqual(len(p_before), 2, "未走过的空档不能由推断跨接")
+        for order in ([a, c, b], [a, b, c], [b, a, c]):
+            pl, _, info = bm.infer_map(combine(order))
+            self.assertEqual(len(pl), 1, (order, pl))
+            p = pl[0]
+            self.assertFalse(p["is_slope"])
+            self.assertEqual((p["x1"], p["x2"], p["y"]), (10.0, 50.0, y))
+            self.assertEqual(p["points"], [[10.0, y], [50.0, y]])
+            self.assertEqual(info["platforms"], 1)
+
+    def test_same_x_different_height_layers_are_not_collapsed_by_interval_rule(self):
+        frames = []; self._walk(frames, 0.0, 10.0, 40.0, 40.0)
+        self._walk(frames, frames[-1].t + 2.0, 10.0, 40.0, 62.0)
+        pl, _, _ = bm.infer_map(frames)
+        self.assertEqual(sorted((p["x1"], p["x2"], p["y"]) for p in pl), [(10.0, 40.0, 40.0), (10.0, 40.0, 62.0)])
+
+    def test_jump_contributes_only_observed_takeoff_landing_and_never_platform(self):
+        low = {"id": "low", "x1": 0.0, "x2": 100.0, "y": 100.0, "points": [[0.0, 100.0], [100.0, 100.0]]}
+        high = {"id": "high", "x1": 70.0, "x2": 110.0, "y": 60.0, "points": [[70.0, 60.0], [110.0, 60.0]]}
+        # 手写状态验证提取器契约：只有 AIR_JUMP，不前处理成 GROUND；真实 infer_map 的 AIR_JUMP 样本不会进入拟合。
+        fr = [bm.RawFrame(0.0, 80.0, 100.0, 700.0, 400.0, frozenset()),
+              bm.RawFrame(0.04, 82.0, 95.0, 702.0, 392.0, frozenset(["right", "jump"])),
+              bm.RawFrame(0.08, 84.0, 80.0, 704.0, 370.0, frozenset(["right"])),
+              bm.RawFrame(0.12, 86.0, 70.0, 706.0, 355.0, frozenset(["right"])),
+              bm.RawFrame(0.16, 88.0, 60.0, 708.0, 350.0, frozenset(["right"])),
+              bm.RawFrame(0.20, 90.0, 60.0, 710.0, 350.0, frozenset(["right"]))]
+        st = [bm.GROUND] + [bm.AIR_JUMP] * 4 + [bm.GROUND]
+        obs, info = bm.extract_observed_jumps(fr, st, [low, high], bm.BuildConfig())
+        self.assertEqual(len(obs), 1)
+        self.assertEqual((obs[0]["from"], obs[0]["to"], obs[0]["kind"], obs[0]["direction"]), ("low", "high", "JUMP_UP", "right"))
+        self.assertEqual((info["jump_resolved"], info["jump_same_platform"]), (1, 0))
+        self.assertEqual(set(obs[0]), {"from", "to", "kind", "direction", "takeoff_ranges", "evidence"})
+        # 落点平台还没有任何走路证据：只报告未解析，不造平台/边。
+        obs2, info2 = bm.extract_observed_jumps(fr, st, [low], bm.BuildConfig())
+        self.assertEqual(obs2, [])
+        self.assertEqual(info2["jump_landing_unresolved"], 1)
+
+    def test_observed_jump_overrides_inferred_ranges_where_it_happened(self):
+        from navigator import NavigatorConfig, Platform, compute_platform_connectivity, map_data_from_document
+        doc = {"platforms": [
+            {"id": "low", "x1": 0.0, "x2": 120.0, "y": 100.0, "y_min": 100.0, "y_max": 100.0, "is_slope": False, "points": [[0.0, 100.0], [120.0, 100.0]]},
+            {"id": "high", "x1": 0.0, "x2": 120.0, "y": 95.0, "y_min": 95.0, "y_max": 95.0, "is_slope": False, "points": [[0.0, 95.0], [120.0, 95.0]]},
+        ], "ropes": []}
+        md = map_data_from_document(doc, source="unit")
+        cfg = NavigatorConfig()
+        plain = compute_platform_connectivity(md, cfg)["edges"]
+        inf = [e for e in plain if e["kind"] == "JUMP_UP" and e["from"] == "low" and e["to"] == "high" and e["direction"] == "right"]
+        self.assertTrue(inf and inf[0]["takeoff_ranges"], plain)
+        observed = [{"from": "low", "to": "high", "kind": "JUMP_UP", "direction": "right", "evidence": "observed_jump", "takeoff_ranges": [[20.0, 21.0]]}]
+        edges = compute_platform_connectivity(md, cfg, observed_edges=observed)["edges"]
+        obs = [e for e in edges if e.get("evidence") == "observed_jump"]
+        self.assertEqual(len(obs), 1)
+        self.assertEqual((obs[0]["takeoff_ranges"], obs[0]["direction"]), ([[20.0, 21.0]], "right"))
+        remainder = [e for e in edges if e.get("evidence") == "inferred" and e["from"] == "low" and e["to"] == "high" and e["direction"] == "right"]
+        for e in remainder:
+            for lo, hi in e["takeoff_ranges"]:
+                self.assertTrue(hi <= 20.0 + 1e-9 or lo >= 21.0 - 1e-9, ((lo, hi), "观察覆盖的起跳范围不得再输出几何猜测"))
+        inferred_all = [q for e in remainder for q in e["takeoff_ranges"]]
+        original_all = [q for e in inf for q in e["takeoff_ranges"]]
+        self.assertTrue(inferred_all, "观察未覆盖的范围仍可保留并明确标为推断")
+        self.assertLess(sum(b - a for a, b in inferred_all), sum(b - a for a, b in original_all))
+
+
 class RopeFreeCollectionTests(unittest.TestCase):
     def test_legacy_rope_keys_are_ignored_byte_for_byte_in_inferred_frames(self):
         legacy = {"t": 1.0, "mx": 31.0, "my": 35.0, "ax": 705.0, "ay": 400.0, "keys": ["up"],
@@ -306,10 +468,15 @@ class BuildMapTests(unittest.TestCase):
             r = subprocess.run([sys.executable, str(SCRIPTS / "build_map.py"), str(inp), "--out-dir", str(out_dir)], capture_output=True)
             self.assertEqual(r.returncode, 0, r.stderr[:500])
             json_path = out_dir / "测试坡.json"
-            png_path = out_dir / "测试坡_preview.png"
+            html_path = out_dir / "测试坡_preview.html"
             self.assertTrue(json_path.is_file())
-            self.assertTrue(png_path.is_file() and png_path.stat().st_size > 5000)
-            self.assertEqual(png_path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertTrue(html_path.is_file() and html_path.stat().st_size > 15000)
+            self.assertFalse((out_dir / "测试坡_preview.png").exists(), "不再生成 PNG 预览")
+            page = html_path.read_text(encoding="utf-8")
+            self.assertTrue(page.startswith("<!DOCTYPE html>"))
+            self.assertIn("测试坡 · 平台连通性多种视图对比", page)
+            self.assertIn("真实空间叠加图", page)
+            self.assertIn("分层拓扑有向图", page)
             doc = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(doc["map_name"], "测试坡")
             self.assertEqual(doc["coord_space"], "minimap")
@@ -344,34 +511,37 @@ class BuildMapTests(unittest.TestCase):
             self.assertEqual(kinds, {(lower.id, upper.id, "CLIMB_UP"), (upper.id, lower.id, "CLIMB_DOWN")})
 
 
-    def test_preview_shows_node_link_diagram_in_right_sidebar_not_on_map(self):
-        import cv2
-        import numpy as np
+    def test_preview_html_is_self_contained_and_embeds_final_map_for_all_views(self):
+        import re
         doc = json.loads((ROOT / "data" / "maps" / "魔法密林北郊.json").read_text(encoding="utf-8"))
         conn = doc.get("connectivity")
         self.assertIsInstance(conn, dict)
         self.assertGreater(len(conn.get("edges") or []), 0)
         with tempfile.TemporaryDirectory() as td:
-            plain, with_graph = Path(td) / "plain.png", Path(td) / "node_link.png"
-            bm.render_preview([], doc["platforms"], doc["ropes"], plain, title="preview test")
-            bm.render_preview([], doc["platforms"], doc["ropes"], with_graph, title="preview test", connectivity=conn)
-            for path in (plain, with_graph):
-                self.assertEqual(path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
-                self.assertGreater(path.stat().st_size, 10000)
-            self.assertNotEqual(plain.read_bytes(), with_graph.read_bytes(), "Node-Link Diagram 必须真正画进预览 PNG")
-            image = cv2.imread(str(with_graph))
-            self.assertIsNotNone(image)
-            height, width = image.shape[:2]
-            rgb = image[:, :, ::-1].astype("int16")
-            # 三类有向连线主色只应出现在右侧图例下方的 Node-Link 侧栏，不能覆盖在地图本体上。
-            for name, target, minimum in (("JUMP teal", (0, 137, 123), 30), ("DROP purple", (142, 36, 170), 60), ("CLIMB blue", (21, 101, 192), 12)):
-                diff = abs(rgb - np.array(target, dtype="int16")).max(axis=2)
-                ys, xs = np.where(diff <= 12)
-                self.assertGreaterEqual(len(xs), minimum, name)
-                self.assertGreater(xs.min(), width * 0.80, f"{name} 应只在右侧 Node-Link 区域，不应叠在左侧地图上")
-                self.assertLess(xs.max(), width * 0.995, name)
-                self.assertGreater(ys.min(), height * 0.10, name)
-                self.assertLess(ys.max(), height * 0.60, name)
+            out = Path(td) / "preview.html"
+            bm.render_preview([], doc["platforms"], doc["ropes"], out, title="魔法密林北郊", connectivity=conn)
+            page = out.read_text(encoding="utf-8")
+        self.assertNotIn("__MAP_DATA__", page)
+        self.assertNotIn("__MAP_TITLE__", page)
+        self.assertNotRegex(page, r"<script[^>]+src=|<link[^>]+href=|@import|url\(['\"]?https?://")
+        m = re.search(r"^const MAP_DATA = (.*);\s*$", page, re.M)
+        self.assertIsNotNone(m)
+        embedded = json.loads(m.group(1))
+        self.assertEqual(embedded, doc)
+        # 四个视图并存；真实空间、分层有向图均由注入数据动态渲染，不含 demo 的魔法密林硬编码坐标。
+        for marker in ("1. 真实空间叠加图", "邻接矩阵", "3. 分层拓扑有向图", "纯平台/绳子骨架",
+                       "function drawSpatial", "function drawLayered", "const _bounds =", "const _gridStep =",
+                       "observed_jump", "inferred"):
+            self.assertIn(marker, page)
+        self.assertNotIn("p14 / p15 高度贴合易抖动", page)
+        self.assertNotIn("const minX = 6, maxX = 132", page)
+        # HTML 转义与脚本闭合安全：任意地图名不能注入标签或提前结束 data script。
+        with tempfile.TemporaryDirectory() as td:
+            evil = Path(td) / "evil.html"
+            bm.render_preview([], doc["platforms"], doc["ropes"], evil, title="</script><b>x&y</b>", connectivity=conn)
+            text = evil.read_text(encoding="utf-8")
+        self.assertIn("<title>&lt;/script&gt;&lt;b&gt;x&amp;y&lt;/b&gt;", text)
+        self.assertEqual(text.count("</script>"), 1)
 
     def test_no_bottom_floor_connectivity_guess_two_walked_ends_stay_separate(self):
         """删除底部连通推断：即使中间有绳底落在同层，也只输出实际持续2s走过的左右两段平地，不跨空档造整条底地板。"""
@@ -444,8 +614,9 @@ class BuildMapTests(unittest.TestCase):
             self.assertEqual(rc, 0, log)
             maps = sorted(p.name for p in (data_dir / "maps").glob("*.json"))
             self.assertEqual(maps, ["乙图.json", "甲图.json"])
-            self.assertTrue((data_dir / "maps" / "甲图_preview.png").is_file())
-            self.assertTrue((data_dir / "maps" / "乙图_preview.png").is_file())
+            self.assertTrue((data_dir / "maps" / "甲图_preview.html").is_file())
+            self.assertTrue((data_dir / "maps" / "乙图_preview.html").is_file())
+            self.assertEqual(list((data_dir / "maps").glob("*.png")), [], "批处理也不再写预览 PNG")
             self.assertFalse((data_dir / "maps" / "不应生成.json").exists())
             self.assertIn("批量完成", log)
             # 指定目录等价于该目录全部（忽略子目录）；显式单文件仍可用

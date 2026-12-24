@@ -71,8 +71,42 @@ def _static_drop_ranges(src: Platform, dst: Platform, platforms: Sequence[Platfo
     return _true_x_intervals(lo, hi, ok)
 
 
-def compute_platform_connectivity(map_data: MapData, config: NavigatorConfig | None = None) -> dict:
-    """离线生成待写入 map.json 的 connectivity 文档。纯函数，只读最终平台/绳子和物理阈值。"""
+def _merge_ranges(ranges, gap: float = 1e-9) -> list[tuple[float, float]]:
+    out: list[list[float]] = []
+    for lo, hi in sorted((float(a), float(b)) for a, b in ranges):
+        if hi < lo:
+            continue
+        if out and lo <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [(a, b) for a, b in out]
+
+
+def _subtract_ranges(ranges, blocked) -> list[tuple[float, float]]:
+    """从推断区间中扣掉已有跳跃观察覆盖的范围，返回剩余未观察部分。"""
+    out = [(float(a), float(b)) for a, b in ranges]
+    for blo, bhi in blocked:
+        nxt: list[tuple[float, float]] = []
+        for lo, hi in out:
+            if bhi <= lo + 1e-9 or blo >= hi - 1e-9:
+                nxt.append((lo, hi))
+                continue
+            if blo > lo + 1e-9:
+                nxt.append((lo, blo))
+            if bhi < hi - 1e-9:
+                nxt.append((bhi, hi))
+        out = nxt
+    return out
+
+
+def compute_platform_connectivity(map_data: MapData, config: NavigatorConfig | None = None,
+                                  observed_edges: tuple[dict, ...] | list[dict] = ()) -> dict:
+    """离线生成 map.json 连通图。优先级：实际跳跃观察 > 几何推断；推断只补观察未覆盖范围。
+
+    observed_edges 由 build_map 从 AIR_JUMP 起落点提取；纯几何调用方不传时保持旧输出语义。
+    observed 同时存在会裁剪同源同起跳范围内的几何猜测，避免同一位置同时输出互相竞争的多条线。
+    """
     cfg = config or NavigatorConfig()
     platforms = tuple(map_data.platforms)
     ropes = tuple(map_data.ropes)
@@ -86,6 +120,39 @@ def compute_platform_connectivity(map_data: MapData, config: NavigatorConfig | N
         low, high = ends
         ropes_by_pair.setdefault((str(low.id), str(high.id), CLIMB_UP), []).append(str(rope.id))
         ropes_by_pair.setdefault((str(high.id), str(low.id), CLIMB_DOWN), []).append(str(rope.id))
+    # 已观察跳跃：按源/类型/方向汇总真实起跳区间；落点平台由最终走路平台解析，未解析的调用方不会传入。
+    obs_by_key: dict[tuple[str, str, str, str | None], list[list[float]]] = {}
+    for ob in observed_edges or ():
+        kind = str(ob.get("kind"))
+        direction = None if kind == DROP_DOWN else str(ob.get("direction", DIR_RIGHT))
+        key = (str(ob.get("from")), str(ob.get("to")), kind, direction)
+        raw = ob.get("takeoff_ranges") if kind == JUMP_UP else ob.get("drop_ranges")
+        obs_by_key.setdefault(key, []).extend([float(a), float(b)] for a, b in (raw or ()))
+    # 观察占用的起跳范围：只裁剪同源推断，不跨源平台误伤。普通跳只裁剪同方向的 JUMP_UP；
+    # down+jump 明确说明该范围没有向上跳，连带裁剪同源两个方向的 JUMP_UP 推断。
+    blocked_jump: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    blocked_drop: dict[str, list[tuple[float, float]]] = {}
+    for (sid, _did, kind, direction), rs in obs_by_key.items():
+        merged = _merge_ranges(rs)
+        if kind == JUMP_UP:
+            blocked_jump.setdefault((sid, str(direction)), []).extend(merged)
+        elif kind == DROP_DOWN:
+            blocked_drop.setdefault(sid, []).extend(merged)
+            for d in (DIR_RIGHT, DIR_LEFT):
+                blocked_jump.setdefault((sid, d), []).extend(merged)
+
+    observed_out: list[dict] = []
+    for (sid, did, kind, direction) in sorted(obs_by_key, key=lambda k: (k[0], k[2], k[3] or "", k[1])):
+        rs = _merge_ranges(obs_by_key[(sid, did, kind, direction)])
+        if not rs:
+            continue
+        edge = {"from": sid, "to": did, "kind": kind,
+                "takeoff_ranges" if kind == JUMP_UP else "drop_ranges": [[round(a, 4), round(b, 4)] for a, b in rs],
+                "evidence": "observed_jump"}
+        if kind == JUMP_UP:
+            edge["direction"] = direction
+        observed_out.append(edge)
+
     edges: list[dict] = []
     for src in platforms:
         for dst in platforms:
@@ -93,17 +160,22 @@ def compute_platform_connectivity(map_data: MapData, config: NavigatorConfig | N
                 continue
             for direction in (DIR_RIGHT, DIR_LEFT):
                 ranges = _static_jump_takeoff_ranges(src, dst, direction, cfg)
+                ranges = _subtract_ranges(ranges, blocked_jump.get((str(src.id), direction), ()))
                 if ranges:
                     edges.append({"from": str(src.id), "to": str(dst.id), "kind": JUMP_UP, "direction": direction,
-                                  "takeoff_ranges": [[round(a, 4), round(b, 4)] for a, b in ranges]})
-            drops = _static_drop_ranges(src, dst, platforms)
+                                  "takeoff_ranges": [[round(a, 4), round(b, 4)] for a, b in ranges],
+                                  "evidence": "inferred"})
+            drops = _subtract_ranges(_static_drop_ranges(src, dst, platforms), blocked_drop.get(str(src.id), ()))
             if drops:
                 edges.append({"from": str(src.id), "to": str(dst.id), "kind": DROP_DOWN,
-                              "drop_ranges": [[round(a, 4), round(b, 4)] for a, b in drops]})
+                              "drop_ranges": [[round(a, 4), round(b, 4)] for a, b in drops],
+                              "evidence": "inferred"})
             for kind in (CLIMB_UP, CLIMB_DOWN):
                 rids = ropes_by_pair.get((str(src.id), str(dst.id), kind), [])
                 if rids:
-                    edges.append({"from": str(src.id), "to": str(dst.id), "kind": kind, "rope_ids": list(rids)})
+                    edges.append({"from": str(src.id), "to": str(dst.id), "kind": kind, "rope_ids": list(rids),
+                                  "evidence": "observed_traversal"})
+    edges = observed_out + edges
     return {
         "version": CONNECTIVITY_VERSION,
         "params": {

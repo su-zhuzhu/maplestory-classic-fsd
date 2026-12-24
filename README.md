@@ -54,7 +54,7 @@ python -m venv .venv
 # 只读录制：自动识别小地图名 -> data\recordings\<地图名>.jsonl；游戏不在前台自动暂停采样；Ctrl+C 保存
 .venv\Scripts\python.exe scripts\record_map.py
 
-# 离线批量：处理 data\recordings 顶层全部 *.jsonl -> data\maps\<地图名>.json + <地图名>_preview.png
+# 离线批量：处理 data\recordings 顶层全部 *.jsonl -> data\maps\<地图名>.json + 自包含的 <地图名>_preview.html（真实空间叠加、邻接矩阵、分层拓扑有向图、纯平台/绳骨架；不再生成 PNG）
 .venv\Scripts\python.exe scripts\build_map.py
 
 - 录制内容为每帧的锚点/黄点/按住键/绳框数值，不保存游戏截图；`record_map.py` 只读键盘钩子，不注入按键。
@@ -76,7 +76,7 @@ python -m venv .venv
 │   ├── learned_attack_ranges.json # D 技能射程学习进度（运行期自动读写；仓库附当前快照）
 │   ├── maps/
 │   │   ├── 魔法密林北郊.json       # build_map 输出的平台折线/绳子拓扑
-│   │   └── 魔法密林北郊_preview.png
+│   │   └── 魔法密林北郊_preview.html
 │   └── recordings/
 │       └── 魔法密林北郊.jsonl      # record_map 原始录制（约 5000 帧数值轨迹）
 ├── models/
@@ -124,7 +124,7 @@ python -m venv .venv
 
 - 改参数先看 `config.py`：窗口标题、期望客户区尺寸、抓屏后端、置信度阈值、名字牌阈值、受击证据阈值、同层容差与目标切换改善量都在这里；决策层动作阈值集中在 `navigator.NavigatorConfig`。
 - `data/learned_attack_ranges.json` 是运行期学习状态，`main.py` 实机会更新它；仓库附带的是一份已探测过的快照，想从空白开始可自行备份后删除（程序会重新创建）。测试不会改它。
-- 新增地图的推荐流程：`record_map.py` 录制 → `build_map.py` 生成并检查 `_preview.png` → `debug.py` 只读确认选怪/换层 → `main.py --map ...` 小范围试跑。不同地图的小地图面板尺寸可能不同，黄点 ROI 为逐帧动态测量。
+- 新增地图的推荐流程：`record_map.py` 录制 → `build_map.py` 生成并检查 `_preview.html` → `debug.py` 只读确认选怪/换层 → `main.py --map ...` 小范围试跑。不同地图的小地图面板尺寸可能不同，黄点 ROI 为逐帧动态测量。
 - 回归素材 `assets/full.png`、`assets/minimap_magic_forest_north.png` 是游戏内截图，包含游戏角色/NPC 名称等画面内容；若公开仓库前需要脱敏，请同步评估依赖像素的回归测试。
 
 ## License

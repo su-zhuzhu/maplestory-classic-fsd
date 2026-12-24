@@ -3,10 +3,11 @@
 
 每帧原样写入一行 JSONL（约 20~30Hz，默认 25Hz，不做滤波/猜测/补帧/丢帧）：
     {"t": 相对秒, "mx": 黄点x|null, "my": 黄点y|null, "ax": 名字牌锚点x|null, "ay": ...,
-     "keys": ["up", "jump"]}
+     "keys": ["up", "jump"]}；压缩过的下一行可多一个 "idle_skipped": N，表示此前略写了 N 个完全相同的空闲样本。
 
 复用：ScreenCapturer(dxcam 优先) / ProgressiveNameplateAnchor / MinimapYellowDotProvider.detect_dot /
 不加载任何视觉模型、不识别绳；只用玩家位置与按键轨迹，供 build_map 离线推断平台和走过的绳。键盘用 pynput 只读 Listener，不注入/不拦截按键。
+空闲只降写盘：仍原频率抓帧/读键/读位置；keys 为空且四个坐标连续未变时，确认后降到 2~5Hz 写心跳，按键或任一坐标变化当拍恢复全速。
 游戏窗口不在前台时暂停写盘（不采样），回到前台继续；Ctrl+C 保存并退出。默认 OCR 小地图左上角地图名，
 直接输出 data/recordings/<map_name>.jsonl；同名文件**有则追加、无则新建**（不覆盖旧数据），追加段的时间 t
 自动接在文件已有最大 t 之后（间隔 APPEND_TIME_GAP_SEC），保证 build_map 按 t 排序/分段不会把两次录制混在一起。
@@ -115,9 +116,9 @@ class KeyState:
                 pass
 
 
-def build_record(t: float, dot, anchor_xy, keys: list[str]) -> dict:
-    """一行记录的唯一构造处：缺什么写 null/[]，不猜、不沿用旧值。"""
-    return {
+def build_record(t: float, dot, anchor_xy, keys: list[str], *, idle_skipped: int = 0) -> dict:
+    """一行记录的唯一构造处：缺什么写 null/[]，不猜、不沿用旧值。idle_skipped 仅在已压缩空闲帧时写出。"""
+    rec = {
         "t": float(t),
         "mx": None if dot is None else float(dot[0]),
         "my": None if dot is None else float(dot[1]),
@@ -125,6 +126,78 @@ def build_record(t: float, dot, anchor_xy, keys: list[str]) -> dict:
         "ay": None if anchor_xy is None else float(anchor_xy[1]),
         "keys": list(keys),
     }
+    skipped = int(idle_skipped)
+    if skipped < 0 or isinstance(idle_skipped, bool):
+        raise ValueError("idle_skipped 必须是非负整数")
+    if skipped:
+        rec["idle_skipped"] = skipped
+    return rec
+
+
+class IdleWriteGate:
+    """决定每拍是否落盘；不做抓帧/识别，不改样本内容。
+
+    decide(now, dot, anchor_xy, keys) 返回 None=本拍不写（空闲略过），否则返回应写出的
+    idle_skipped 计数（此前被略去的空闲样本数；0 表示未压缩）。坐标必须有效且四者与上一拍
+    完全相同、keys 为空才算空闲；任何变化/按键当拍立即写并重置。确认样本数内全写，此后按
+    idle_hz 写真实采样心跳。
+    """
+
+    def __init__(self, idle_hz: float = 4.0, *, confirm_samples: int = 2) -> None:
+        hz = float(idle_hz)
+        if not math.isfinite(hz) or hz <= 0.0:
+            raise ValueError(f"idle_hz 必须是正有限数，实际 {idle_hz!r}")
+        if isinstance(confirm_samples, bool) or int(confirm_samples) < 1:
+            raise ValueError("confirm_samples 必须 >=1")
+        self.idle_hz = hz
+        self.confirm_samples = int(confirm_samples)
+        self.interval = 1.0 / hz
+        self.reset()
+
+    def reset(self) -> None:
+        self._prev_state = None
+        self._streak = 0
+        self._pending = 0
+        self._last_write_at = None
+
+    def _emit(self, now: float) -> int:
+        skipped = self._pending
+        self._pending = 0
+        self._last_write_at = float(now)
+        return skipped
+
+    def decide(self, now: float, dot, anchor_xy, keys) -> int | None:
+        now = float(now)
+        if dot is not None:
+            try:
+                mx, my = float(dot[0]), float(dot[1])
+                ax = None if anchor_xy is None else float(anchor_xy[0])
+                ay = None if anchor_xy is None else float(anchor_xy[1])
+                valid_dot = math.isfinite(mx) and math.isfinite(my)
+                valid_anchor = (ax is None or math.isfinite(ax)) and (ay is None or math.isfinite(ay))
+            except (TypeError, ValueError, IndexError):
+                valid_dot = valid_anchor = False
+                mx = my = ax = ay = None
+            state = (mx, my, ax, ay)
+        else:
+            valid_dot = False
+            state = None
+        idle = valid_dot and valid_anchor and not keys
+        if not idle:
+            self._prev_state = None
+            self._streak = 0
+            return self._emit(now)
+        if state == self._prev_state:
+            self._streak += 1
+        else:
+            self._prev_state = state
+            self._streak = 1
+        if self._streak <= self.confirm_samples or self._last_write_at is None:
+            return self._emit(now)
+        if now - self._last_write_at + 1e-9 >= self.interval:
+            return self._emit(now)
+        self._pending += 1
+        return None
 
 
 def inspect_recording_file(path: str | Path | None) -> tuple[int, float | None]:
@@ -201,14 +274,14 @@ class MapRecordingWriter:
     def created(self) -> bool:
         return not self.existed
 
-    def write(self, elapsed: float, dot, anchor_xy, keys) -> dict:
+    def write(self, elapsed: float, dot, anchor_xy, keys, *, idle_skipped: int = 0) -> dict:
         if self.closed:
             raise ValueError("MapRecordingWriter 已关闭")
         elapsed = float(elapsed)
         if not math.isfinite(elapsed):
             raise ValueError(f"elapsed 必须是有限秒数，实际 {elapsed!r}")
         t = self.time_offset + max(0.0, elapsed)
-        rec = build_record(t, dot, anchor_xy, list(keys or ()))
+        rec = build_record(t, dot, anchor_xy, list(keys or ()), idle_skipped=idle_skipped)
         self._fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
         self._fh.flush()
         self.lines_written += 1
@@ -283,6 +356,7 @@ def run_record(args) -> int:
     next_debug_at = 0.0
     writer: MapRecordingWriter | None = None
     out_path: Path | None = None
+    idle_gate = IdleWriteGate(float(args.idle_hz))
     print(f"[record] 只读录制就绪（不发任何键）| {float(args.hz):g}Hz | 无视觉标注 | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}", flush=True)
 
     try:
@@ -336,6 +410,7 @@ def run_record(args) -> int:
                 if not in_game:
                     if active:
                         active = False
+                        idle_gate.reset()
                         print(f"[record] 暂停：游戏窗口失去前台，已写 {lines} 行；回到前台继续。", flush=True)
                     time.sleep(0.05)
                     continue
@@ -374,9 +449,13 @@ def run_record(args) -> int:
                 print(f"[debug] 名字牌={'O' if name_ok else 'X'} 黄点={'O' if dot_ok else 'X'} x={x_txt} y={y_txt}", flush=True)
                 next_debug_at = now_perf + 1.0     # 录制仍按 --hz；debug 仅每秒一行
             if not ke.game_is_foreground(title, hwnd):
+                idle_gate.reset()
                 continue
-            writer.write(sample_t, dot, None if ax is None else (ax, ay), held_now)
-            lines += 1
+            anchor_now = None if ax is None else (ax, ay)
+            skipped = idle_gate.decide(sample_t, dot, anchor_now, held_now)
+            if skipped is not None:
+                writer.write(sample_t, dot, anchor_now, held_now, idle_skipped=skipped)
+                lines += 1
             next_tick = max(next_tick + period, time.perf_counter())
             remain = next_tick - time.perf_counter()
             if remain > 0:
@@ -412,6 +491,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="只读地图录制：自动OCR小地图地图名，每帧原样写 data/recordings/<map_name>.jsonl")
     parser.add_argument("--name", default=None, help="诊断用可选覆盖；默认不填，自动读取小地图左上角地图名")
     parser.add_argument("--hz", type=float, default=25.0, help="采样频率，默认25（建议20~30）")
+    parser.add_argument("--idle-hz", type=float, default=4.0, help="无按键且坐标连续不变时的心跳写盘频率（2~5Hz，默认4）；抓帧不降频")
     parser.add_argument("--debug", action="store_true", help="可选：每秒打印一行 名字牌=O/X 黄点=O/X x= y=（不影响录制帧率）")
     parser.add_argument("--out-dir", default=None, help="输出目录（默认 data/recordings）")
     parser.add_argument("--no-elevate", action="store_true", help="诊断用：不提权（可能读不到提权游戏的按键）")
@@ -420,6 +500,10 @@ def main() -> int:
     args = parser.parse_args()
     if not (5.0 <= float(args.hz) <= 60.0):
         parser.error("--hz 需在 5~60")
+    if not (2.0 <= float(args.idle_hz) <= 5.0):
+        parser.error("--idle-hz 需在 2~5")
+    if float(args.idle_hz) > float(args.hz):
+        parser.error("--idle-hz 不得高于采样 --hz")
     if not args.no_elevate and not ke.is_process_elevated():
         print("[record] 当前非管理员：只读键盘钩子监听提权游戏需同权限，即将请求 UAC 提权（本脚本只读，不发送任何按键）。", flush=True)
         ok, err = relaunch_elevated(__file__, sys.argv[1:])

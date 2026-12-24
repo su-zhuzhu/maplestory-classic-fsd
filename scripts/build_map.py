@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""scripts/build_map.py —— 离线把 record_map JSONL 推断为可走地面折线平台（平地/缓坡）+ 绳子：data/maps/<地图>.json + preview.png。
+"""scripts/build_map.py —— 离线把 record_map JSONL 推断为可走地面折线平台（平地/缓坡）+ 绳子：data/maps/<地图>.json + preview.html（不再生成 PNG）。
 
 平台推断（2026-12-22 四步重构）：
   1. 帧级动作状态标注，严格剔除非地面帧：
@@ -68,6 +68,7 @@ class BuildConfig:
     rope_climb_speed_max_mm_s: float = 9.0            # 实测 up+jump 起跳/离绳下坠约 15~28mm/s
     rope_anchor_snap_tol_mm: float = 6.0
     rope_anchor_x_margin_mm: float = 2.0
+    observed_takeoff_halfwidth_mm: float = 0.25   # 实际起跳点的测量不确定带；观察区间覆盖的推断被裁剪
     # ---- 帧级动作状态标注 ----
     jump_stable_window_sec: float = 0.16      # 落地确认：世界 y 需连续稳定这么久（约4帧@25Hz）
     jump_stable_my_range_mm: float = 1.4      # 稳定窗内 my 极差容差（抗小地图 ±1mm 量化抖动）
@@ -158,8 +159,9 @@ class FlatCluster:
 # 1. 读日志
 # =============================================================================
 def load_frames(path: str | Path) -> tuple[list[RawFrame], dict]:
-    stats = {"lines": 0, "bad_lines": 0, "missing_dot": 0}
+    stats = {"lines": 0, "bad_lines": 0, "missing_dot": 0, "idle_skipped_lines": 0, "idle_restored_frames": 0}
     frames: list[tuple[float, int, RawFrame]] = []
+    prev_phys: RawFrame | None = None
     with open(path, "r", encoding="utf-8") as fh:
         for lineno, line in enumerate(fh):
             s = line.strip()
@@ -199,7 +201,22 @@ def load_frames(path: str | Path) -> tuple[list[RawFrame], dict]:
             raw_keys = obj.get("keys") if isinstance(obj.get("keys"), list) else []
             keys = frozenset(str(k).strip().lower() for k in raw_keys)
             # 攀爬只来自轨迹与按键 telemetry；旧录制即使带 ropes 键也不解析、不读取。
-            frames.append((t, lineno, RawFrame(t, mx, my, ax, ay, keys)))
+            raw = RawFrame(t, mx, my, ax, ay, keys)
+            # 空闲写盘压缩：N 个被略去的样本必为空闲、坐标与上一真实样本完全相同（keys 为空）。
+            # 仅在内存里按真实时间区间均匀恢复，当前物理行的实际读数原样保留；旧录制没有该键。
+            skipped_raw = obj.get("idle_skipped", 0)
+            skipped = 0
+            if isinstance(skipped_raw, int) and not isinstance(skipped_raw, bool) and skipped_raw > 0:
+                skipped = skipped_raw
+            if skipped and prev_phys is not None and t > prev_phys.t:
+                stats["idle_skipped_lines"] += 1
+                stats["idle_restored_frames"] += skipped
+                span = t - prev_phys.t
+                for j in range(1, skipped + 1):
+                    tj = prev_phys.t + span * j / (skipped + 1)
+                    frames.append((tj, lineno, RawFrame(tj, prev_phys.mx, prev_phys.my, prev_phys.ax, prev_phys.ay, frozenset())))
+            frames.append((t, lineno, raw))
+            prev_phys = raw
     frames.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in frames], stats
 
@@ -836,6 +853,7 @@ def build_platforms(frames: list[RawFrame], rope_runs: list[RopeRun], cfg: Build
         p["id"] = f"p{idx}"
         p.pop("_sources", None)
     info = dict(act_info)
+    info["_states"] = states
     info.update({
         "stable_episodes": len(tracks) + dust,          # 兼容旧键：连续地面轨迹段总数
         "qualified_seeds": seeds,                        # 兼容旧键：通过跨度过滤的地面轨迹数
@@ -865,6 +883,73 @@ def _anchor_platform(anchor: tuple[float, float], platforms: list[dict], cfg: Bu
         if best_key is None or key < best_key:
             best_key, best = key, p
     return best
+
+
+def extract_observed_jumps(frames: list[RawFrame], states: list[str], platforms: list[dict],
+                           cfg: BuildConfig) -> tuple[list[dict], dict]:
+    """从 AIR_JUMP 段提取实际起跳→落稳证据；弧线不产生任何平台样本。
+
+    只接受前后都明确是 GROUND、起落点都能吸附最终走路平台的跨平台跳跃。落点未被
+    平稳走过时仅计入未解析观察，不伪造平台；补录走路后全量重建即可解析成观察边。
+    """
+    out: list[dict] = []
+    stats = {"jump_episodes": 0, "jump_resolved": 0, "jump_landing_unresolved": 0,
+             "jump_same_platform": 0, "jump_unbounded": 0}
+    n = len(frames)
+    i = 0
+    half = float(cfg.observed_takeoff_halfwidth_mm)
+    while i < n:
+        if states[i] != AIR_JUMP:
+            i += 1
+            continue
+        start = i
+        while i < n and states[i] == AIR_JUMP:
+            i += 1
+        end = i                                   # exclusive
+        stats["jump_episodes"] += 1
+        if start == 0 or end >= n:
+            stats["jump_unbounded"] += 1
+            continue
+        take_i, land_i = start - 1, end - 1
+        if states[take_i] != GROUND or states[end] != GROUND:
+            stats["jump_unbounded"] += 1
+            continue
+        take, land = frames[take_i], frames[land_i]
+        src = _anchor_platform((take.mx, take.my), platforms, cfg)
+        dst = _anchor_platform((land.mx, land.my), platforms, cfg)
+        if src is None:
+            stats["jump_unbounded"] += 1
+            continue
+        if dst is None:
+            stats["jump_landing_unresolved"] += 1
+            continue
+        if str(src["id"]) == str(dst["id"]):
+            stats["jump_same_platform"] += 1
+            continue
+        first_keys = frames[start].keys
+        kind = "DROP_DOWN" if "down" in first_keys else "JUMP_UP"
+        dx = float(land.mx) - float(take.mx)
+        seen = set().union(*(frames[k].keys for k in range(start, end)))
+        # 实际按住的方向键优先于落点差值（空中可松键/被击退）；方向键不唯一时才用落点符号。
+        if "right" in seen and "left" not in seen:
+            direction = "right"
+        elif "left" in seen and "right" not in seen:
+            direction = "left"
+        elif dx < -0.2:
+            direction = "left"
+        else:
+            direction = "right"
+        x = float(take.mx)
+        rng = [[round(x - half, 4), round(x + half, 4)]]
+        edge = {"from": str(src["id"]), "to": str(dst["id"]), "kind": kind, "evidence": "observed_jump"}
+        if kind == "JUMP_UP":
+            edge["direction"] = direction
+            edge["takeoff_ranges"] = rng
+        else:
+            edge["drop_ranges"] = rng
+        out.append(edge)
+        stats["jump_resolved"] += 1
+    return out, stats
 
 
 def build_ropes(rope_out: list[dict], platforms: list[dict], cfg: BuildConfig) -> list[dict]:
@@ -901,6 +986,10 @@ def infer_map(frames: list[RawFrame], cfg: BuildConfig | None = None) -> tuple[l
     cfg = cfg or BuildConfig()
     runs = detect_rope_runs(frames, cfg)
     platforms, info = build_platforms(frames, runs, cfg)
+    states = info.pop("_states", [])
+    observed, obs_stats = extract_observed_jumps(frames, states, platforms, cfg)
+    info.update(obs_stats)
+    info["observed_transitions"] = observed
     rope_out = merge_rope_runs(runs, cfg)
     ropes = build_ropes(rope_out, platforms, cfg)
     return platforms, ropes, info
@@ -909,131 +998,26 @@ def infer_map(frames: list[RawFrame], cfg: BuildConfig | None = None) -> tuple[l
 # =============================================================================
 # 4. 预览图（蓝色平地 + 橙色斜坡折线 + 绿色竖绳 + 原始轨迹淡色点）
 # =============================================================================
-def render_preview(frames: list[RawFrame], platforms: list[dict], ropes: list[dict], out_png: Path, title: str = "Map preview",
-                   connectivity: dict | None = None) -> None:
-    """原始轨迹/平台/绳子底图保持纯净；传入 map.json 的 connectivity 时，只在右侧图例下方增加一个
-    Node-Link Diagram（节点=平台，带箭头连线=有向可达关系），不往地图本体上叠连通箭头/标签。"""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
+PREVIEW_TEMPLATE_PATH = SCRIPTS_DIR / "map_preview_template.html"
 
-    fig, ax = plt.subplots(figsize=(15.0, 8.5) if connectivity is not None else (12, 7.5), dpi=130)
-    if frames:
-        ax.scatter([f.mx for f in frames], [f.my for f in frames], s=4, c="#9aa7b8", alpha=0.22, linewidths=0, label="raw trajectory (incl. non-ground)")
-    used = set()
-    for p in platforms:
-        xs = [pt[0] for pt in p["points"]]
-        ys = [pt[1] for pt in p["points"]]
-        if p.get("is_slope"):
-            color, label = "#d95f02", "slope platform (fitted polyline)"
-            ax.plot(xs, ys, "-", marker="o", color=color, lw=2.6, ms=3.0, label=label if label not in used else None)
-            used.add(label)
-        else:
-            color, label = "#1f77b4", "flat platform"
-            ax.plot(xs, ys, "-", color=color, lw=3.0, label=label if label not in used else None)
-            used.add(label)
-        mid = len(xs) // 2
-        ax.annotate(str(p["id"]), (xs[mid], ys[mid]), textcoords="offset points", xytext=(0, 8), fontsize=9, color=color, fontweight="bold")
-    for r in ropes:
-        mx = r["mx"]
-        # 实线=玩家亲自走过的可爬范围（轨迹）；点线+三角=实际承接上下平台的地图拓扑锚点。
-        ax.plot([mx, mx], [r["attach_top_y"], r["attach_bottom_y"]], ":", color="#8fbf98", lw=1.4, label="topology anchors" if r is ropes[0] else None)
-        ax.plot([mx, mx], [r["y_top"], r["y_bottom"]], "-", color="#16851d", lw=2.8, label="traversed climb range" if r is ropes[0] else None)
-        ax.plot([mx, mx], [r["attach_top_y"], r["attach_bottom_y"]], "^", color="#4c9a58", ms=4.5, label="attach_y" if r is ropes[0] else None)
-        tag = f"{r['id']}"
-        ax.annotate(tag, (mx, r["y_top"]), textcoords="offset points", xytext=(4, 0), fontsize=8, color="#1b7f1b")
 
-    # ---- 连通性只在图例下方用 Node-Link Diagram 展示（不在地图本体叠加箭头） ----
-    edge_counts = {"JUMP_UP": 0, "DROP_DOWN": 0, "CLIMB_UP": 0, "CLIMB_DOWN": 0}
-    if connectivity is not None:
-        for edge in connectivity.get("edges") or []:
-            kind = str(edge.get("kind"))
-            if kind in edge_counts:
-                edge_counts[kind] += 1
+def render_preview(frames: list[RawFrame], platforms: list[dict], ropes: list[dict], out_path: Path,
+                   title: str = "Map preview", connectivity: dict | None = None) -> None:
+    """生成自包含预览 HTML（不再画 PNG）：真实空间叠加图 + 邻接矩阵 + 分层拓扑有向图 + 纯几何骨架。
 
-    n_slopes = sum(bool(p.get("is_slope")) for p in platforms)
-    edge_title = ""
-    if connectivity is not None:
-        edge_title = (f" | edges={len(connectivity.get('edges') or [])}"
-                      f" (jump={edge_counts['JUMP_UP']}, drop={edge_counts['DROP_DOWN']}, climb={edge_counts['CLIMB_UP'] + edge_counts['CLIMB_DOWN']})")
-    ax.set_title(f"{title} | platforms={len(platforms)} (flat={len(platforms) - n_slopes}, slopes={n_slopes}) ropes={len(ropes)}{edge_title}")
-    ax.set_xlabel("mx (minimap px)")
-    ax.set_ylabel("my (minimap px, down positive)")
-    ax.invert_yaxis()
-    ax.grid(True, alpha=0.2)
-    if connectivity is not None:
-        legend = ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8, borderaxespad=0.0)
-    else:
-        legend = ax.legend(loc="best", fontsize=8)
-    fig.tight_layout()
-
-    # ---- 右侧图例下方：Node-Link Diagram（节点=平台；有向边按平台对聚合，多类边合并为 mixed） ----
-    if connectivity is not None and platforms:
-        fig.canvas.draw()
-        legend_box = legend.get_window_extent(fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
-        node_ids = [str(p["id"]) for p in platforms]
-        node_pos: dict[str, tuple[float, float]] = {}
-        n_nodes = len(node_ids)
-        for i, pid in enumerate(node_ids):
-            if n_nodes == 1:
-                node_pos[pid] = (0.0, 0.10)
-            elif n_nodes == 2:
-                node_pos[pid] = (-0.72 if i == 0 else 0.72, 0.10)
-            else:
-                theta = 2.0 * math.pi * i / n_nodes
-                node_pos[pid] = (math.sin(theta) * 0.98, 0.12 + math.cos(theta) * 0.94)
-        pair_kinds: dict[tuple[str, str], set[str]] = {}
-        for edge in connectivity.get("edges") or []:
-            sid, did = str(edge.get("from")), str(edge.get("to"))
-            if sid in node_pos and did in node_pos and sid != did:
-                pair_kinds.setdefault((sid, did), set()).add(str(edge.get("kind")))
-        side_w = max(float(legend_box.width), 0.17)
-        side_h = min(0.52, side_w * 15.0 / 8.5)
-        side_bottom = max(0.06, float(legend_box.y0) - 0.065 - side_h)
-        node_ax = fig.add_axes([float(legend_box.x0), side_bottom, side_w, side_h])
-        node_ax.set_facecolor("#f7f9fb")
-        for spine in node_ax.spines.values():
-            spine.set_color("#d5dde3")
-        node_ax.set_xticks([])
-        node_ax.set_yticks([])
-        edge_styles = [
-            ("JUMP_UP only", "#00897b", "-"),
-            ("DROP_DOWN only", "#8e24aa", (0, (3.2, 1.8))),
-            ("CLIMB only", "#1565c0", (0, (1.2, 1.5))),
-            ("mixed kinds", "#546e7a", "-."),
-        ]
-        for (sid, did), kinds in sorted(pair_kinds.items()):
-            if kinds == {"JUMP_UP"}:
-                color, ls = edge_styles[0][1], edge_styles[0][2]
-            elif kinds == {"DROP_DOWN"}:
-                color, ls = edge_styles[1][1], edge_styles[1][2]
-            elif kinds <= {"CLIMB_UP", "CLIMB_DOWN"}:
-                color, ls = edge_styles[2][1], edge_styles[2][2]
-            else:
-                color, ls = edge_styles[3][1], edge_styles[3][2]
-            both_ways = (did, sid) in pair_kinds
-            rad = 0.18 if both_ways else 0.0
-            node_ax.annotate("", xy=node_pos[did], xytext=node_pos[sid], zorder=2,
-                             arrowprops=dict(arrowstyle="-|>", color=color, lw=1.15, alpha=0.72, linestyle=ls,
-                                             shrinkA=14, shrinkB=14, mutation_scale=8.5, connectionstyle=f"arc3,rad={rad}"))
-        nx = [node_pos[pid][0] for pid in node_ids]
-        ny = [node_pos[pid][1] for pid in node_ids]
-        node_ax.scatter(nx, ny, s=560, c="#2f3e46", edgecolors="white", linewidths=1.1, zorder=5)
-        for pid, (px, py) in node_pos.items():
-            node_ax.annotate(pid, (px, py), ha="center", va="center", color="white", zorder=6,
-                             fontsize=8.0 if len(pid) <= 3 else 6.2, fontweight="bold")
-        node_ax.set_xlim(-1.30, 1.30)
-        node_ax.set_ylim(-1.72, 1.30)
-        node_ax.set_aspect("equal", adjustable="box")
-        node_ax.set_title(f"Node-Link Diagram\n{len(pair_kinds)} directed links / {len(connectivity.get('edges') or [])} edges", fontsize=8.2, pad=4)
-        proxies = [Line2D([0], [0], color=color, lw=1.6, ls=ls, label=label) for label, color, ls in edge_styles]
-        node_ax.legend(handles=proxies, loc="lower center", bbox_to_anchor=(0.5, 0.015), ncol=2, fontsize=5.7,
-                       frameon=False, handlelength=2.2, columnspacing=0.75, handletextpad=0.45, labelspacing=0.35)
-
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_png, bbox_inches="tight")
-    plt.close(fig)
+    模板参照 data/maps/demo.html 交互，静态 CSS/JS 内联，地图数据作为唯一注入内容；节点、
+    坐标范围、平台/绳数量和最终连通边全部由本次构建产物决定。预览只读最终平台/绳/边，不消费原始帧。
+    """
+    import html as _html
+    template = PREVIEW_TEMPLATE_PATH.read_text(encoding="utf-8")
+    doc = {
+        "map_name": str(title), "coord_space": "minimap", "platforms": list(platforms), "ropes": list(ropes),
+        "connectivity": connectivity if connectivity is not None else {"version": 1, "edges": []},
+    }
+    # 防止地图名/未来字段中出现 </script> 提前关闭内联数据块。
+    payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    page = template.replace("__MAP_TITLE__", _html.escape(str(title))).replace("__MAP_DATA__", payload)
+    Path(out_path).write_text(page, encoding="utf-8")
 
 
 def _default_map_name(input_path: Path) -> str:
@@ -1058,12 +1042,17 @@ def build_one_recording(in_path: Path, map_name: str, out_dir: Path, cfg_build: 
     platforms, ropes, info = infer_map(frames, cfg_build)
     doc = {"map_name": map_name, "coord_space": "minimap", "platforms": platforms, "ropes": ropes}
     # 平台/绳子最终定稿后离线生成有向连通图并随地图持久化；运行时 Navigator 只读，不再按玩家位置推断可达性。
-    connectivity = compute_platform_connectivity(map_data_from_document(doc, source=f"{map_name}(build)"), _NAV_DEFAULTS)
+    # 先定稿走路平台/绳，再用实际跳跃观察裁剪几何推断；未解析落点不会进入运行期图。
+    connectivity = compute_platform_connectivity(map_data_from_document(doc, source=f"{map_name}(build)"), _NAV_DEFAULTS,
+                                                 observed_edges=info.get("observed_transitions") or ())
     doc["connectivity"] = connectivity
     json_path = out_dir / f"{map_name}.json"
     json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"[build_map] {in_path.name} -> {json_path} | 平台={len(platforms)}（平地={info['flats']}，斜坡={info['slopes']}） 绳子={len(ropes)} 连通边={len(connectivity['edges'])}")
     print(f"[build_map]   原始行={stats['lines']} 坏行={stats['bad_lines']} 缺黄点跳过={stats['missing_dot']} 有效={len(frames)} | 地面帧={info['ground_frames']} 跳跃空中={info['jump_frames']} 爬绳={info['rope_frames']} 被动/坠落={info['passive_frames']} 无输入自移={info['self_motion_frames']} | 地面轨迹={info['stable_episodes']} 采用={info['qualified_seeds']} 碎段过滤={info['ignored_unqualified']} 合并={info['merged_seed_clusters']}")
+    obs_n = sum(1 for e in connectivity["edges"] if e.get("evidence") == "observed_jump")
+    inf_n = sum(1 for e in connectivity["edges"] if e.get("evidence") == "inferred")
+    print(f"[build_map]   证据优先级：实际跳跃观察={obs_n} 条最终边（解析 {info['jump_resolved']}/{info['jump_episodes']} 段；未解析落点 {info['jump_landing_unresolved']}，同平台 {info['jump_same_platform']}）| 几何推断保留={inf_n} 条；推断只补观察未覆盖范围")
     if ropes:
         print("[build_map]   绳来自走过的轨迹（无视觉标注）：x=稳定爬行世界其中位数，范围=实际经过的可爬 y：")
     for r in ropes:
@@ -1072,26 +1061,25 @@ def build_one_recording(in_path: Path, map_name: str, out_dir: Path, cfg_build: 
               f" | climb_y={r['climb_top_y']:.2f}..{r['climb_bottom_y']:.2f} mm")
     preview_path = None
     if preview:
-        preview_path = out_dir / f"{map_name}_preview.png"
+        preview_path = out_dir / f"{map_name}_preview.html"
         try:
-            render_preview(frames, platforms, ropes, preview_path, title=map_name if map_name.isascii() else "Map preview",
-                           connectivity=connectivity)
-            print(f"[build_map]   预览图 -> {preview_path}")
+            render_preview(frames, platforms, ropes, preview_path, title=map_name, connectivity=connectivity)
+            print(f"[build_map]   预览 HTML -> {preview_path}")
         except Exception as exc:
-            print(f"[build_map] WARN 预览图生成失败（{in_path.name}）：{type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"[build_map] WARN 预览 HTML 生成失败（{in_path.name}）：{type(exc).__name__}: {exc}", file=sys.stderr)
             preview_path = None
     return {"platforms": len(platforms), "slopes": info["slopes"], "ropes": len(ropes), "json": json_path, "preview": preview_path, "info": info}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="离线把 record_map JSONL 推断为平地/斜坡折线平台 + 绳子 map.json + preview.png；无参数批量处理 data/recordings 全部 *.jsonl")
+    parser = argparse.ArgumentParser(description="离线把 record_map JSONL 推断为平地/斜坡折线平台 + 绳子 map.json + preview.html；无参数批量处理 data/recordings 全部 *.jsonl")
     parser.add_argument("input", nargs="?", default=None, help="可选：单个 .jsonl 或目录；默认 data/recordings 下全部 *.jsonl")
     parser.add_argument("--name", default=None, help="可选覆盖地图名（仅单文件时可用；默认直接用录制文件名 stem）")
     parser.add_argument("--out-dir", default=None, help="输出目录（默认 data/maps）")
     parser.add_argument("--rope-min-span", type=float, default=BuildConfig.rope_min_vertical_span_px)
     parser.add_argument("--min-stable-sec", type=float, default=BuildConfig.min_stable_sec, help="已弃用（旧平地算法参数，仅为兼容保留；新算法按地面轨迹拟合折线）")
     parser.add_argument("--stable-y-tol", type=float, default=BuildConfig.stable_y_tol_px, help="已弃用（旧平地算法参数，仅为兼容保留）")
-    parser.add_argument("--no-preview", action="store_true", help="只写 JSON，不画 preview.png")
+    parser.add_argument("--no-preview", action="store_true", help="只写 JSON，不生成 preview.html")
     args = parser.parse_args()
     recordings = discover_recordings(args.input)
     if not recordings:
