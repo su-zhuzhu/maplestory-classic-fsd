@@ -378,6 +378,36 @@ class MotionComposer:
             t.add(self.cfg.key_jump, jump_start, jump_end, "jump_tap_while_up_held")
         return t
 
+    def plan_sweep_grab(self, start: float, direction: str, *, up_hold_sec: float,
+                        dir_hold_min_sec: float, dir_hold_max_sec: float) -> KeyTimeline:
+        """短助跑扫掠跳抓：Up 从 start 全程按住；预按 Up 后，朝绳方向键 + jump 同时起跳；
+        方向键在 [dir_hold_min, dir_hold_max] 内随机松键，jump 为短点。纯时序，不发送按键。"""
+        s = float(start)
+        if not math.isfinite(s):
+            raise ValueError("start 必须是有限数")
+        if direction not in DIRECTIONS:
+            raise ValueError(f"direction 必须是 {DIRECTIONS} 之一，实际 {direction!r}")
+        hold = float(up_hold_sec)
+        lo, hi = float(dir_hold_min_sec), float(dir_hold_max_sec)
+        if not (math.isfinite(hold) and hold > 0.0):
+            raise ValueError("up_hold_sec 必须 >0")
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0.0 or hi < lo:
+            raise ValueError("dir_hold 范围必须是非负有限数且 max>=min")
+        pre = self.jitter.scale(self.cfg.jump_climb_pre_up_sec, self.rng)
+        pre = min(pre, hold * 0.5)
+        tap = self.jitter.scale(self.cfg.jump_tap_sec, self.rng)
+        dir_hold = self.rng.uniform(lo, hi) if hi > lo else lo
+        dir_hold = min(dir_hold, max(0.0, hold - pre))
+        takeoff = s + pre
+        t = KeyTimeline(takeoff_time=takeoff)
+        t.add(self.cfg.key_up, s, s + hold, "hold_up_for_sweep")
+        if dir_hold > 0.0:
+            t.add(self._dir_key(direction), takeoff, takeoff + dir_hold, "sweep_direction_hold")
+        jump_end = min(takeoff + tap, s + hold)
+        if jump_end > takeoff:
+            t.add(self.cfg.key_jump, takeoff, jump_end, "jump_tap_while_up_held")
+        return t
+
     def plan_rope_jump_off(self, start: float, *, jump_dir: str, roll: float | None = None) -> KeyTimeline:
         """下绳拟人计划（用户2026-12-21经验，纯时序未接实机）：先按住 down 随机0.15~0.55s滑一小段；
         以 rope_jump_off_probability(0.80) 概率直接朝 jump_dir(目的地一侧) 同时按 [方向,jump] 0.12s 甩绳跳落；

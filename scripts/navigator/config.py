@@ -83,8 +83,24 @@ class NavigatorConfig:
     rope_stuck_min_move_px: float = 2.0
     rope_release_pause_sec: float = 0.08
     # 地图对准：只用小地图世界位置；容差单位 mm（rope_align_tol_mm*px_per_mm_x≈8px）
-    rope_align_tol_mm: float = 0.50            # 松键/最终对准的目标带宽
-    rope_align_hard_tol_mm: float = 0.62       # 停稳后落在此带内但超出目标带可再修正，更远直接失败
+    rope_align_tol_mm: float = 0.50            # 松键/首选对准的目标带宽
+    rope_align_hard_tol_mm: float = 0.62       # 兼容旧配置；中心对准最终带见 rope_align_accept_tol_mm
+    rope_align_accept_tol_mm: float = 1.00     # 中心对准最终容忍≈一个小地图像素；预算用完仍在此带内可接受
+    rope_align_max_corrections: int = 2        # 停稳后首选带外、最终带内：最多反向轻推补按几次（有界防来回点按）
+    rope_inplace_align_tol_mm: float = 0.25    # 原地微调各目标偏移的首选带（窄于半间距，避免三个偏移互相误接受）
+    rope_inplace_accept_tol_mm: float = 0.50   # 原地微调最终容忍
+    # 短助跑扫掠跳抓（CLIMB_UP 主路径；朝平台更宽一侧跳，站在另一侧 1.0~1.5mm 处）
+    rope_sweep_offset_min_mm: float = 1.00
+    rope_sweep_offset_max_mm: float = 1.50
+    rope_sweep_dir_hold_min_sec: float = 0.10
+    rope_sweep_dir_hold_max_sec: float = 0.18
+    rope_sweep_landing_clearance_mm: float = 3.00  # 落点侧越过绳芯需留的余量（暂定，可调）；不足则走原地微调
+    rope_inplace_offsets_mm: tuple = (0.0, -0.5, 0.5)  # 极窄边缘回退：按顺序相对地图绳心微调原地 Up+Space
+    rope_catch_confirm_world_samples: int = 3  # world_y 朝绳顶推进所需的新鲜不重复小地图样本数
+    # 抓上后在本次运行内反校准 rope.x（不改地图 JSON）
+    rope_calib_min_samples: int = 4
+    rope_calib_max_spread_mm: float = 0.30
+    rope_calib_max_abs_mm: float = 0.75
     rope_align_position_timeout_sec: float = 0.80  # 无新鲜小地图位置的最长等待；期间不按键
     rope_coast_lead_sec: float = 0.10
     rope_velocity_window_sec: float = 0.20
@@ -94,7 +110,7 @@ class NavigatorConfig:
     rope_settle_timeout_sec: float = 0.45
     rope_cooldown_min_sec: float = 10.0
     rope_cooldown_max_sec: float = 15.0
-    rope_grab_retries: int = 1
+    rope_grab_retries: int = 1                 # 兼容旧配置字段；上绳重试现由扫掠(正向+反向)/原地偏移列表决定
     rope_grab_leave_px: float = 2.0
     rope_grab_fallback_tol_px: float = 2.0
     rope_grab_near_tol_px: float = 4.0
@@ -128,7 +144,11 @@ class NavigatorConfig:
             "jump_reverse_pause_sec", "land_stable_tol_px", "land_stable_sec", "land_min_air_sec",
             "landing_unknown_timeout_sec", "ground_macro_stall_timeout_sec", "ground_macro_stall_min_progress_mm", "drop_point_tol_mm", "drop_rope_clearance_mm", "drop_release_pause_sec", "drop_total_sec", "drop_pre_sec",
             "rope_stuck_sec", "rope_stuck_min_move_px", "rope_release_pause_sec", "rope_align_tol_mm",
-            "rope_align_hard_tol_mm", "rope_align_position_timeout_sec", "rope_coast_lead_sec", "rope_velocity_window_sec",
+            "rope_inplace_align_tol_mm", "rope_inplace_accept_tol_mm",
+            "rope_sweep_offset_min_mm", "rope_sweep_offset_max_mm", "rope_sweep_dir_hold_min_sec",
+            "rope_sweep_dir_hold_max_sec", "rope_sweep_landing_clearance_mm",
+            "rope_calib_max_spread_mm", "rope_calib_max_abs_mm",
+            "rope_align_hard_tol_mm", "rope_align_accept_tol_mm", "rope_align_position_timeout_sec", "rope_coast_lead_sec", "rope_velocity_window_sec",
             "rope_velocity_min_span_sec", "rope_stop_window_sec", "rope_stop_disp_px", "rope_settle_timeout_sec",
             "rope_cooldown_min_sec", "rope_cooldown_max_sec", "rope_grab_leave_px",
             "rope_grab_fallback_tol_px", "rope_grab_near_tol_px", "rope_grab_still_fail_sec",
@@ -156,6 +176,24 @@ class NavigatorConfig:
             raise ValueError("rope_cooldown 范围无效")
         if float(self.rope_align_hard_tol_mm) < float(self.rope_align_tol_mm):
             raise ValueError("rope_align_hard_tol_mm 必须 >= rope_align_tol_mm")
+        if float(self.rope_align_accept_tol_mm) + 1e-9 < float(self.rope_align_tol_mm):
+            raise ValueError("rope_align_accept_tol_mm 必须 >= rope_align_tol_mm")
+        if float(self.rope_inplace_accept_tol_mm) + 1e-9 < float(self.rope_inplace_align_tol_mm):
+            raise ValueError("rope_inplace_accept_tol_mm 必须 >= rope_inplace_align_tol_mm")
+        if float(self.rope_sweep_offset_max_mm) + 1e-9 < float(self.rope_sweep_offset_min_mm) or float(self.rope_sweep_offset_min_mm) <= 0.0:
+            raise ValueError("rope_sweep_offset 范围无效")
+        if float(self.rope_sweep_dir_hold_max_sec) + 1e-9 < float(self.rope_sweep_dir_hold_min_sec) or float(self.rope_sweep_dir_hold_min_sec) <= 0.0:
+            raise ValueError("rope_sweep_dir_hold 范围无效")
+        for name in ("rope_align_max_corrections", "rope_catch_confirm_world_samples", "rope_calib_min_samples"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or int(value) != value or int(value) < 1:
+                raise ValueError(f"{name} 必须是 >=1 的整数")
+        offsets = self.rope_inplace_offsets_mm
+        if isinstance(offsets, (str, bytes)) or not tuple(offsets):
+            raise ValueError("rope_inplace_offsets_mm 必须是非空偏移序列")
+        for value in offsets:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError("rope_inplace_offsets_mm 每项必须是有限数")
         if float(self.rope_align_position_timeout_sec) <= 0.0:
             raise ValueError("rope_align_position_timeout_sec 必须 >0")
         if float(self.climb_down_slide_max_sec) < float(self.climb_down_slide_min_sec):

@@ -18,7 +18,7 @@ for _p in (ROOT, SCRIPTS):
 from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from humanlike_control import DIR_LEFT, DIR_RIGHT, HumanlikeConfig  # noqa: E402
 from navigator import (  # noqa: E402
-    CLIMB_UP, DROP_DOWN, Decision, INTENT_ATTACK, INTENT_MOVE, INTENT_TRANSITION, JUMP_UP, CLIMB_DOWN, MapData, NavigationExecutor, Navigator,
+    CLIMB_UP, DROP_DOWN, Decision, INTENT_ATTACK, INTENT_MOVE, INTENT_PATROL, INTENT_TRANSITION, JUMP_UP, CLIMB_DOWN, MapData, NavigationExecutor, Navigator,
     NavigatorConfig, Observation, Platform, Rope, TravelPlanner, WorldPos,
 )
 from navigator.execution import NavigationExecutor as ExecClass  # noqa: E402
@@ -293,6 +293,18 @@ class GroundMacroPreemptionWatchdogTests(unittest.TestCase):
         self.assertIsNone(ex._target_platform)
         self.assertFalse(planner.is_blocked("pA", "pB", JUMP_UP, 0.04), "主动抢占不是路线失败，不封锁")
         self.assertTrue(any("TRANSITION_PREEMPTED kind=JUMP_UP target=pB phase=JUMP_RUN" in e for e in events), events)
+
+    def test_zero_score_patrol_fallback_never_preempts_jump_run_ground_macro(self):
+        ex, planner, pb = self._start_jump()
+        patrol = Decision(intent=INTENT_PATROL, target_platform_id="pA", direction=None, score=0.0,
+                          reason="top:patrol fallback", decided_at=0.04, winner_kind="patrol")
+        cmd, release, fight, events = ex.step(Observation(now=0.04, anchor=self.ANCHOR, world=WorldPos(81.0, 100.0)), patrol, 0.04)
+        self.assertIsNone(cmd)
+        self.assertFalse(release)
+        self.assertIsNone(fight)
+        self.assertEqual((ex.phase, ex.transition_kind, ex._target_platform.id), ("JUMP_RUN", JUMP_UP, "pB"))
+        self.assertFalse(any("TRANSITION_PREEMPTED" in e or "PATROL" in e for e in events), events)
+        self.assertFalse(planner.is_blocked("pA", "pB", JUMP_UP, 0.04))
 
     def test_drop_position_ground_phase_is_preempted_by_new_move_and_releases_old_hold(self):
         ps = Platform("ps", 0.0, 200.0, 100.0)

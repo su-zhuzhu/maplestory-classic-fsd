@@ -162,9 +162,11 @@ class Navigator:
         sig = (decision.intent, decision.target_platform_id, decision.direction, decision.locked_platform_id)
         if sig != self._last_decision_announced:
             self._last_decision_announced = sig
+            cur = self.executor.current_platform
+            cur_txt = "-" if cur is None else str(cur.id)
             self._events.append(
                 f"[nav] DECISION {decision.intent} platform={decision.target_platform_id or '-'} dir={decision.direction or '-'} "
-                f"score={decision.score:.1f} lock={decision.locked_platform_id or '-'} ({decision.reason})"
+                f"current={cur_txt} score={decision.score:.1f} lock={decision.locked_platform_id or '-'} ({decision.reason})"
             )
         return decision
 
@@ -196,7 +198,14 @@ class Navigator:
         # 先用最新观测做平台同步（粘性/宽限），决策拍才能用当前平台算可达距离。
         # 同步产生的事件必须与随后执行层事件一起输出：先清空上次事件，step(keep_events=True) 不再抹掉它们。
         self.executor.events = []
+        sync_invalid_before = int(self.executor.transition_invalidations)
         self.executor._sync_platform(anchor, obs.world, float(obs.viewport_width), now)
+        if int(self.executor.transition_invalidations) != sync_invalid_before:
+            # 平台重绑（含丢观测/下绳失败后的立即重同步）：旧平台上的承诺不可复用，本帧按真实平台重新决策。
+            self.decider.invalidate_commitment()
+            self._decision = None
+            self._last_decision_at = None
+            self._last_decision_announced = None
         moving = self._record_motion(now, anchor) or self.executor.moving_direction
         need_decision = self._last_decision_at is None or now - self._last_decision_at + _EPS >= float(self.cfg.decision_period_sec)
         if need_decision:

@@ -13,6 +13,7 @@ from __future__ import annotations
 from bisect import bisect_right
 import math
 import random
+import statistics
 
 from humanlike_control import DIR_LEFT, DIR_RIGHT, HumanlikeConfig, KeyTimeline, MotionComposer
 
@@ -47,6 +48,10 @@ class NavigationExecutor:
         self._token = 0
         self.events: list[str] = []
         self.attack_eligibility = None      # Navigator 注入：decider.execution_attack_eligible(dx,dy)->bool
+        # 抓上后的在线反校准样本（本次运行内保留；不改地图 JSON / 不随暂停重置）
+        self._rope_calib_samples: dict[str, list[float]] = {}
+        self._rope_calib_last_x: dict[str, float] = {}
+        self._rope_calib_bias: dict[str, float] = {}
         self.reset()
 
     # ================================================================== 生命周期
@@ -82,6 +87,18 @@ class NavigationExecutor:
         self._align_release_at: float | None = None
         self._align_wait_since: float | None = None
         self._align_pause_until: float | None = None
+        self._align_target_x: float | None = None   # 本次对准目标（绳心或扫掠起跳站位）；None=绳心
+        self._align_corrections = 0
+        self._climb_mode: str | None = None         # CLIMB_UP: SWEEP / INPLACE；CLIMB_DOWN: DOWN
+        self._sweep_direction: str | None = None
+        self._sweep_launch_side: int = 0            # -1=站在绳左, +1=站在绳右
+        self._sweep_offset_mm: float | None = None
+        self._grab_confirmed = False
+        self._grab_start_world_y: float | None = None
+        self._grab_world_best_y: float | None = None
+        self._grab_world_last_y: float | None = None
+        self._grab_world_samples = 0
+        self._grab_world_y_progress = 0.0
         self._grab_failures = 0
         self._grab_started_at: float | None = None
         self._grab_start_y: float | None = None
@@ -103,6 +120,7 @@ class NavigationExecutor:
         self._platform_rebind_since: float | None = None
         self._land_unknown_since: float | None = None
         self._transition_invalidations = 0
+        self._platform_resync_reason: str | None = None   # ABORT/下绳失败后待用新鲜世界位置恢复真实平台
 
     def _mark_transition_invalidated(self) -> None:
         # 单调计数：换层失败/丢弃且旧目标承诺不再可靠；成功着陆/主动抢占不计。
@@ -151,6 +169,11 @@ class NavigationExecutor:
         return None
 
     @property
+    def platform_sync_pending(self) -> bool:
+        """只读：宏结束后平台归属仍在待重同步/重绑确认中；此间禁止启动新转换。"""
+        return (not self.macro_active) and (self._platform_resync_reason is not None or self._platform_rebind_since is not None)
+
+    @property
     def in_transit_to(self) -> str | None:
         if self.macro_active and self.transition_kind in (JUMP_UP, DROP_DOWN, CLIMB_UP, CLIMB_DOWN) and self._target_platform is not None:
             return str(self._target_platform.id)
@@ -181,11 +204,7 @@ class NavigationExecutor:
         tl.add(self.hcfg.key_jump, 0.0, self._tap_len(), "jump_tap")
         return tl
 
-    def _grab_timeline(self) -> KeyTimeline:
-        tl = KeyTimeline()
-        tl.add(self.hcfg.key_up, 0.0, float(self.cfg.hold_max_sec), "hold_up_climb")
-        tl.add(self.hcfg.key_jump, 0.0, self._tap_len(), "jump_tap_while_up")
-        return tl
+    # 抓取时间线统一由 MotionComposer 生成：扫掠 plan_sweep_grab / 原地 plan_jump_climb（都是 Up 先于 jump）。
 
     def _down_timeline(self) -> KeyTimeline:
         tl = KeyTimeline()
@@ -245,7 +264,18 @@ class NavigationExecutor:
         self._drop_x = None
         self._drop_release_at = None
         self._reset_align_fields()
+        self._align_target_x = None
+        self._climb_mode = None
+        self._sweep_direction = None
+        self._sweep_launch_side = 0
+        self._sweep_offset_mm = None
         self._grab_failures = 0
+        self._grab_confirmed = False
+        self._grab_start_world_y = None
+        self._grab_world_best_y = None
+        self._grab_world_last_y = None
+        self._grab_world_samples = 0
+        self._grab_world_y_progress = 0.0
 
     def _reset_align_fields(self) -> None:
         self._align_hold = None
@@ -256,6 +286,7 @@ class NavigationExecutor:
         self._align_release_at = None
         self._align_wait_since = None
         self._align_pause_until = None
+        self._align_corrections = 0
 
     # ================================================================== 平台绑定 / 观测换算
     def _make_temp_platform(self, anchor: tuple[float, float], world: WorldPos, viewport_width: float) -> Platform:
@@ -306,6 +337,8 @@ class NavigationExecutor:
         cur = self.current_platform
         cur_real = cur is not None and str(cur.id) != TEMP_PLATFORM_ID
         real = self._match_map_platform(world) if (self.has_map and world is not None) else None
+        fresh = self._fresh_map_world(world) is not None
+        resync = self._platform_resync_reason
 
         if cur_real and world is not None and self._platform_matches_world(cur, world):
             # 重叠平台共享边界：当前平台仍吻合就保持，不因另一平台更近的单帧噪声翻转。
@@ -313,7 +346,27 @@ class NavigationExecutor:
             self._platform_rebind_candidate = None
             self._platform_rebind_since = None
             self._local_fallback = False
+            if resync is not None and fresh:
+                self._platform_resync_reason = None
+                self._emit(f"PLATFORM_RESYNCED keep={cur.id} reason={resync} world=({float(world.x):.2f},{float(world.y):.2f})")
             return
+
+        if resync is not None and cur_real:
+            # 丢观测/下绳失败后：只认新鲜的黄点位置；一帧明确匹配另一真实平台就立即重绑，不等连续确认窗。
+            if not fresh:
+                return
+            if real is not None:
+                old_id = str(cur.id)
+                self.current_platform = real
+                self._platform_resync_reason = None
+                self._platform_lost_since = None
+                self._platform_rebind_candidate = None
+                self._platform_rebind_since = None
+                self._local_fallback = False
+                self._mark_transition_invalidated()   # 让 Navigator 丢弃基于旧平台作出的承诺并立即重算
+                self._emit(f"PLATFORM_REBOUND {old_id}->{real.id} reason=resync_after_{resync} "
+                           f"world=({float(world.x):.2f},{float(world.y):.2f}) -> 重锁/失败后立即回到真实平台")
+                return
 
         if real is not None:
             if cur_real:
@@ -323,9 +376,10 @@ class NavigationExecutor:
                     if now - self._platform_rebind_since + _EPS >= float(cfg.platform_rebind_confirm_sec):
                         old_id = str(cur.id)
                         self.current_platform = real
-                        self._emit(f"PLATFORM_REBOUND {old_id}->{real.id} world=({float(world.x):.2f},{float(world.y):.2f})")
                         self._platform_rebind_candidate = None
                         self._platform_rebind_since = None
+                        self._mark_transition_invalidated()   # 平台归属变了：旧承诺不能再沿用
+                        self._emit(f"PLATFORM_REBOUND {old_id}->{real.id} reason=confirmed world=({float(world.x):.2f},{float(world.y):.2f})")
                 else:
                     self._platform_rebind_candidate = str(real.id)
                     self._platform_rebind_since = now
@@ -335,6 +389,7 @@ class NavigationExecutor:
             if cur is None or str(cur.id) != str(real.id):
                 self._emit(f"PLATFORM_BOUND platform={real.id} world=({float(world.x):.2f},{float(world.y):.2f})")
             self.current_platform = real
+            self._platform_resync_reason = None
             self._platform_lost_since = None
             self._platform_rebind_candidate = None
             self._platform_rebind_since = None
@@ -433,6 +488,7 @@ class NavigationExecutor:
     def _finish_macro(self, target: Platform, reason: str) -> tuple[None, bool]:
         kind = self.transition_kind
         self.current_platform = target
+        self._platform_resync_reason = None
         self._platform_lost_since = None
         self._platform_rebind_candidate = None
         self._platform_rebind_since = None
@@ -449,6 +505,7 @@ class NavigationExecutor:
         if actual is not None:
             self.current_platform = actual
             self._platform_lost_since = None
+            self._platform_resync_reason = None
         rope = self._rope
         if rope is not None and kind in (CLIMB_UP, CLIMB_DOWN):
             self.planner.cool_rope(rope.id, now)
@@ -572,6 +629,9 @@ class NavigationExecutor:
         if intent == INTENT_TRANSITION:
             release = self._clear_hold()
             self.phase = ""
+            if self.platform_sync_pending:
+                # 当前平台归属尚未用新鲜小地图位置恢复/确认：绝不能用陈旧源平台开宏后冻结确认窗。
+                return None, bool(release or preempt_release), None, tuple(self.events)
             if decision.target_platform_id is None or world is None or self.current_platform is None:
                 return None, bool(release or preempt_release), None, tuple(self.events)
             target = self.planner.by_id.get(str(decision.target_platform_id))
@@ -605,6 +665,7 @@ class NavigationExecutor:
         self._mark_transition_invalidated()
         self._clear_hold()
         self._clear_transition_fields()
+        self._platform_resync_reason = "loss"   # 重锁后先用新鲜小地图位置恢复真实平台，再允许新转换
         return None, True
 
     # ================================================================== Patrol
@@ -639,7 +700,8 @@ class NavigationExecutor:
             if decision.target_platform_id is None:
                 return False
             return str(decision.target_platform_id) != str(self._macro_final_target_id)
-        return decision.intent in (INTENT_ATTACK, INTENT_MOVE, INTENT_PATROL)
+        # PATROL 只是永远存在的 0 分兜底：不得抢占任何正在执行的换层准备/对准。只有真实战斗/移动意图可抢占。
+        return decision.intent in (INTENT_ATTACK, INTENT_MOVE)
 
     def _ground_macro_stalled(self, world: WorldPos, now: float) -> bool:
         # 只对会持续按住方向键的地面宏阶段计进度；腾空、等待松键、绳上阶段有各自超时，不在此处理。
@@ -717,6 +779,7 @@ class NavigationExecutor:
             self.phase = "ROPE_ALIGN"
             self._reset_align_fields()
             self._grab_failures = 0
+            self._init_climb_up_mode(rope, world, now)
         elif edge.kind == CLIMB_DOWN:
             rope = self.planner.ropes.get(str(edge.rope_id))
             if rope is None:
@@ -724,6 +787,8 @@ class NavigationExecutor:
             self._rope = rope
             self.phase = "ROPE_ALIGN"
             self._reset_align_fields()
+            self._climb_mode = "DOWN"
+            self._align_target_x = self._rope_aim_x(rope)
         else:
             return self._fail_macro(target, world, now, "unknown_edge_kind")
         return self._advance_macro(Observation(now=now, anchor=anchor, world=world), anchor, now)
@@ -834,6 +899,93 @@ class NavigationExecutor:
             return None
         return world
 
+    # ------------------------------------------------------------------ 上绳模式 / 在线反校准
+    def _rope_aim_x(self, rope: Rope) -> float:
+        """本次运行内使用的有效绳心 x：地图 rope.x + 由已确认在绳样本得到的保守偏差。"""
+        return float(rope.x) + float(self._rope_calib_bias.get(str(rope.id), 0.0))
+
+    def _rope_low_platform(self, rope: Rope) -> Platform | None:
+        ends = self.rope_attachments.get(str(rope.id))
+        return None if ends is None else ends[0]
+
+    def _init_climb_up_mode(self, rope: Rope, world: WorldPos | None, now: float) -> None:
+        """按地图平台余量选上绳主策略：朝更宽一侧扫掠；余量不足才原地微调。"""
+        cfg = self.cfg
+        aim_x = self._rope_aim_x(rope)
+        low = self._rope_low_platform(rope)
+        offsets = tuple(float(v) for v in cfg.rope_inplace_offsets_mm)
+        if low is None:
+            self._climb_mode = "INPLACE"
+            fallback_reason = "no_low_platform_attachment"
+        else:
+            room_left = max(0.0, float(rope.x) - float(low.x1))
+            room_right = max(0.0, float(low.x2) - float(rope.x))
+            landing_sign = 1 if room_right >= room_left else -1   # 朝更宽一侧跳（相等取右）
+            launch_side = -landing_sign
+            room_launch = room_left if launch_side < 0 else room_right
+            room_landing = room_right if landing_sign > 0 else room_left
+            max_off = float(cfg.rope_sweep_offset_max_mm)
+            clearance = float(cfg.rope_sweep_landing_clearance_mm)
+            fallback_reason = None
+            if room_launch + _EPS < max_off:
+                fallback_reason = f"launch_room={room_launch:.2f}mm<offset_max={max_off:.2f}mm"
+            elif room_landing + _EPS < clearance:
+                fallback_reason = f"landing_clearance={room_landing:.2f}mm<{clearance:.2f}mm"
+            if fallback_reason is None:
+                offset = float(self.rng.uniform(float(cfg.rope_sweep_offset_min_mm), max_off))
+                self._climb_mode = "SWEEP"
+                self._sweep_direction = DIR_RIGHT if landing_sign > 0 else DIR_LEFT
+                self._sweep_launch_side = launch_side
+                self._sweep_offset_mm = offset
+                self._align_target_x = aim_x + launch_side * offset
+                self._emit(
+                    f"CLIMB_UP_MODE rope={rope.id} mode=SWEEP jump={self._sweep_direction.upper()} "
+                    f"stand={'left' if launch_side < 0 else 'right'} offset={offset:.2f}mm target_x={self._align_target_x:.2f} "
+                    f"room_left={room_left:.2f}mm room_right={room_right:.2f}mm -> 朝更宽落点侧扫掠，抓空反向一次"
+                )
+                return
+        if not offsets:
+            offsets = (0.0,)
+        self._climb_mode = "INPLACE"
+        self._sweep_direction = None
+        self._sweep_launch_side = 0
+        self._sweep_offset_mm = None
+        self._align_target_x = aim_x + offsets[0]
+        self._emit(
+            f"CLIMB_UP_MODE rope={rope.id} mode=INPLACE reason={fallback_reason} offsets={list(offsets)}mm "
+            f"target_x={self._align_target_x:.2f} -> 极窄边缘回退原地微调 Up+Space"
+        )
+
+    def _record_rope_calib(self, rope: Rope, world: WorldPos | None, now: float, tag: str) -> None:
+        """成功抓住/稳定在绳时记录新鲜黄点 x 与地图 rope.x 的偏差；多样本一致后才在本次运行内生效。"""
+        pos = self._fresh_map_world(world)
+        if pos is None:
+            return
+        rid = str(rope.id)
+        obs_x = float(pos.x)
+        last = self._rope_calib_last_x.get(rid)
+        if last is not None and abs(obs_x - last) <= 1e-9:
+            return
+        self._rope_calib_last_x[rid] = obs_x
+        delta = obs_x - float(rope.x)
+        samples = self._rope_calib_samples.setdefault(rid, [])
+        samples.append(delta)
+        del samples[:-32]
+        self._emit(f"ROPE_CALIB_SAMPLE rope={rid} tag={tag} map_x={float(rope.x):.2f} observed_x={obs_x:.2f} delta={delta:+.3f}mm n={len(samples)}")
+        cfg = self.cfg
+        if len(samples) < int(cfg.rope_calib_min_samples):
+            return
+        recent = samples[-int(cfg.rope_calib_min_samples):]
+        if max(recent) - min(recent) > float(cfg.rope_calib_max_spread_mm) + _EPS:
+            return
+        bias = float(statistics.median(recent))
+        if abs(bias) > float(cfg.rope_calib_max_abs_mm) + _EPS:
+            return
+        old = float(self._rope_calib_bias.get(rid, 0.0))
+        self._rope_calib_bias[rid] = bias
+        if abs(bias - old) > 1e-9:
+            self._emit(f"ROPE_CALIB_UPDATED rope={rid} bias={bias:+.3f}mm effective_x={float(rope.x) + bias:.2f} -> 仅本次运行内生效，不改地图JSON")
+
     def _issue_align_hold(self, direction: str, now: float, wx: float) -> NavCommand:
         cmd = self._make_command("CLIMB_ALIGN", self._dir_timeline(direction, "rope_align_hold"))
         self._align_hold = (cmd.token, direction)
@@ -895,13 +1047,15 @@ class NavigationExecutor:
         return None, True
 
     def _update_rope_align(self, obs: Observation, anchor: tuple[float, float], world: WorldPos | None, now: float) -> tuple[NavCommand | None, bool]:
-        """用地图 rope.x 与小地图世界 x 的横向差对准；视觉绳框不参与。"""
+        """地图对准：CLIMB_DOWN/原地微调对准绳心；CLIMB_UP 扫掠对准起跳站位带。只认本帧新鲜小地图 world.x。"""
         rope = self._rope
         assert rope is not None
         cfg = self.cfg
         ax = float(anchor[0])
         px_per_mm = float(cfg.px_per_mm_x)
-        tol_mm = float(cfg.rope_align_tol_mm)
+        mode = self._climb_mode
+        tol_mm = float(cfg.rope_inplace_align_tol_mm) if mode == "INPLACE" else float(cfg.rope_align_tol_mm)
+        goal_x = float(self._align_target_x if self._align_target_x is not None else rope.x)
         pos = self._fresh_map_world(world)
         if pos is None:
             released = self._pause_align_for_world(now)
@@ -912,7 +1066,7 @@ class NavigationExecutor:
         self._align_wait_since = None
         self._record_wx(now, pos)             # 直接调用本方法（含探针/单测）也保持世界 x 历史新鲜
         wx = float(pos.x)
-        error_mm = float(rope.x) - wx
+        error_mm = goal_x - wx
         # A. 正按着方向键接近；进度/速度只用新鲜小地图世界 x。角色走到镜头跟随区后屏幕锚点会停住，不能再拿它判卡死。
         if self._align_hold is not None:
             token, direction = self._align_hold
@@ -947,16 +1101,56 @@ class NavigationExecutor:
             self._align_settling = False
             self._align_release_at = None
             settled_now = True
-        # C. 静止：地图目标带内才进入起抓短停；超硬容差直接失败
+        # C1. 扫掠：验收的是起跳侧可用站位带（偏移范围 ± 一个首选容差），不是绳心点；带内停稳直接进入起跳短停。
+        if mode == "SWEEP":
+            side = int(self._sweep_launch_side)
+            side_name = "left" if side < 0 else "right"
+            signed_dist = (wx - float(rope.x)) * float(side)
+            lo = max(0.0, float(cfg.rope_sweep_offset_min_mm) - tol_mm)
+            hi = float(cfg.rope_sweep_offset_max_mm) + tol_mm
+            if side != 0 and lo - _EPS <= signed_dist <= hi + _EPS:
+                self._align_pause_until = now + float(cfg.rope_release_pause_sec)
+                self.phase = "ALIGN_PAUSE"
+                self._emit(
+                    f"ROPE_STAGE_ALIGNED rope={rope.id} gap_to_target={error_mm:+.2f}mm stand={side_name} dist={signed_dist:.2f}mm "
+                    f"band=[{lo:.2f},{hi:.2f}]mm -> 扫掠站位可用，短停后起跳"
+                )
+                return None, False
+            if settled_now:
+                self._align_corrections += 1
+                max_corr = int(cfg.rope_align_max_corrections)
+                if self._align_corrections > max_corr:
+                    return self._fail_climb_align(now, "misaligned_stop", error_mm=error_mm, tol_mm=tol_mm, x=ax)
+                self._emit(
+                    f"ROPE_STAGE_CORRECT rope={rope.id} gap_to_target={error_mm:+.2f}mm stand_dist={signed_dist:+.2f}mm "
+                    f"need={side_name}[{lo:.2f},{hi:.2f}]mm try={self._align_corrections}/{max_corr} -> 不在起跳站位带，补按修正"
+                )
+            return self._issue_align_hold(DIR_RIGHT if error_mm > 0.0 else DIR_LEFT, now, wx), False
+        # C2. 中心对准（CLIMB_DOWN / 窄边原地微调）：首选带命中即接受；停稳落在首选带外但在最终带内，有界反向补按。
+        final_tol = float(cfg.rope_inplace_accept_tol_mm) if mode == "INPLACE" else float(cfg.rope_align_accept_tol_mm)
         if abs(error_mm) <= tol_mm + _EPS:
             self._align_pause_until = now + float(cfg.rope_release_pause_sec)
             self.phase = "ALIGN_PAUSE"
             self._emit(f"ROPE_ALIGNED rope={rope.id} gap={error_mm:+.2f}mm<=±{tol_mm:.2f}mm -> 地图对准，短停消惯性")
             return None, False
-        hard_mm = float(cfg.rope_align_hard_tol_mm)
-        if settled_now:
-            if abs(error_mm) > hard_mm + _EPS:
-                return self._fail_climb_align(now, "misaligned_stop", error_mm=error_mm, tol_mm=tol_mm, x=ax)
+        if settled_now and abs(error_mm) > final_tol + _EPS:
+            return self._fail_climb_align(now, "misaligned_stop", error_mm=error_mm, tol_mm=tol_mm, x=ax)
+        if settled_now and abs(error_mm) > tol_mm + _EPS:
+            max_corr = int(cfg.rope_align_max_corrections)
+            self._align_corrections += 1
+            if self._align_corrections <= max_corr:
+                self._emit(
+                    f"ROPE_ALIGN_CORRECT rope={rope.id} gap={error_mm:+.2f}mm pref=±{tol_mm:.2f} final=±{final_tol:.2f}mm "
+                    f"try={self._align_corrections}/{max_corr} -> 停稳差一格，反向轻推补一次"
+                )
+            else:
+                self._align_pause_until = now + float(cfg.rope_release_pause_sec)
+                self.phase = "ALIGN_PAUSE"
+                self._emit(
+                    f"ROPE_ALIGNED rope={rope.id} gap={error_mm:+.2f}mm within±{final_tol:.2f}mm "
+                    f"after={max_corr} corrections -> 有界补按用完，一格量化容忍"
+                )
+                return None, False
         return self._issue_align_hold(DIR_RIGHT if error_mm > 0.0 else DIR_LEFT, now, wx), False
 
     # ================================================================== CLIMB_UP
@@ -969,15 +1163,13 @@ class NavigationExecutor:
         if self.phase == "ALIGN_PAUSE":
             if self._align_pause_until is not None and now + _EPS < self._align_pause_until:
                 return None, False
-            return self._issue_grab(anchor, now)
+            if self._climb_mode == "SWEEP":
+                return self._issue_sweep(anchor, now, world)
+            return self._issue_inplace_grab(anchor, now, world)
         if self.phase == "RETRY_WAIT":
             if obs.active_token is not None:
                 return None, True
-            self._emit(f"CLIMB_RETRY rope={rope.id} attempt={self._grab_failures + 1} -> 已松 Up，干净补试")
-            self._reset_align_fields()
-            self._wx_hist = [(now, float(world.x))] if self._fresh_map_world(world) is not None else []
-            self.phase = "ROPE_ALIGN"
-            return self._update_rope_align(obs, anchor, world, now)
+            return self._handle_grab_retry(obs, anchor, world, now)
         if self.phase == "GRAB":
             return self._update_grab(obs, anchor, world, now)
         if self.phase == "CLIMB_DISMOUNT":
@@ -993,12 +1185,18 @@ class NavigationExecutor:
             return self._update_climb_off_air(anchor, world, now)
         return None, True
 
-    def _issue_grab(self, anchor: tuple[float, float], now: float) -> tuple[NavCommand, bool]:
+    def _start_grab_tracking(self, anchor: tuple[float, float], now: float, world: WorldPos | None) -> None:
         cfg = self.cfg
         ax, ay = anchor
         feet = ay + float(cfg.feet_offset_y_px)
-        cmd = self._make_command(CLIMB_UP, self._grab_timeline(), continuous=True)
+        pos = self._fresh_map_world(world)
+        start_wy = None if pos is None else float(pos.y)
         self.phase = "GRAB"
+        self._align_hold = None
+        self._align_seen_active = False
+        self._align_settling = False
+        self._align_release_at = None
+        self._align_pause_until = None
         self._grab_started_at = now
         self._grab_start_y = feet
         self._grab_best_y = feet
@@ -1006,8 +1204,131 @@ class NavigationExecutor:
         self._grab_peak_rise = 0.0
         self._grab_rose = False
         self._grab_near_since = now
-        self._emit(f"CLIMB_GRAB rope={self._rope.id if self._rope else '?'} anchor_x={ax:.1f} -> Up+Jump 起抓并持续按住 Up（闭环监控 y）")
+        self._grab_confirmed = False
+        self._grab_start_world_y = start_wy
+        self._grab_world_best_y = start_wy
+        self._grab_world_last_y = start_wy
+        self._grab_world_samples = 0
+        self._grab_world_y_progress = 0.0
+
+    def _issue_sweep(self, anchor: tuple[float, float], now: float, world: WorldPos | None, *, reverse: bool = False) -> tuple[NavCommand, bool]:
+        cfg = self.cfg
+        rope = self._rope
+        assert rope is not None
+        direction = self._sweep_direction
+        assert direction in (DIR_LEFT, DIR_RIGHT)
+        timeline = self.composer.plan_sweep_grab(
+            0.0, direction, up_hold_sec=float(cfg.hold_max_sec),
+            dir_hold_min_sec=float(cfg.rope_sweep_dir_hold_min_sec),
+            dir_hold_max_sec=float(cfg.rope_sweep_dir_hold_max_sec),
+        )
+        cmd = self._make_command(CLIMB_UP, timeline, continuous=True)
+        self._start_grab_tracking(anchor, now, world)
+        self.facing = direction
+        spans = timeline.spans(self._dir_key(direction))
+        dir_hold = spans[0].duration if spans else 0.0
+        pre = float(timeline.takeoff_time or 0.0)
+        pos = self._fresh_map_world(world)
+        stand_gap = None if pos is None else abs(float(pos.x) - float(rope.x))
+        attempt = self._grab_failures + 1
+        ax = float(anchor[0])
+        side_name = "left" if self._sweep_launch_side < 0 else "right"
+        gap_txt = f" world_x={float(pos.x):.2f} gap={stand_gap:.2f}mm" if pos is not None and stand_gap is not None else ""
+        label = "CLIMB_SWEEP_REVERSE" if reverse else "CLIMB_GRAB"
+        self._emit(
+            f"{label} rope={rope.id} mode=SWEEP attempt={attempt} direction={direction.upper()} stand={side_name}{gap_txt} "
+            f"anchor_x={ax:.1f} pre_up={pre * 1000:.0f}ms dir_hold={dir_hold * 1000:.0f}ms -> Up全程按住，先Up再{direction.upper()}+Jump短助跑扫掠"
+        )
         return cmd, False
+
+    def _issue_inplace_grab(self, anchor: tuple[float, float], now: float, world: WorldPos | None) -> tuple[NavCommand, bool]:
+        cfg = self.cfg
+        rope = self._rope
+        assert rope is not None
+        offsets = tuple(float(v) for v in cfg.rope_inplace_offsets_mm) or (0.0,)
+        idx = min(int(self._grab_failures), len(offsets) - 1)
+        timeline = self.composer.plan_jump_climb(0.0, up_hold_sec=float(cfg.hold_max_sec))
+        cmd = self._make_command(CLIMB_UP, timeline, continuous=True)
+        self._start_grab_tracking(anchor, now, world)
+        ax = float(anchor[0])
+        jump_spans = timeline.spans(self.hcfg.key_jump)
+        j0 = jump_spans[0].start if jump_spans else 0.0
+        self._emit(
+            f"CLIMB_GRAB rope={rope.id} mode=INPLACE attempt={idx + 1}/{len(offsets)} offset={offsets[idx]:+.2f}mm anchor_x={ax:.1f} "
+            f"pre_up={j0 * 1000:.0f}ms -> 先按住 Up 再点 Jump，全程保持 Up（窄边原地微调）"
+        )
+        return cmd, False
+
+    def _finish_grab_failure(self, now: float) -> tuple[None, bool]:
+        rope = self._rope
+        if rope is not None:
+            self.planner.cool_rope(rope.id, now)
+        self._mark_transition_invalidated()
+        self._clear_hold()
+        self._clear_transition_fields()
+        return None, True
+
+    def _handle_grab_retry(self, obs: Observation, anchor: tuple[float, float], world: WorldPos | None, now: float) -> tuple[NavCommand | None, bool]:
+        cfg = self.cfg
+        rope = self._rope
+        assert rope is not None
+        if self._climb_mode == "SWEEP":
+            if self._grab_failures != 1:
+                return self._finish_grab_failure(now)
+            old_side = int(self._sweep_launch_side)
+            pos = self._fresh_map_world(world)
+            if pos is not None:
+                wx, wy = float(pos.x), float(pos.y)
+                cur_side = 1 if wx > float(rope.x) + _EPS else (-1 if wx < float(rope.x) - _EPS else 0)
+                low = self._rope_low_platform(rope)
+                on_low = True
+                if low is not None:
+                    margin_x = float(cfg.platform_land_x_margin_mm)
+                    on_low = (low.contains_x(wx, tol=margin_x)
+                              and abs(wy - float(low.y_at(wx))) <= float(cfg.platform_land_y_tol_mm) + _EPS)
+                if not on_low:
+                    self._emit(f"CLIMB_SWEEP_ABORT rope={rope.id} reason=landed_off_platform world=({wx:.2f},{wy:.2f}) -> 不盲目反向")
+                    return self._finish_grab_failure(now)
+                if cur_side != 0 and cur_side == -old_side:
+                    self._sweep_launch_side = cur_side
+                    self._sweep_direction = DIR_LEFT if cur_side > 0 else DIR_RIGHT
+                    self._sweep_offset_mm = abs(wx - float(rope.x))
+                    self._emit(
+                        f"CLIMB_SWEEP_REVERSE_PLAN rope={rope.id} landed_x={wx:.2f} landing_side={'right' if cur_side > 0 else 'left'} "
+                        f"-> 已落在原起跳侧对面，立即反向 {self._sweep_direction.upper()} 第二跳（不回到对准）"
+                    )
+                    cmd, _rel = self._issue_sweep(anchor, now, world, reverse=True)
+                    return cmd, False
+            # 落点不在对侧 / 没有新鲜位置：不盲反向，重新站到对侧起跳带，仍只给这唯一一次反向扫掠。
+            self._sweep_launch_side = -old_side
+            self._sweep_direction = DIR_RIGHT if self._sweep_launch_side < 0 else DIR_LEFT
+            offset = float(self.rng.uniform(float(cfg.rope_sweep_offset_min_mm), float(cfg.rope_sweep_offset_max_mm)))
+            self._sweep_offset_mm = offset
+            self._align_target_x = self._rope_aim_x(rope) + self._sweep_launch_side * offset
+            self._reset_align_fields()
+            self._wx_hist = [(now, float(world.x))] if self._fresh_map_world(world) is not None else []
+            self.phase = "ROPE_ALIGN"
+            pos_txt = "None" if pos is None else f"({float(pos.x):.2f},{float(pos.y):.2f})"
+            self._emit(
+                f"CLIMB_SWEEP_RESTAGE rope={rope.id} reason=landing_not_on_opposite_side world={pos_txt} "
+                f"-> 不盲反向；重新对准对侧站位 target_x={self._align_target_x:.2f} 后给最后一次扫掠"
+            )
+            return self._update_rope_align(obs, anchor, world, now)
+        if self._climb_mode == "INPLACE":
+            offsets = tuple(float(v) for v in cfg.rope_inplace_offsets_mm) or (0.0,)
+            idx = int(self._grab_failures)
+            if idx >= len(offsets):
+                return self._finish_grab_failure(now)
+            self._align_target_x = self._rope_aim_x(rope) + offsets[idx]
+            self._reset_align_fields()
+            self._wx_hist = [(now, float(world.x))] if self._fresh_map_world(world) is not None else []
+            self.phase = "ROPE_ALIGN"
+            self._emit(
+                f"CLIMB_ALIGN_NEXT rope={rope.id} offset={offsets[idx]:+.2f}mm attempt={idx + 1}/{len(offsets)} "
+                f"target_x={self._align_target_x:.2f} -> 上一偏移抓空，原地对准下一偏移"
+            )
+            return self._update_rope_align(obs, anchor, world, now)
+        return self._finish_grab_failure(now)
 
     def _update_grab(self, obs: Observation, anchor: tuple[float, float], world: WorldPos | None, now: float) -> tuple[NavCommand | None, bool]:
         cfg = self.cfg
@@ -1033,7 +1354,39 @@ class NavigationExecutor:
         elapsed = now - started
         last_progress = float(self._grab_last_progress_at if self._grab_last_progress_at is not None else started)
         still_sec = now - last_progress
-        if (elapsed + _EPS >= float(cfg.rope_top_min_elapsed_sec)
+        # 物理抓住确认：只看本帧新鲜黄点 world_y（向上爬 y 减小）持续朝绳顶推进，并越过普通跳跃弧能解释的高度。
+        pos = self._fresh_map_world(world)
+        if pos is not None:
+            wy = float(pos.y)
+            if self._grab_start_world_y is None and not self._grab_confirmed:
+                self._grab_start_world_y = wy
+                self._grab_world_best_y = wy
+                self._grab_world_last_y = wy
+            if self._grab_start_world_y is not None:
+                last_wy = self._grab_world_last_y
+                if last_wy is None or abs(wy - last_wy) > 1e-9:
+                    self._grab_world_last_y = wy
+                    self._grab_world_samples += 1
+                    if self._grab_world_best_y is None or wy < self._grab_world_best_y:
+                        self._grab_world_best_y = wy
+                best_wy = float(self._grab_world_best_y if self._grab_world_best_y is not None else wy)
+                self._grab_world_y_progress = float(self._grab_start_world_y) - best_wy
+                if not self._grab_confirmed:
+                    jump_limit_mm = float(cfg.jump_max_height_px) / float(cfg.px_per_mm_y)
+                    in_rope_span = (float(rope.top_y) - _EPS) <= best_wy <= (float(rope.bottom_y) + _EPS)
+                    if (self._grab_world_samples >= int(cfg.rope_catch_confirm_world_samples)
+                            and self._grab_world_y_progress + _EPS >= jump_limit_mm
+                            and in_rope_span):
+                        self._grab_confirmed = True
+                        self._emit(
+                            f"CLIMB_GRAB_CONFIRMED rope={rope.id} mode={self._climb_mode or 'INPLACE'} elapsed={elapsed:.2f}s "
+                            f"world_y={wy:.2f} start_world_y={float(self._grab_start_world_y):.2f} progress={self._grab_world_y_progress:.2f}mm "
+                            f"samples={self._grab_world_samples} > jump_limit={jump_limit_mm:.2f}mm -> world_y持续朝绳顶推进，确认已吸住，继续按住 Up"
+                        )
+                        self._record_rope_calib(rope, world, now, "catch")
+                else:
+                    self._record_rope_calib(rope, world, now, "on_rope")
+        if (self._grab_confirmed and elapsed + _EPS >= float(cfg.rope_top_min_elapsed_sec)
                 and rise >= float(cfg.rope_top_min_rise_px) - _EPS
                 and still_sec + _EPS >= float(cfg.rope_top_no_improve_sec)):
             target = self._target_platform
@@ -1048,9 +1401,9 @@ class NavigationExecutor:
             self.facing = direction
             self._emit(f"CLIMB_UP_TOP rope={rope.id} elapsed={elapsed:.2f}s net_up={rise:.1f}px -> 立即松 Up，切目标平台方向 {direction.upper()} target={target.id}")
             return cmd, True
-        if self._grab_rose and feet >= start - float(cfg.rope_grab_fallback_tol_px) - _EPS:
+        if not self._grab_confirmed and self._grab_rose and feet >= start - float(cfg.rope_grab_fallback_tol_px) - _EPS:
             return self._grab_missed(now, "fell_back_to_takeoff", feet)
-        if self._grab_near_since is not None and now - self._grab_near_since + _EPS >= float(cfg.rope_grab_still_fail_sec):
+        if not self._grab_confirmed and self._grab_near_since is not None and now - self._grab_near_since + _EPS >= float(cfg.rope_grab_still_fail_sec):
             return self._grab_missed(now, "stayed_near_takeoff", feet)
         return None, False
 
@@ -1060,15 +1413,35 @@ class NavigationExecutor:
         assert rope is not None
         self._grab_failures += 1
         started = float(self._grab_started_at if self._grab_started_at is not None else now)
-        self._emit(f"CLIMB_GRAB_MISS rope={rope.id} attempt={self._grab_failures} reason={reason} elapsed={now - started:.2f}s rise={self._grab_peak_rise:.1f}px -> 松开 Up")
-        if self._grab_failures <= int(cfg.rope_grab_retries):
+        elapsed = now - started
+        if self._climb_mode == "SWEEP":
+            direction = "-" if self._sweep_direction is None else self._sweep_direction.upper()
+            self._emit(
+                f"CLIMB_SWEEP_MISS rope={rope.id} attempt={self._grab_failures}/2 direction={direction} reason={reason} "
+                f"elapsed={elapsed:.2f}s rise={self._grab_peak_rise:.1f}px world_y_progress={self._grab_world_y_progress:.2f}mm -> 松开 Up 等落回地面"
+            )
+            if self._grab_failures < 2:
+                self.phase = "RETRY_WAIT"
+                return None, True
+            self._emit(
+                f"CLIMB_SWEEP_EXHAUSTED rope={rope.id} attempts={self._grab_failures} elapsed={elapsed:.2f}s "
+                f"rise={self._grab_peak_rise:.1f}px world_y_progress={self._grab_world_y_progress:.2f}mm -> 正向/反向两次扫掠均未吸住，冷却并退出"
+            )
+            return self._finish_grab_failure(now)
+        offsets = tuple(float(v) for v in cfg.rope_inplace_offsets_mm) or (0.0,)
+        offset = offsets[min(self._grab_failures - 1, len(offsets) - 1)]
+        self._emit(
+            f"CLIMB_GRAB_MISS rope={rope.id} mode=INPLACE attempt={self._grab_failures}/{len(offsets)} offset={offset:+.2f}mm "
+            f"reason={reason} elapsed={elapsed:.2f}s rise={self._grab_peak_rise:.1f}px world_y_progress={self._grab_world_y_progress:.2f}mm -> 松开 Up"
+        )
+        if self._grab_failures < len(offsets):
             self.phase = "RETRY_WAIT"
             return None, True
-        self.planner.cool_rope(rope.id, now)
-        self._mark_transition_invalidated()
-        self._clear_hold()
-        self._clear_transition_fields()
-        return None, True
+        self._emit(
+            f"CLIMB_GRAB_EXHAUSTED rope={rope.id} mode=INPLACE attempts={self._grab_failures} offsets={list(offsets)} "
+            f"-> 原地偏移全部失败，冷却并退出"
+        )
+        return self._finish_grab_failure(now)
 
     # ================================================================== CLIMB_DOWN / ClimbOff
     def _start_climb_off(self, decision: Decision, anchor: tuple[float, float], now: float, world: WorldPos | None) -> tuple[NavCommand | None, bool, FightIntent | None, tuple[str, ...]]:
@@ -1149,6 +1522,7 @@ class NavigationExecutor:
                         self._emit(f"CLIMB_DOWN_FAILED rope={rope.id} reason=no_descent_after_{now - started:.2f}s -> 松开 Down，退出")
                         self._mark_transition_invalidated()
                         self._clear_transition_fields()
+                        self._platform_resync_reason = "descent_failed"   # 不能把失败前源平台继续当真
                         return None, True
                     return None, False
             target = self._target_platform
