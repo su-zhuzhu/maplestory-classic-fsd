@@ -1039,6 +1039,36 @@ class JumpAirWorldLandingTests(unittest.TestCase):
         # 后续帧不会再按 right；宏已清空，等待决策层按封锁后的路网重选。
         self.assertEqual(ex.step(Observation(now=now + 0.05, anchor=a, world=w), None, now + 0.05)[:2], (None, False))
 
+    def test_world_first_rejects_overlapping_surface_when_actual_is_source_not_target(self):
+        # 实机日志：target=p3 与源 p1 的斜坡表面在落点高度只差约0.84mm，落入几何落地容差；
+        # 小地图归属明确仍是源 p1。必须按落回源重试，不能 DONE on=p3 或把停留记到 p3。
+        p1 = Platform("p1", 0.0, 300.0, 70.0)
+        p3 = Platform("p3", 100.0, 300.0, 68.5)  # 与源高度差1.5mm < platform_land_y_tol_mm=1.70
+        md = MapData((p1, p3), (), {("p1", "p3"): ({"kind": JUMP_UP, "direction": DIR_RIGHT, "takeoff_ranges": ((100.0, 110.0),)},)})
+        c = make_cfg()
+        self.assertLess(abs(70.0 - 68.5), float(c.platform_land_y_tol_mm))
+        ex, planner = make_exec(md, c)
+        w0 = fresh(80.0, 70.0)
+        ex._sync_platform(ANCHOR, w0, 1366.0, 0.0)
+        self.assertEqual(ex.current_platform.id, "p1")
+        plan = planner.plan(ex.current_platform, 80.0, p3, 0.0)
+        ex._start_edge(plan.steps[0], p3, ANCHOR, w0, 0.0)
+        out0 = ex.step(Observation(now=0.10, anchor=ANCHOR, world=fresh(100.0, 70.0)), None, 0.10)
+        self.assertEqual((out0[0].kind, ex.phase), ("JUMP_UP", "JUMP_AIR"))
+        # 真实离开源并过顶点，随后新鲜脚底落回源p1的y=70；p3虽仅有1.5mm高差，归属仍是p1。
+        out_air = ex.step(Observation(now=0.22, anchor=(ANCHOR[0], 520.0), world=fresh(108.0, 62.0)), None, 0.22)
+        self.assertEqual(out_air[:2], (None, False))
+        now = 0.42
+        w = fresh(120.0, 70.0)
+        cmd, release, _fight, events = ex.step(Observation(now=now, anchor=(ANCHOR[0], 470.0), world=w), None, now)
+        self.assertIsNone(cmd)
+        self.assertTrue(release, "确认落回源也必须立即松方向键")
+        self.assertEqual((ex.phase, ex.current_platform.id), ("RETRY_WAIT", "p1"))
+        self.assertTrue(any("JUMP_RETRY_SCHEDULED kind=JUMP_UP p1->p3 retry=1/3 attempt=2/4 reason=jump_landed_off_target world=(120.00,70.00)" in e for e in events), events)
+        self.assertFalse(any("AIR_WORLD_LANDED" in e or "DONE JUMP_UP on=p3" in e for e in events), events)
+        self.assertFalse(planner.is_blocked("p1", "p3", JUMP_UP, now), "落回源应进入重试而非立即封锁")
+        self.assertTrue(ex.macro_active)
+
     def test_world_first_waits_minimum_air_time_and_ignores_held_or_missing_world(self):
         ex, _planner, _p5 = self._takeoff()
         # 刚起跳 0.10~0.29s 内即使世界坐标暂时与 p5 吻合也不得确认（防止把起跳/上升当落地）。

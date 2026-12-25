@@ -61,6 +61,9 @@ class NavigatorConfig:
     explore_stale_full_sec: float = 60.0          # 离开满多少秒恢复奖励到达封顶；须大于冷却
     explore_visit_min_dwell_sec: float = 2.0      # 在真实平台上累计新鲜接地停留多久才算有效访问完成；短暂踩点不算
     explore_route_cost_factor: float = 0.40       # 仅探索打分对整条路线成本打折；怪物成本/实际执行代价不变
+    # 跨平台群怪增量收益：最佳预期收益怪已按完整单怪分计入；其余可见可到达怪按收益排序递减加权，封顶。
+    monster_group_weights: tuple = (0.5, 0.25, 0.125)  # 第2/3/4只额外怪的权重；空元组=关闭群怪奖励
+    monster_group_bonus_cap_px: float = 300.0          # 单平台群怪奖励总分上限，避免低质怪堆压过近怪/新图
 
     # ---- 换层路程成本（分数单位 px，未标定）----
     jump_cost_px: float = 90.0
@@ -173,7 +176,7 @@ class NavigatorConfig:
             "move_direction_reverse_margin", "patrol_baseline_score",
             "action_continuity_bonus_px", "climb_off_switch_margin", "exploration_reward_px",
             "explore_unvisited_bonus_px", "explore_revisit_max_reward_px", "explore_revisit_cooldown_sec",
-            "explore_route_cost_factor", "jump_cost_px", "drop_cost_px",
+            "explore_route_cost_factor", "monster_group_bonus_cap_px", "jump_cost_px", "drop_cost_px",
             "climb_up_cost_px", "climb_down_cost_px", "failed_transition_cooldown_sec", "hold_max_sec",
             "jump_reverse_pause_sec", "land_stable_tol_px", "land_stable_sec", "land_min_air_sec", "air_unconfirmed_timeout_sec",
             "landing_unknown_timeout_sec", "ground_macro_stall_timeout_sec", "ground_macro_stall_min_progress_mm", "drop_point_tol_mm", "drop_rope_clearance_mm", "drop_release_pause_sec", "drop_total_sec", "drop_pre_sec",
@@ -215,6 +218,16 @@ class NavigatorConfig:
             raise ValueError("explore_stale_full_sec 必须是有限数")
         if not (0.0 < float(self.explore_route_cost_factor) <= 1.0):
             raise ValueError("explore_route_cost_factor 必须在 (0,1]")
+        weights = self.monster_group_weights
+        if isinstance(weights, (str, bytes)):
+            raise ValueError("monster_group_weights 必须是非负递减权重序列")
+        parsed_weights = []
+        for value in weights:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or not (0.0 <= float(value) <= 1.0):
+                raise ValueError("monster_group_weights 每项必须是 0..1 有限数")
+            parsed_weights.append(float(value))
+        if any(b > a + 1e-12 for a, b in zip(parsed_weights, parsed_weights[1:])):
+            raise ValueError("monster_group_weights 必须非递增（额外怪越靠后权重不得更大）")
         if float(self.jump_band_max_px) < float(self.jump_band_min_px):
             raise ValueError("jump_band_max_px 必须 >= jump_band_min_px")
         if not (0.0 <= float(self.attack_intent_min_mean) <= 1.0):

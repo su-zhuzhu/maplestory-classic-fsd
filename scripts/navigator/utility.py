@@ -294,9 +294,45 @@ class UtilityDecider:
         return clone.decide(now, **kwargs)
 
     # ------------------------------------------------------------------ 打分
+    def _monster_group_bonuses(self, candidates, *, current_platform: Platform | None, world: WorldPos | None,
+                               now: float) -> dict[str, tuple[float, int]]:
+        """当前帧跨平台群怪奖励：{平台: (有上限的加成, 该平台可见怪总数)}。无历史/无track，不动当前平台。"""
+        cfg = self.cfg
+        weights = tuple(float(w) for w in cfg.monster_group_weights)
+        if not weights or current_platform is None or world is None:
+            return {}
+        current_id = str(current_platform.id)
+        by_platform: dict[str, list[float]] = {}
+        reachable: dict[str, bool] = {}
+        for c in candidates:
+            pid = str(c.platform_id)
+            if pid == current_id:
+                continue
+            target = self.planner.by_id.get(pid)
+            if target is None:
+                continue
+            if pid not in reachable:
+                plan = self.planner.plan(current_platform, float(world.x), target, now)
+                reachable[pid] = plan is not None and bool(plan.steps)
+            if not reachable[pid]:
+                continue
+            est = self.grid.estimate(c.dx_px, c.dy_px)
+            reward = float(cfg.attack_reward_px) * float(est.ucb)
+            if math.isfinite(reward) and reward > 0.0:
+                by_platform.setdefault(pid, []).append(reward)
+        out: dict[str, tuple[float, int]] = {}
+        cap = float(cfg.monster_group_bonus_cap_px)
+        for pid, rewards in by_platform.items():
+            rewards.sort(reverse=True)
+            # 最高预期收益的怪已由自身完整单怪分计入；其余按预期收益排序递减加权，数量随权重序列封顶。
+            raw_bonus = sum(w * r for w, r in zip(weights, rewards[1:1 + len(weights)]))
+            out[pid] = (min(cap, max(0.0, raw_bonus)), len(rewards))
+        return out
+
     def _monster_item(self, c: MonsterCandidate, *, now: float, anchor_x: float, current_platform: Platform | None,
                       world: WorldPos | None, heading: str, moving_direction: str | None,
-                      committed: Decision | None) -> tuple[ScoreItem, str, str | None, RoutePlan | None]:
+                      committed: Decision | None, group_bonus: float = 0.0, group_count: int = 0
+                      ) -> tuple[ScoreItem, str, str | None, RoutePlan | None]:
         cfg = self.cfg
         est = self.grid.estimate(c.dx_px, c.dy_px)
         desired = DIR_RIGHT if c.dx_px > _EPS else (DIR_LEFT if c.dx_px < -_EPS else heading)
@@ -344,12 +380,13 @@ class UtilityDecider:
             continuity = float(cfg.action_continuity_bonus_px)
         # 同平台趋向目标的方向用目标侧；异平台 direction 提示用路网第一跳执行方向。
         direction_hint = desired if same else effective_dir
-        score = reward - float(walk) - turn + trend + continuity
+        group_bonus = 0.0 if same else float(group_bonus)
+        score = reward - float(walk) - turn + trend + continuity + group_bonus
         raw_txt = f" raw_platform={c.raw_platform_id}->{c.platform_id}" if c.raw_platform_id else ""
         detail = (f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} "
                   f"route={'same' if same else 'graph'} gate={gate} hops={hops} reward={reward:.2f} walk={float(walk):.2f} "
                   f"path={float(path_cost):.2f} dest={float(dest_walk):.2f} turn={turn:.2f} trend={trend:.2f} "
-                  f"continuity={continuity:.2f} net={score:.2f}{raw_txt}")
+                  f"continuity={continuity:.2f} group_bonus={group_bonus:.2f} group_n={int(group_count)} net={score:.2f}{raw_txt}")
         return (ScoreItem(kind="monster", score=score, target_platform_id=str(c.platform_id), direction=direction_hint,
                           dx_px=c.dx_px, dy_px=c.dy_px, walk_cost=float(walk), p_mean=est.mean, p_ucb=est.ucb,
                           cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts, detail=detail,
@@ -433,13 +470,15 @@ class UtilityDecider:
                                       platforms=self.platforms, cfg=cfg, raw_platforms=self.raw_platforms,
                                       platform_aliases=self.platform_aliases)
         cands = all_cands
+        group_bonuses = self._monster_group_bonuses(all_cands, current_platform=current_platform, world=world, now=now)
 
         # ---------------- 单一列表打分 ----------------
         raw_items: list[tuple[ScoreItem, str, str | None]] = []
         for c in cands:
+            bonus, group_n = group_bonuses.get(str(c.platform_id), (0.0, 0))
             item, intent, direction, _route = self._monster_item(c, now=now, anchor_x=float(anchor[0]), current_platform=current_platform,
                                                                  world=world, heading=heading, moving_direction=moving_direction,
-                                                                 committed=committed_for_bonus)
+                                                                 committed=committed_for_bonus, group_bonus=bonus, group_count=group_n)
             raw_items.append((item, intent, direction))
         covered = {str(c.platform_id) for c in all_cands}
         for item, _plan in self._explore_items(now=now, current_platform=current_platform, world=world, covered_platforms=covered,

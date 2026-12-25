@@ -99,7 +99,7 @@ class MapCanonicalizationTests(unittest.TestCase):
         self.assertGreater(item.score, 0.0, "归回同一真实平台后近怪不再被错扣整段换层路线")
         self.assertEqual(dec.intent, INTENT_ATTACK)
         kv = dict(tok.split("=", 1) for tok in item.detail.split() if "=" in tok)
-        self.assertAlmostEqual(float(kv["reward"]) - float(kv["walk"]) - float(kv["turn"]) + float(kv["trend"]) + float(kv["continuity"]), item.score, places=1)
+        self.assertAlmostEqual(float(kv["reward"]) - float(kv["walk"]) - float(kv["turn"]) + float(kv["trend"]) + float(kv["continuity"]) + float(kv["group_bonus"]), item.score, places=1)
         self.assertAlmostEqual(float(kv["net"]), item.score, places=1)
         self.assertAlmostEqual(float(kv["walk"]), float(kv["path"]) + float(kv["dest"]), places=1)
 
@@ -167,7 +167,7 @@ class ExplorationAndNegativeScoreTests(unittest.TestCase):
         self.assertGreater(item_same.score, 800.0)
         self.assertEqual(same.intent, INTENT_ATTACK)
         kv = dict(tok.split("=", 1) for tok in item_same.detail.split() if "=" in tok)
-        self.assertAlmostEqual(float(kv["reward"]) - float(kv["walk"]) - float(kv["turn"]) + float(kv["trend"]) + float(kv["continuity"]), item_same.score, places=1)
+        self.assertAlmostEqual(float(kv["reward"]) - float(kv["walk"]) - float(kv["turn"]) + float(kv["trend"]) + float(kv["continuity"]) + float(kv["group_bonus"]), item_same.score, places=1)
         # 异平台目标：相对偏移 dx=40,dy=40 的格被真实 miss 学低；reward 降后整段换层 walk 使其净分为负。
         g = grid()
         for _ in range(20):
@@ -187,7 +187,7 @@ class ExplorationAndNegativeScoreTests(unittest.TestCase):
         self.assertAlmostEqual(float(kv["path"]), 280.0, places=1)       # 从 x100 走到 x300 + 下跳80
         self.assertAlmostEqual(float(kv["dest"]), 160.0, places=1)        # 落点 x300 后走回目标世界 x140
         self.assertAlmostEqual(float(kv["walk"]), 440.0, places=1)
-        self.assertAlmostEqual(float(kv["reward"]) - float(kv["walk"]) - float(kv["turn"]) + float(kv["trend"]) + float(kv["continuity"]), item.score, places=1)
+        self.assertAlmostEqual(float(kv["reward"]) - float(kv["walk"]) - float(kv["turn"]) + float(kv["trend"]) + float(kv["continuity"]) + float(kv["group_bonus"]), item.score, places=1)
 
 
 if __name__ == "__main__":

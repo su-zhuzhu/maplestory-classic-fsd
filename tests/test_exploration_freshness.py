@@ -188,6 +188,7 @@ class CostIsolationTests(unittest.TestCase):
             results.append((mon.score, mon.walk_cost, mon.detail, dec.score))
         self.assertEqual(results[0], results[1], "factor改变前后怪物项/最终决策完全一致")
         self.assertAlmostEqual(results[0][1], 130.0, places=6, msg="怪: 下跳80+落点走到怪50=真实130，不打折")
+        self.assertEqual(float(dict(t.split("=", 1) for t in results[0][2].split() if "=" in t)["group_bonus"]), 0.0)
 
     def test_uniform_discount_preserves_drop_bias_but_stale_upper_can_overtake(self):
         p0 = Platform("p0", 0.0, 400.0, 100.0)

@@ -653,7 +653,7 @@ class NavigationExecutor:
         默认等锚点 y 稳定后再判；world_first=True 时（方向键持续按住的跳跃）优先用新鲜小地图 world 脚底：
         腾空满 land_min_air_sec 后连续 land_world_confirm_samples 帧匹配真实平台即立即收尾/判落错并松方向键，
         避免落地后仍在行走使锚点 y 不稳、方向键一直按到平台外。
-        - 世界脚底确实在目标平台 -> 成功收尾（调用方也可先自行判 landed_on）。
+        - 新鲜小地图世界脚底由平台归属解析为 actual；仅 actual 就是 target 才成功收尾，不接受仅几何容差命中。
         - 锚点稳定但世界坐标在绳上/空中/缺失，匹配不到任何真实平台：先保留观察 landing_unknown_timeout_sec；
           超时按“观测无法确认”丢弃本次、释放按键、保留原平台，不封锁路线、不改平台锁。
         - 匹配到明确另一真实平台 -> 真正落错平台，才记失败并封锁 source->target。
@@ -703,7 +703,9 @@ class NavigationExecutor:
                         f"apex_drop={descent_mm:.2f}mm since_apex={since_apex:.2f}s "
                         f"left_source={str(self._air_left_source).lower()}"
                     )
-                    if str(actual.id) == str(target.id) or self._landed_on(target, pos):
+                    # 只认小地图平台归属解析出的 actual：即使另一平台的斜坡/表面落进 target 的几何容差，
+                    # actual != target 也只能按落错平台失败/重试，不能把源平台或其他平台记成已到达。
+                    if str(actual.id) == str(target.id):
                         self._emit(
                             f"AIR_WORLD_LANDED kind={kind_label} target={target.id} actual={actual.id} "
                             f"world=({float(pos.x):.2f},{float(pos.y):.2f}) elapsed={now - float(started):.2f}s "
@@ -726,9 +728,9 @@ class NavigationExecutor:
         if not self._landing_stable(now):
             self._land_unknown_since = None
             return None
-        if world is not None and self._landed_on(target, world):
-            return self._finish_macro(target, success_reason)
         actual = self._match_map_platform(world) if (self.has_map and world is not None) else None
+        if actual is not None and not (allow_climb_rope and self.on_rope) and str(actual.id) == str(target.id):
+            return self._finish_macro(target, success_reason)
         if actual is None or (allow_climb_rope and self.on_rope):
             if self._land_unknown_since is None:
                 self._land_unknown_since = now
