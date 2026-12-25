@@ -81,7 +81,7 @@ class MultiHopExecutionTests(unittest.TestCase):
             ("pA", "pB"): ({"kind": JUMP_UP, "direction": DIR_RIGHT, "takeoff_ranges": ((90.0, 95.0),)},),
             ("pB", "pC"): ({"kind": JUMP_UP, "direction": DIR_RIGHT, "takeoff_ranges": ((190.0, 195.0),)},),
         })
-        c = cfg()
+        c = cfg(jump_retries=0)
         ex, planner = make_exec(md, c)
         pla = planner.plan(pa, 80.0, pc, 0.0)
         ex._sync_platform((500.0, 400.0), WorldPos(80.0, 100.0), 1366.0, 0.0)

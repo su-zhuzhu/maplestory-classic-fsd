@@ -23,6 +23,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))       # 根目录 config.py
 import config as cfg  # noqa: E402  项目根目录唯一配置
 MODELS_DIR = cfg.MODELS_DIR
+from logger import get_logger  # noqa: E402
+
+log = get_logger("vision")
 
 
 # 1. 本调试图的配置
@@ -201,12 +204,12 @@ class YoloOnnxModel:
             raise RuntimeError(f"{display_name}: 模型已加载但预热推理失败：{type(exc).__name__}: {exc}") from exc
         warm_ms = (time.perf_counter() - t0) * 1000.0
 
-        print(f"[debug] 已加载 {self.model_path.name}（{self.display_name}）")
-        print(f"        ExecutionProvider : {self.active_providers}")
-        print(f"        输入 {self.input_name} {shape} -> 实际推理尺寸（高×宽）{self.input_h}×{self.input_w}")
-        print(f"        输出 {self.output_names[0]} {output_shape}")
-        print(f"        类别：{self.names}")
-        print(f"        DirectML 预热完成，耗时 {warm_ms:.1f} ms")
+        log.info(f"已加载 {self.model_path.name}（{self.display_name}）")
+        log.info(f"ExecutionProvider : {self.active_providers}")
+        log.info(f"输入 {self.input_name} {shape} -> 实际推理尺寸（高×宽）{self.input_h}×{self.input_w}")
+        log.info(f"输出 {self.output_names[0]} {output_shape}")
+        log.info(f"类别：{self.names}")
+        log.info(f"DirectML 预热完成，耗时 {warm_ms:.1f} ms")
 
     # ------------------------------------------------------------------ 推理
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:

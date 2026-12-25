@@ -129,13 +129,29 @@ PLATFORM_LABEL_FONT_SCALE = 0.48
 PLATFORM_LABEL_FONT_THICKNESS = 1
 PLATFORM_LABEL_PAD_X = 5
 PLATFORM_LABEL_PAD_Y = 3
+# 平台框背景色只用于两种诊断角色；其它平台保持原黑底白字不变。
+# BGR：深绿=访问分最高平台，深黄=当前所在平台（当前优先）。
+PLATFORM_DEFAULT_BG_BGR = PLATFORM_LABEL_BG_BGR
+PLATFORM_BEST_BG_BGR = (0, 100, 0)       # 深绿 RGB(0,100,0)
+PLATFORM_CURRENT_BG_BGR = (0, 128, 128)  # 深黄/橄榄黄 RGB(128,128,0)
+# 冷却/封锁诊断：只加红色边框+剩余秒数，不改原有背景角色色。
+COOLDOWN_BORDER_BGR = (0, 0, 255)        # 纯红 RGB(255,0,0)
+COOLDOWN_BORDER_BGRA = (0, 0, 255, 255)
+COOLDOWN_BORDER_THICKNESS = 2
+ROPE_COOLDOWN_BOX_HALF_WIDTH_PX = 9
+ROPE_COOLDOWN_BOX_PAD_Y_PX = 4
 
 
 def _make_text_panel(text: str, color_bgr, scale: float, thickness: int = 1,
-                     pad_x: int = 4, pad_y: int = 2, bg_bgr=(34, 24, 16)) -> np.ndarray:
+                     pad_x: int = 4, pad_y: int = 2, bg_bgr=(34, 24, 16),
+                     border_bgr=None, border_thickness: int = COOLDOWN_BORDER_THICKNESS) -> np.ndarray:
     (tw, th), baseline = cv2.getTextSize(text, FONT_FACE, scale, thickness)
     panel = np.full((th + baseline + pad_y * 2, tw + pad_x * 2, 3), bg_bgr, dtype=np.uint8)
     cv2.putText(panel, text, (pad_x, pad_y + th), FONT_FACE, scale, color_bgr, thickness, cv2.LINE_AA)
+    if border_bgr is not None and int(border_thickness) > 0:
+        ph, pw = panel.shape[:2]
+        if pw > 0 and ph > 0:
+            cv2.rectangle(panel, (0, 0), (pw - 1, ph - 1), border_bgr, int(border_thickness), cv2.LINE_8)
     return panel
 
 
@@ -150,13 +166,60 @@ def _paste_opaque_panel(layer: np.ndarray, panel_bgr: np.ndarray, x: int, y: int
     layer[y:y + ph, x:x + pw, 3] = 255
 
 
-def _format_platform_label(platform_id) -> str:
-    """平台标签：p3 -> PLAT #3；其它 id 原样显示为 PLAT #<id>。"""
+def _platform_explore_scores(score_items) -> dict[str, float]:
+    """从原始单列表 ScoreItem 提取各平台的访问/探索分（kind=patrol_platform）；只读诊断，不参与决策。"""
+    out: dict[str, float] = {}
+    for it in score_items or ():
+        if getattr(it, "kind", None) != "patrol_platform":
+            continue
+        pid = getattr(it, "target_platform_id", None)
+        if pid is None or str(pid) == "":
+            continue
+        try:
+            score = float(getattr(it, "score"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
+            continue
+        key = str(pid)
+        if key not in out or score > out[key]:
+            out[key] = score
+    return out
+
+
+def _format_remaining_seconds(seconds: float) -> int:
+    """冷却剩余时间显示为向上取整秒数；仍生效的冷却最少显示1s，不显示0s。"""
+    value = float(seconds)
+    if not math.isfinite(value) or value <= 0.0:
+        return 0
+    return max(1, int(math.ceil(value - 1e-6)))
+
+
+def _format_platform_label(platform_id, explore_score: float | None = None, block_seconds: float | None = None) -> str:
+    """平台标签：p3 -> PLAT #P3；其它 id 原样显示为 PLAT #<id>。有访问分时追加 ` · 整数分`（四舍五入）。
+    该平台是仍生效的 mark_blocked 路线的目标时再追加 ` · BLOCK Ns`（剩余秒数向上取整）。"""
     pid = str(platform_id)
     digits = pid[1:] if pid[:1].lower() == "p" else ""
-    if digits.isdigit():
-        return f"PLAT #{digits}"
-    return f"PLAT #{pid}"
+    base = f"PLAT #P{digits}" if digits.isdigit() else f"PLAT #{pid}"
+    if explore_score is not None:
+        try:
+            value = float(explore_score)
+        except (TypeError, ValueError):
+            value = float("nan")
+        if math.isfinite(value):
+            rounded = int(math.floor(value + 0.5)) if value >= 0.0 else -int(math.floor(-value + 0.5))   # 四舍五入(半值远离0)
+            if rounded == 0:
+                rounded = 0
+            base = f"{base} · {rounded}"
+    if block_seconds is not None:
+        try:
+            remain = float(block_seconds)
+        except (TypeError, ValueError):
+            remain = float("nan")
+        secs = _format_remaining_seconds(remain)
+        if secs > 0:
+            base = f"{base} · BLOCK {secs}s"
+    return base
 
 
 def _clip_segment_to_rect(x0: float, y0: float, x1: float, y1: float,
@@ -238,21 +301,148 @@ def _visible_platform_centers(platforms, nav_cfg: NavigatorConfig, anchor, world
     return out
 
 
-def _draw_platform_labels(layer: np.ndarray, navigator: Navigator, anchor, world) -> None:
-    """在叠加层绘制可见平台 ID 标签（黑底白字，定位在平台可见部分水平中点）。"""
+def _platform_panel_bg_bgr(platform_id, current_platform_id, explore_scores: dict[str, float]):
+    """平台框背景色：当前平台深黄（优先）；否则访问分最高平台深绿；其它保持原黑底。"""
+    pid = str(platform_id)
+    if current_platform_id is not None and pid == str(current_platform_id):
+        return PLATFORM_CURRENT_BG_BGR
+    if explore_scores:
+        best = max(float(v) for v in explore_scores.values())
+        score = explore_scores.get(pid)
+        if score is not None and abs(float(score) - best) <= 1e-9:
+            return PLATFORM_BEST_BG_BGR
+    return PLATFORM_DEFAULT_BG_BGR
+
+
+def _platform_block_seconds(navigator, now: float | None) -> dict[str, float]:
+    """只读读取 planner 当前生效的 mark_blocked：返回 {目标平台id: 最长剩余秒数}。
+    一条封锁边 (src,dst,kind) 标在它想去的目标平台框上；同一目标多条封锁取最长剩余时间。"""
+    if now is None:
+        return {}
+    planner = getattr(navigator, "planner", None)
+    getter = getattr(planner, "active_blocks", None)
+    if not callable(getter):
+        return {}
+    try:
+        now_f = float(now)
+        if not math.isfinite(now_f):
+            return {}
+        active = getter(now_f)
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    out: dict[str, float] = {}
+    for key, remain in (active or {}).items():
+        try:
+            dst = str(key[1])
+            rem = float(remain)
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if not math.isfinite(rem) or rem <= 0.0:
+            continue
+        if dst not in out or rem > out[dst]:
+            out[dst] = rem
+    return out
+
+
+def _rope_cooldown_seconds(navigator, now: float | None) -> dict[str, float]:
+    """只读读取 planner 当前生效的绳子冷却：{rope_id: 剩余秒数}。"""
+    if now is None:
+        return {}
+    planner = getattr(navigator, "planner", None)
+    getter = getattr(planner, "active_rope_cooldowns", None)
+    if not callable(getter):
+        return {}
+    try:
+        now_f = float(now)
+        if not math.isfinite(now_f):
+            return {}
+        active = getter(now_f)
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    out: dict[str, float] = {}
+    for rid, remain in (active or {}).items():
+        try:
+            rem = float(remain)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(rem) and rem > 0.0:
+            out[str(rid)] = rem
+    return out
+
+
+def _rope_cooldown_label(rope_id, seconds: float) -> str:
+    return f"ROPE {rope_id} COOL {_format_remaining_seconds(seconds)}s"
+
+
+def _draw_platform_labels(layer: np.ndarray, navigator: Navigator, anchor, world, score_items=None,
+                          now: float | None = None) -> None:
+    """在叠加层绘制可见平台标签（黑底白字，定位在平台可见部分水平中点）；score_items 中该平台的
+    patrol_platform 原始分追加为 ` · 整数`，没有访问项（当前/已访问/被可见怪覆盖/不可达）则显示 ` · -`。
+    背景诊断：当前平台深黄>访问分最高平台深绿>其它原黑底；文字白。
+    若 now 给出且该平台是 planner 中仍生效的 mark_blocked 目标：面板保持原背景色，外圈加红框并追加 ` · BLOCK Ns`。只读呈现。"""
     h, w = layer.shape[:2]
+    explore_scores = _platform_explore_scores(score_items)
+    blocked_seconds = _platform_block_seconds(navigator, now)
+    current = getattr(navigator, "current_platform", None)
+    current_pid = None if current is None else str(current.id)
     for pid, sx, sy in _visible_platform_centers(getattr(navigator, "platforms", ()), navigator.cfg, anchor, world, w, h):
-        text = _format_platform_label(pid)
+        pid_key = str(pid)
+        score = explore_scores.get(pid_key)
+        block_s = blocked_seconds.get(pid_key)
+        if score is not None:
+            text = _format_platform_label(pid, score, block_seconds=block_s)
+        else:
+            text = f"{_format_platform_label(pid)} · -"
+            if block_s is not None:
+                text = f"{text} · BLOCK {_format_remaining_seconds(block_s)}s"
+        bg = _platform_panel_bg_bgr(pid, current_pid, explore_scores)
         panel = _make_text_panel(text, PLATFORM_LABEL_TEXT_BGR, PLATFORM_LABEL_FONT_SCALE,
                                  thickness=PLATFORM_LABEL_FONT_THICKNESS,
                                  pad_x=PLATFORM_LABEL_PAD_X, pad_y=PLATFORM_LABEL_PAD_Y,
-                                 bg_bgr=PLATFORM_LABEL_BG_BGR)
+                                 bg_bgr=bg,
+                                 border_bgr=COOLDOWN_BORDER_BGR if block_s is not None else None)
         ph, pw = panel.shape[:2]
         x = int(round(sx - pw / 2.0))
         y = int(round(sy - ph / 2.0))
         x = max(0, min(x, w - pw))
         y = max(0, min(y, h - ph))
         _paste_opaque_panel(layer, panel, x, y)
+
+
+def _draw_rope_cooldowns(layer: np.ndarray, navigator: Navigator, anchor, world, now: float | None = None) -> None:
+    """给 planner 中仍在冷却的绳子画红色竖长框并标 `ROPE <id> COOL Ns`；未冷却/过期绳子不画。只读呈现。"""
+    cooldowns = _rope_cooldown_seconds(navigator, now)
+    if not cooldowns or anchor is None or world is None:
+        return
+    h, w = layer.shape[:2]
+    nav_cfg = getattr(navigator, "cfg", None)
+    if nav_cfg is None:
+        return
+    for rope in getattr(navigator, "ropes", ()) or ():
+        rid = str(getattr(rope, "id", ""))
+        remain = cooldowns.get(rid)
+        if remain is None or remain <= 0.0:
+            continue
+        try:
+            sx, sy_top = _world_to_screen(float(rope.x), float(rope.top_y), anchor, world, nav_cfg)
+            _sx, sy_bottom = _world_to_screen(float(rope.x), float(rope.bottom_y), anchor, world, nav_cfg)
+        except (TypeError, ValueError, AttributeError, IndexError):
+            continue
+        if not all(math.isfinite(v) for v in (sx, sy_top, sy_bottom)):
+            continue
+        y_hi, y_lo = min(sy_top, sy_bottom), max(sy_top, sy_bottom)
+        x1, x2 = sx - ROPE_COOLDOWN_BOX_HALF_WIDTH_PX, sx + ROPE_COOLDOWN_BOX_HALF_WIDTH_PX
+        y1, y2 = y_hi - ROPE_COOLDOWN_BOX_PAD_Y_PX, y_lo + ROPE_COOLDOWN_BOX_PAD_Y_PX
+        if x2 < 0.0 or x1 > w - 1 or y2 < 0.0 or y1 > h - 1:
+            continue
+        bx1, by1, bx2, by2 = _clamp_box(x1, y1, x2, y2, w, h)
+        if bx2 <= bx1 or by2 <= by1:
+            continue
+        cv2.rectangle(layer, (bx1, by1), (bx2, by2), COOLDOWN_BORDER_BGRA, COOLDOWN_BORDER_THICKNESS, cv2.LINE_8)
+        label = _rope_cooldown_label(rid, remain)
+        tx = max(2, min(bx1, w - 150))
+        ty = by1 - 6 if by1 >= 18 else min(h - 4, by2 + 16)
+        _put_label(layer, label, tx, ty, COOLDOWN_BORDER_BGRA)
 
 
 def project_route(route: RoutePreview | None, anchor: tuple[float, float] | None, world,
@@ -665,5 +855,6 @@ class LiveOverlayPresenter:
                                      route_screen=route_screen, route_label=route_label,
                                      monster_scores=monster_scores, attack_hint=attack_hint,
                                      route_arrow=bool(route_label and route_label.startswith("PATROL")))
-        _draw_platform_labels(layer, navigator, player_center, world)
+        _draw_platform_labels(layer, navigator, player_center, world, score_items=score_items, now=now)
+        _draw_rope_cooldowns(layer, navigator, player_center, world, now=now)
         return layer

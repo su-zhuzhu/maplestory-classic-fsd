@@ -23,6 +23,10 @@ PROJECT_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from logger import get_logger
+
+log = get_logger("live_map")
+
 DEFAULT_INTERVAL_SEC = 0.5
 WINDOW_GEOMETRY = "480x320"
 MIN_WINDOW_SIZE = (480, 320)
@@ -492,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         root = tk.Tk()
     except Exception as exc:
-        print(f"[live_map] 无法打开 Tk 窗口：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        log.error(f"无法打开 Tk 窗口：{type(exc).__name__}: {exc}")
         return 2
     model = LiveMapModel(args.recording, args.baseline_bytes, args.name)
     return LiveMapWindow(root, model, parent_pid=args.parent_pid, interval_sec=args.interval).run()

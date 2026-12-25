@@ -137,7 +137,7 @@ class UtilityDeciderTests(unittest.TestCase):
             g.record(50.0, 40.0, hit=True)
             g.record(60.0, 0.0, hit=False)
         # 关闭纯探索项干扰，专门验证旧 TRANSITION 目标消失后不是被硬锁留在 p1。
-        d = UtilityDecider(g, make_cfg(exploration_reward_px=0.0, explore_unvisited_bonus_px=0.0, explore_revisit_penalty_px=0.0), md)
+        d = UtilityDecider(g, make_cfg(exploration_reward_px=0.0, explore_unvisited_bonus_px=0.0, explore_revisit_max_reward_px=0.0), md)
         other = Box(50.0, 40.0)
         same = Box(60.0, 0.0)
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(same, other), current_platform=P0, facing=DIR_RIGHT)
@@ -211,7 +211,7 @@ class UtilityDeciderTests(unittest.TestCase):
 
     def test_patrol_platform_exploration_items_in_same_list_when_no_current_monster(self):
         md = MapData((P0, P1LOW), (), {("p0", "p1"): ({"kind": DROP_DOWN, "drop_ranges": ((90.0, 110.0),)},)})
-        cfg = make_cfg(exploration_reward_px=400.0, explore_unvisited_bonus_px=120.0)
+        cfg = make_cfg(exploration_reward_px=400.0, explore_unvisited_bonus_px=120.0, explore_revisit_max_reward_px=520.0)
         d = UtilityDecider(grid(), cfg, md)
         dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(), current_platform=P0, facing=DIR_RIGHT)
         self.assertTrue(any(it.kind == "patrol_platform" and it.target_platform_id == "p1" for it in dec.scores))

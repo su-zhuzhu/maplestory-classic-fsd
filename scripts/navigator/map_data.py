@@ -325,6 +325,8 @@ def map_data_from_document(raw, *, source: str = "<map>") -> MapData:
                 norm = {"kind": kind, "rope_ids": tuple(ids)}
             else:
                 raise ValueError(f"{where} 未知换层类型：{kind!r}")
+            # 保留边来源(observed_jump/observed_traversal/inferred)：规划器据此优先实测边，不能在这里丢失。
+            norm["evidence"] = str(edge.get("evidence") or "")
             indexed.setdefault((src, dst), []).append(norm)
         conn = {key: tuple(items) for key, items in indexed.items()}
     return MapData(tuple(platforms), tuple(ropes), conn)

@@ -114,26 +114,43 @@ class ExplorationAndNegativeScoreTests(unittest.TestCase):
                                                ("p0", "p2"): ({"kind": DROP_DOWN, "drop_ranges": ((90.0, 110.0),)},)}})()
         return p0, p1, p2, md
 
-    def test_visited_platforms_never_reenter_exploration_candidates_stopping_p14_p12_loop(self):
+    def test_unvisited_beats_stale_revisit_and_completed_platform_excluded_during_cooldown(self):
         from navigator import MapData
         p0, p1, p2, stub = self._visited_map()
         md = MapData(stub.platforms, (), stub.connectivity)
-        d = UtilityDecider(grid(), cfg(), md)
-        d.note_visited("p0")
-        d.note_visited("p1")            # 已访问的另一个平台不再给正探索分
-        dec = d.decide(0.0, anchor=(50.0, 60.0), world=WorldPos(100.0, 100.0), monsters=(),
-                       current_platform=p0, facing="right")
-        explore = [it for it in dec.scores if it.kind == "patrol_platform"]
-        self.assertEqual([it.target_platform_id for it in explore], ["p2"], "只保留未访问且可达平台")
-        self.assertEqual((dec.intent, dec.target_platform_id), (INTENT_TRANSITION, "p2"))
-        # 全部可达平台访问后：无探索项，站桩 PATROL，不再来回爬/跳刷分。
+        c = cfg(exploration_reward_px=260.0, explore_unvisited_bonus_px=120.0,
+                explore_revisit_max_reward_px=300.0, explore_stale_full_sec=40.0)
+        d = UtilityDecider(grid(), c, md)
+        # p1 已有效访问并刚离开：仍冷却，不生成探索项；p2从未访问=380，p0当前排除。
+        d.note_visited("p1")
+        d.observe_presence(0.0, "p1")
+        d.observe_presence(1.0, "p0")
+        d.note_visited("p0", now=1.0)  # 当前平台已完成；测试只比较其他平台探索项
+        dec = d.decide(10.0, anchor=(50.0, 60.0), world=WorldPos(100.0, 100.0), monsters=(), current_platform=p0, facing="right")
+        explore = {it.target_platform_id: it for it in dec.scores if it.kind == "patrol_platform"}
+        self.assertEqual(set(explore), {"p2"}, "冷却中的已访问平台不进入纯探索候选")
+        self.assertAlmostEqual(explore["p2"].walk_cost, 32.0, places=6)
+        self.assertAlmostEqual(explore["p2"].score, 348.0, places=6)
+        self.assertIn("unvisited raw_cost=80.0 factor=0.4 charged_cost=32.0 reward=380.0", explore["p2"].detail)
+        self.assertEqual((dec.intent, dec.target_platform_id), (INTENT_TRANSITION, "p2"), "未访问高优先")
+        # p1 冷却结束但仍未到陈旧满额：恢复部分价值，低于从未访问的 p2。
+        dec2 = d.decide(23.0, anchor=(50.0, 60.0), world=WorldPos(100.0, 100.0), monsters=(), current_platform=p0, facing="right")
+        revisit = {it.target_platform_id: it for it in dec2.scores if it.kind == "patrol_platform"}
+        self.assertEqual(set(revisit), {"p1", "p2"})
+        # dt=23s: reward=300*(23-15)/(40-15)=96; charged=32 => net64。
+        self.assertAlmostEqual(revisit["p1"].score, 64.0, places=6)
+        self.assertTrue(revisit["p1"].detail.startswith("stale raw_cost=80.0 factor=0.4 charged_cost=32.0"))
+        self.assertGreater(revisit["p2"].score, revisit["p1"].score)
+        # 全部完成且在刚离开后冷却：只剩0分本地 PATROL，不会被迫重访。
         d.note_visited("p2")
-        d.invalidate_commitment()       # 到达后进入新决策，不再持有旧 TRANSITION p2 的滞回回包
-        dec2 = d.decide(0.25, anchor=(50.0, 60.0), world=WorldPos(100.0, 100.0), monsters=(),
-                        current_platform=p0, facing="right")
-        self.assertEqual([it for it in dec2.scores if it.kind == "patrol_platform"], [])
-        self.assertEqual((dec2.intent, dec2.target_platform_id, dec2.score), (INTENT_PATROL, "p0", 0.0))
-
+        d.observe_presence(16.0, "p2")
+        d.observe_presence(17.0, "p0")
+        d.invalidate_commitment()
+        dec3 = d.decide(17.0, anchor=(50.0, 60.0), world=WorldPos(100.0, 100.0), monsters=(), current_platform=p0, facing="right")
+        explore3 = {it.target_platform_id: it for it in dec3.scores if it.kind == "patrol_platform"}
+        self.assertNotIn("p2", explore3, "刚离开的已完成平台在冷却中不进入纯探索候选")
+        self.assertLess(explore3["p1"].score, 0.0, "冷却后刚开始恢复的负净分不能胜过本地巡逻")
+        self.assertEqual((dec3.intent, dec3.target_platform_id, dec3.score), (INTENT_PATROL, "p0", 0.0))
     def test_same_platform_near_monster_positive_beats_patrol_while_cross_platform_low_posterior_can_be_negative(self):
         from navigator import MapData
         p0 = Platform("p0", 0.0, 400.0, 100.0)

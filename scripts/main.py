@@ -42,11 +42,18 @@ from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from hp_bar_sampling import HpBarSampler, SampleBar, SampleBox, SamplingConfig  # noqa: E402
 from hit_feedback import detect_hp_bars  # noqa: E402
 from humanlike_control import HumanlikeConfig, KeyTimeline, MotionComposer, DIR_LEFT, DIR_RIGHT  # noqa: E402
+from logger import get_logger  # noqa: E402
 from navigator import (  # noqa: E402
     Navigator, NavigatorConfig, Observation, NavCommand, MinimapYellowDotProvider, MapData, load_map,
     classify_monsters, resolve_attack_direction, TEMP_PLATFORM_ID,
 )
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
+
+log = get_logger("main")
+keys_log = get_logger("keys")
+sample_log = get_logger("sample")
+learn_log = get_logger("learn")
+nav_log = get_logger("nav")
 
 # 攻击档案：A=普通攻击（保留键位但绝不自动使用）；D=唯一允许自动释放的单体方向技能。
 BASIC_ATTACK_KEY = "a"
@@ -100,16 +107,16 @@ def _plan_move(composer: MotionComposer, hcfg: HumanlikeConfig, direction: str, 
 def _print_pause() -> None:
     try:
         if sys.stdin is not None and sys.stdin.isatty():
-            input("\n[main] 按回车键退出...")
+            input("\n" + log.format("INFO", "按回车键退出..."))
     except (EOFError, KeyboardInterrupt):
         pass
 
 
 def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> int:
-    print("[main] 启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF；不发送A"
-          + ("；--overlay 只读叠加层随主循环运行" if overlay else ""), flush=True)
+    log.info("启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF；不发送A"
+          + ("；--overlay 只读叠加层随主循环运行" if overlay else ""))
     if not vc.MODEL_PATH.is_file():
-        print(f"[main] 启动失败：找不到 {vc.MODEL_PATH}")
+        log.info(f"启动失败：找不到 {vc.MODEL_PATH}")
         return 1
     models: list[vc.YoloOnnxModel] = []
     try:
@@ -120,21 +127,21 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             nms_iou=vc.NMS_IOU_THRESHOLD,
         ))
     except Exception as exc:
-        print(f"[main] 模型加载失败：{type(exc).__name__}: {exc}")
+        log.info(f"模型加载失败：{type(exc).__name__}: {exc}")
         return 1
     try:
         anchor = PlayerPixelAnchor()
     except Exception as exc:
-        print(f"[main] 名字牌锚点初始化失败：{exc}")
+        log.info(f"名字牌锚点初始化失败：{exc}")
         return 1
     if not anchor.available:
-        print(f"[main] 名字牌锚点不可用（{anchor.error}），无法可靠定位角色，停止。")
+        log.info(f"名字牌锚点不可用（{anchor.error}），无法可靠定位角色，停止。")
         return 1
 
     hcfg = HumanlikeConfig()
     composer = MotionComposer(hcfg)
     if ACTIVE_ATTACK_KEY != hcfg.key_skill_d or BASIC_ATTACK_KEY != hcfg.key_attack:
-        print("[main] 配置不一致：当前自动技能应为 D，A 仅普通攻击不自动发送。")
+        log.info("配置不一致：当前自动技能应为 D，A 仅普通攻击不自动发送。")
         return 1
     nav_cfg = NavigatorConfig(
         feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
@@ -143,11 +150,11 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
     try:
         grid = HitRateGrid(HitRateConfig())
     except Exception as exc:
-        print(f"[main] 命中率网格初始化失败：{exc}")
+        log.info(f"命中率网格初始化失败：{exc}")
         return 1
     sampler = HpBarSampler(grid, SamplingConfig())
     for warning in grid.load_warnings:
-        print(f"[main] WARN {warning}", flush=True)
+        log.warn(f"{warning}")
 
     # 默认不指定地图：首帧在前台时 OCR 小地图地图名 -> data/maps/<地图名>.json；--map 仅保留为可选覆盖。
     auto_map = map_path is None
@@ -155,7 +162,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
     try:
         map_data = MapData() if auto_map else load_map(effective_map)
     except Exception as exc:
-        print(f"[main] 平台地图加载失败：{type(exc).__name__}: {exc}")
+        log.info(f"平台地图加载失败：{type(exc).__name__}: {exc}")
         return 1
     navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
     world_provider = MinimapYellowDotProvider()
@@ -206,20 +213,20 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             if opened:
                 active = sampler._active
                 baseline_txt = "按前有血条→候绿色填充缩短" if (active is not None and active.baseline_bar is not None) else "按前无血条→候新条出现"
-                print(f"[sample] START bucket={None if active is None else active.bucket} target_platform={pid} dir={direction} ({baseline_txt})", flush=True)
+                sample_log.info(f"START bucket={None if active is None else active.bucket} target_platform={pid} dir={direction} ({baseline_txt})")
             else:
                 if reject_reason is None:
                     reject_reason = sampler.discarded[-1].reason if sampler.discarded else "no_fresh_baseline_or_active_trial"
                     discard_seen["n"] = len(sampler.discarded)
                 counters["sample_discarded"] += 1
-                print(f"[sample] DISCARD bucket=- target_platform={pid} dir={direction} reason={reject_reason}", flush=True)
+                sample_log.info(f"DISCARD bucket=- target_platform={pid} dir={direction} reason={reject_reason}")
 
     def report_grid_save(tag: str) -> None:
         err = getattr(grid, "last_save_error", None)
         if err:
             if save_warn_state["last"] != err:
                 save_warn_state["last"] = err
-                print(f"[main] WARN 命中率网格写盘失败（{tag}）：{err} -> 保留内存统计继续；下次保存会重试。", flush=True)
+                log.warn(f"命中率网格写盘失败（{tag}）：{err} -> 保留内存统计继续；下次保存会重试。")
         else:
             save_warn_state["last"] = None
 
@@ -238,11 +245,11 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         except ke.PlaybackCancelledError as exc:
             reason = "cancelled"
             if kind == "attack":
-                print(f"[main] ATTACK_CANCELLED platform={meta.get('target_platform_id')} reason={exc} -> D未按下", flush=True)
+                log.info(f"ATTACK_CANCELLED platform={meta.get('target_platform_id')} reason={exc} -> D未按下")
         except Exception as exc:
             raise StopRun(f"真实键盘动作异常：{type(exc).__name__}: {exc}", 1)
         if kind == "nav" and cmd is not None:
-            print(f"[keys] END kind={cmd.kind} keys={'+'.join(cmd.keys)} token={cmd.token} reason={reason}", flush=True)
+            keys_log.info(f"END kind={cmd.kind} keys={'+'.join(cmd.keys)} token={cmd.token} reason={reason}")
             if active_nav_token == cmd.token:
                 active_nav_token = None
         elif kind == "attack":
@@ -260,7 +267,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         ev = threading.Event()
         fut = executor.play_async(cmd.timeline, cancel_event=ev)
         job_kind, job_future, job_cancel, job_cmd, active_nav_token = "nav", fut, ev, cmd, cmd.token
-        print(f"[keys] START kind={cmd.kind} keys={'+'.join(cmd.keys)} token={cmd.token}", flush=True)
+        keys_log.info(f"START kind={cmd.kind} keys={'+'.join(cmd.keys)} token={cmd.token}")
 
     rc = 0
     debug_overlay = None
@@ -277,14 +284,14 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 debug_overlay.hide()
             except Exception:
                 pass
-        print(f"[main] WARN debug overlay {stage} 失败：{type(exc).__name__}: {exc} -> 仅禁用叠加层，自动流程继续。", flush=True)
+        log.warn(f"debug overlay {stage} 失败：{type(exc).__name__}: {exc} -> 仅禁用叠加层，自动流程继续。")
 
     try:
         capturer = ScreenCapturer()
         game_title = str(cfg.WINDOW_TITLE_KEYWORD)
         game_hwnd = _find_game_window_exact(game_title)
         if not game_hwnd:
-            print(f"[main] 找不到标题严格为“{game_title}”的游戏窗口")
+            log.info(f"找不到标题严格为“{game_title}”的游戏窗口")
             rc = 2
             return rc
         capturer._hwnd = game_hwnd
@@ -293,16 +300,16 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             try:
                 debug_overlay = TransparentOverlay(region["left"], region["top"], region["width"], region["height"])
                 overlay_presenter.reset()
-                print("[main] --overlay：本进程内置只读叠加层已启用（同帧/同网格/真实决策与执行状态；不启动第二份模型/抓屏/录制）。", flush=True)
+                log.info("--overlay：本进程内置只读叠加层已启用（同帧/同网格/真实决策与执行状态；不启动第二份模型/抓屏/录制）。")
                 if not debug_overlay.capture_excluded:
-                    print("[main] WARN 系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。", flush=True)
+                    log.warn("系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。")
             except Exception as exc:
                 debug_overlay = None
                 _disable_overlay("初始化", exc)
         try:
             executor = ke.KeyboardTimelineExecutor(on_event=on_key_event, target_hwnd=game_hwnd)
         except Exception as exc:
-            print(f"[main] 键盘执行器初始化失败：{exc}")
+            log.info(f"键盘执行器初始化失败：{exc}")
             rc = 1
             return rc
 
@@ -310,16 +317,16 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         map_ocr = MinimapNameReader() if auto_map else None
         map_ocr_fails = 0
         if map_pending:
-            print(f"[main] 地图：等待从游戏小地图OCR读取地图名 -> {cfg.DATA_DIR / 'maps' / '<地图名>.json'}", flush=True)
+            log.info(f"地图：等待从游戏小地图OCR读取地图名 -> {cfg.DATA_DIR / 'maps' / '<地图名>.json'}")
         elif map_data.platforms:
-            print(f"[main] 地图：{len(map_data.platforms)} 个平台 / {len(map_data.ropes)} 根粗绳 <- {effective_map}", flush=True)
+            log.info(f"地图：{len(map_data.platforms)} 个平台 / {len(map_data.ropes)} 根粗绳 <- {effective_map}")
         else:
-            print(f"[main] 地图：未找到平台JSON（{effective_map}）-> 当前脚底高度的临时平台（仅层内移动/攻击）", flush=True)
-        print(f"[main] 决策：单列表 Utility（平台锁/UCB/Beta-Binomial）；决策拍={nav_cfg.decision_period_sec:g}s，执行层原频率；"
+            log.info(f"地图：未找到平台JSON（{effective_map}）-> 当前脚底高度的临时平台（仅层内移动/攻击）")
+        log.info(f"决策：单列表 Utility（平台锁/UCB/Beta-Binomial）；决策拍={nav_cfg.decision_period_sec:g}s，执行层原频率；"
               f"格子={grid.cfg.cell_width_px:g}x{grid.cfg.cell_height_px:g}px reliable_n>={grid.cfg.reliable_min_attempts} "
-              f"网格文件={grid.cfg.persist_path}", flush=True)
-        print(f"[main] 攻击档案：唯一自动技能 D（key={ACTIVE_ATTACK_KEY!r}）；普通攻击 A 禁用不发送；新血条出现或既有清晰血条绿色填充缩短均计 HIT，不做同目标归因。", flush=True)
-        print("[main] 切到游戏窗口保持前台即开始；离开前台自动中止当前动作松键并暂停。", flush=True)
+              f"网格文件={grid.cfg.persist_path}")
+        log.info(f"攻击档案：唯一自动技能 D（key={ACTIVE_ATTACK_KEY!r}）；普通攻击 A 禁用不发送；新血条出现或既有清晰血条绿色填充缩短均计 HIT，不做同目标归因。")
+        log.info("切到游戏窗口保持前台即开始；离开前台自动中止当前动作松键并暂停。")
 
         start_wall = time.perf_counter()
         next_attack_at = 0.0
@@ -342,7 +349,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             if not ke.game_is_foreground(game_title, game_hwnd):
                 if not paused:
                     paused = True
-                    print(f"[main] t={now_loop - start_wall:5.1f}s 游戏不在前台：暂停且松键，回前台后恢复。", flush=True)
+                    log.info(f"t={now_loop - start_wall:5.1f}s 游戏不在前台：暂停且松键，回前台后恢复。")
                     anchor.reset()
                     navigator.reset()
                     with lock:
@@ -376,7 +383,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         debug_overlay.show()
                     except Exception as exc:
                         _disable_overlay("show", exc)
-                print("[main] 游戏回到前台：恢复运行。", flush=True)
+                log.info("游戏回到前台：恢复运行。")
 
             # ---------------- 抓帧 / 推理 / 锚点 / 世界位置 ----------------
             try:
@@ -394,19 +401,19 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         map_pending = False
                         if overlay_presenter is not None:
                             overlay_presenter.reset()
-                        print(f"[main] 小地图地图名=「{detected_name}」 -> {map_file}", flush=True)
+                        log.info(f"小地图地图名=「{detected_name}」 -> {map_file}")
                         if loaded.platforms:
-                            print(f"[main] 地图：{len(loaded.platforms)} 个平台 / {len(loaded.ropes)} 根粗绳 <- {map_file}", flush=True)
+                            log.info(f"地图：{len(loaded.platforms)} 个平台 / {len(loaded.ropes)} 根粗绳 <- {map_file}")
                         else:
-                            print(f"[main] WARN 尚无该地图JSON（{map_file}）-> 当前脚底高度的临时平台（仅层内移动/攻击）", flush=True)
+                            log.warn(f"尚无该地图JSON（{map_file}）-> 当前脚底高度的临时平台（仅层内移动/攻击）")
                     else:
                         map_ocr_fails += 1
                         if map_ocr_fails == 1:
-                            print("[main] 正在识别小地图地图名（保持游戏在前台）...", flush=True)
+                            log.info("正在识别小地图地图名（保持游戏在前台）...")
                         if map_ocr_fails >= 5:
                             map_pending = False
                             err = map_ocr.last_error or map_ocr.error
-                            print(f"[main] WARN 小地图地图名OCR连续{map_ocr_fails}次失败{('：' + err) if err else ''} -> 本次退化为临时平台；可用 --map 覆盖", flush=True)
+                            log.warn(f"小地图地图名OCR连续{map_ocr_fails}次失败{('：' + err) if err else ''} -> 本次退化为临时平台；可用 --map 覆盖")
                         else:
                             continue
                 detections: list[vc.Detection] = []
@@ -423,15 +430,15 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         last_anchor_search_stage = st
                         hw, hh = getattr(anchor, "last_search_half", (None, None))
                         roi = getattr(anchor, "last_search_roi", None)
-                        print(f"[main] ANCHOR_SEARCH stage={st} half=({hw:.1f},{hh:.1f})px roi={roi} attempts={getattr(anchor, 'search_attempts', 0)} src={anchor_src} -> 从上次位置逐级扩大，不立即全局", flush=True)
+                        log.info(f"ANCHOR_SEARCH stage={st} half=({hw:.1f},{hh:.1f})px roi={roi} attempts={getattr(anchor, 'search_attempts', 0)} src={anchor_src} -> 从上次位置逐级扩大，不立即全局")
                 elif last_anchor_search_stage is not None:
                     if anchor_src == "nameplate":
-                        print(f"[main] ANCHOR_RELOCKED src=nameplate anchor=({ax:.1f},{ay:.1f}) at_stage={getattr(anchor, 'last_relock_stage', None)} attempts={getattr(anchor, 'search_attempts', 0)}", flush=True)
+                        log.info(f"ANCHOR_RELOCKED src=nameplate anchor=({ax:.1f},{ay:.1f}) at_stage={getattr(anchor, 'last_relock_stage', None)} attempts={getattr(anchor, 'search_attempts', 0)}")
                     last_anchor_search_stage = None
                 if player_center is not None:
                     last_good_anchor = player_center
                     if anchor_lost_since is not None:
-                        print(f"[main] ANCHOR_RECOVERED src={anchor_src} anchor=({ax:.1f},{ay:.1f}) lost_for={raw_now - anchor_lost_since:.2f}s recovery_attempts={anchor_recovery_attempts}", flush=True)
+                        log.info(f"ANCHOR_RECOVERED src={anchor_src} anchor=({ax:.1f},{ay:.1f}) lost_for={raw_now - anchor_lost_since:.2f}s recovery_attempts={anchor_recovery_attempts}")
                         anchor_lost_since = None
                         anchor_recovery_attempts = 0
                         anchor_recovery_round_attempts = 0
@@ -443,7 +450,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         anchor_recovery_round_attempts = 0
                         anchor_recovery_next_at = raw_now + float(ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC)
                         lg = "None" if last_good_anchor is None else f"({last_good_anchor[0]:.1f},{last_good_anchor[1]:.1f})"
-                        print(f"[main] ANCHOR_LOST src={anchor_src} fallback_xy=({ax:.1f},{ay:.1f}) last_good={lg} -> 暂停决策/攻击并先静默被动搜索{ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC:g}s；仍未重锁才低频轻推恢复", flush=True)
+                        log.info(f"ANCHOR_LOST src={anchor_src} fallback_xy=({ax:.1f},{ay:.1f}) last_good={lg} -> 暂停决策/攻击并先静默被动搜索{ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC:g}s；仍未重锁才低频轻推恢复")
                 monster_dets = [d for d in detections if d.cls_name == "monster"]
             except StopRun:
                 raise
@@ -478,7 +485,10 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             )
             step = navigator.update(obs)
             for line in step.events:
-                print(line, flush=True)
+                if "][INFO][nav] " in line or "][DEBUG][nav] " in line or "][WARN][nav] " in line or "][ERROR][nav] " in line:
+                    nav_log.write_preformatted(line)      # Navigator 事件已是统一格式([日期时间][级别][nav] 消息)
+                else:
+                    nav_log.info(line)
 
             # 更新最新完整帧快照 + 推进采样窗口（在 lock 内与 D down 回调串行）。
             with lock:
@@ -505,8 +515,8 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         counters["sample_nonhits"] += 1
                         kind_txt = "NO_HIT"
                     e = grid.estimate_cell(o.bucket[0], o.bucket[1])
-                    print(f"[learn] {kind_txt} bucket={o.bucket} dx={o.dx_px:.1f} dy={o.dy_px:.1f} reason={o.reason} "
-                          f"-> hits={e.hits}/{e.attempts} mean={e.mean:.3f} ucb={e.ucb:.3f}", flush=True)
+                    learn_log.info(f"{kind_txt} bucket={o.bucket} dx={o.dx_px:.1f} dy={o.dy_px:.1f} reason={o.reason} "
+                          f"-> hits={e.hits}/{e.attempts} mean={e.mean:.3f} ucb={e.ucb:.3f}")
                 grid.save()
                 report_grid_save("sample")
             # on_key_event 的丢弃已即时打印；这里补打印 observe_frame 阶段新产生的丢弃。
@@ -514,7 +524,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 if d.reason == "sampler_reset":
                     continue
                 counters["sample_discarded"] += 1
-                print(f"[sample] DISCARD at={d.resolved_at:.3f} reason={d.reason}", flush=True)
+                sample_log.info(f"DISCARD at={d.resolved_at:.3f} reason={d.reason}")
 
             # ---------------- 执行 Navigator 指令 ----------------
             if step.release:
@@ -572,7 +582,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now}
                 counters["attack_plans"] += 1
                 next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.skill_d_interval_sec))
-                print(f"[main] ACTION ATTACK(D) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})", flush=True)
+                log.info(f"ACTION ATTACK(D) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
 
             # ---------------- 锚点丢失恢复：静默 -> 低频轻推（原逻辑保留）----------------
             if (player_center is None and job_kind is None and pending_nav is None
@@ -596,7 +606,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                     gap = float(composer.rng.uniform(float(ANCHOR_RECOVERY_INTERVAL_MIN_SEC), float(ANCHOR_RECOVERY_INTERVAL_MAX_SEC)))
                     anchor_recovery_next_at = now + pulse_dur + gap
                     tail_txt = f"后静默约{gap:.2f}s（本轮{anchor_recovery_round_attempts}/{ANCHOR_RECOVERY_MAX_CONSECUTIVE}）"
-                print(f"[main] ACTION ANCHOR_RECOVER #{anchor_recovery_attempts} src={anchor_src} -> 低频轻推 {direction} ({pulse_dur * 1000:.0f}ms) {tail_txt}；等待重新匹配名字牌", flush=True)
+                log.info(f"ACTION ANCHOR_RECOVER #{anchor_recovery_attempts} src={anchor_src} -> 低频轻推 {direction} ({pulse_dur * 1000:.0f}ms) {tail_txt}；等待重新匹配名字牌")
 
             # ---------------- 可选只读叠加层（诊断附件，放真实动作调度之后，不延迟按键） ----------------
             if overlay_presenter is not None:
@@ -612,26 +622,26 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                     _disable_overlay("绘制/更新", exc)
 
     except StopRun as exc:
-        print(f"[main] 停止：{exc.reason}", flush=True)
+        log.info(f"停止：{exc.reason}")
         rc = exc.code
     except KeyboardInterrupt:
-        print("\n[main] Ctrl+C：立即停止并释放按键。", flush=True)
+        log.info("Ctrl+C：立即停止并释放按键。")
         rc = 130
     except ke.KeyboardExecutionError as exc:
-        print(f"[main] 真实键盘执行器错误：{type(exc).__name__}: {exc}", flush=True)
+        log.info(f"真实键盘执行器错误：{type(exc).__name__}: {exc}")
         rc = 1
         rel_exc = tuple(getattr(exc, "release_errors", ()) or ())
         if rel_exc:
-            print(f"[main] WARN 异常路径仍有未释放按键：{rel_exc}", flush=True)
+            log.warn(f"异常路径仍有未释放按键：{rel_exc}")
     except Exception as exc:
-        print(f"[main] 运行异常：{type(exc).__name__}: {exc}", flush=True)
+        log.info(f"运行异常：{type(exc).__name__}: {exc}")
         rc = 1
     finally:
         if debug_overlay is not None:
             try:
                 debug_overlay.close()
             except Exception as exc:
-                print(f"[main] WARN debug overlay 关闭异常：{exc}", flush=True)
+                log.warn(f"debug overlay 关闭异常：{exc}")
         if executor is not None:
             try:
                 if job_cancel is not None:
@@ -641,7 +651,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         pass
                 executor.close(wait=True)
             except Exception as exc:
-                print(f"[main] 关闭执行器异常：{exc}", flush=True)
+                log.info(f"关闭执行器异常：{exc}")
         if capturer is not None:
             try:
                 capturer.close()
@@ -658,19 +668,19 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         except Exception:
             pass
         try:
-            print(f"[main] 结束摘要：实际按D次数={counters['attack_down_events']} 计划={counters['attack_plans']} "
+            log.info(f"结束摘要：实际按D次数={counters['attack_down_events']} 计划={counters['attack_plans']} "
                   f"采样HIT={counters['sample_hits']} 有效未命中={counters['sample_nonhits']} 丢弃={counters['sample_discarded']} | "
                   f"命中率网格 cells={len(grid.cells())} hits={grid.total_hits} attempts={grid.total_attempts} "
-                  f"reliable_min_attempts={grid.cfg.reliable_min_attempts} 保存路径={grid.cfg.persist_path}", flush=True)
+                  f"reliable_min_attempts={grid.cfg.reliable_min_attempts} 保存路径={grid.cfg.persist_path}")
         except Exception:
             pass
         if getattr(grid, "last_save_error", None):
-            print(f"[main] WARN 结束时尚有学习进度未能写盘：{grid.last_save_error} -> 内存摘要可能比磁盘新；旧文件保持有效。", flush=True)
+            log.warn(f"结束时尚有学习进度未能写盘：{grid.last_save_error} -> 内存摘要可能比磁盘新；旧文件保持有效。")
         held_txt = executor.held_keys if executor is not None else "n/a"
         rel_txt = getattr(executor, "last_release_errors", ()) if executor is not None else ()
-        print(f"[main] 残留按键={held_txt}；释放失败详情={list(rel_txt)}；退出码={rc}", flush=True)
+        log.info(f"残留按键={held_txt}；释放失败详情={list(rel_txt)}；退出码={rc}")
         if held_txt not in ("n/a", ()):
-            print("[main] WARN 仍有按键未被后端确认松开；请勿继续自动流程，先人工确认游戏/桌面的按键状态。", flush=True)
+            log.warn("仍有按键未被后端确认松开；请勿继续自动流程，先人工确认游戏/桌面的按键状态。")
     return rc
 
 
@@ -679,12 +689,12 @@ def _run_logged(map_path: str | Path | None = None, *, overlay: bool = False) ->
     try:
         session = RunLogSession()
     except OSError as exc:
-        print(f"[main] WARN 日志文件初始化失败（{type(exc).__name__}: {exc}）-> 本次仅终端输出，不写日志。", flush=True)
+        log.warn(f"日志文件初始化失败（{type(exc).__name__}: {exc}）-> 本次仅终端输出，不写日志。")
         return run_live(map_path, overlay=overlay)
     with session:
         rc = run_live(map_path, overlay=overlay)
     if session.error:
-        print(f"[main] WARN 日志写入失败（{session.error}）-> 终端输出继续，日志可能不完整。", flush=True)
+        log.warn(f"日志写入失败（{session.error}）-> 终端输出继续，日志可能不完整。")
     return rc
 
 
@@ -696,14 +706,14 @@ def main() -> int:
     parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.no_elevate and not _is_elevated():
-        print("=" * 86, flush=True)
-        print("[main] 当前非管理员，即将请求 UAC 提权并在新管理员窗口启动。", flush=True)
-        print("[main] 只发送方向键/上/下/空格/技能键 D（不发送普通攻击 A）；不喝药、不BUFF。点“否/取消”则不会启动、不会发送任何按键。", flush=True)
+        log.info("=" * 86)
+        log.info("当前非管理员，即将请求 UAC 提权并在新管理员窗口启动。")
+        log.info("只发送方向键/上/下/空格/技能键 D（不发送普通攻击 A）；不喝药、不BUFF。点“否/取消”则不会启动、不会发送任何按键。")
         ok, err = relaunch_elevated(__file__, sys.argv[1:])
         if not ok:
-            print(f"[main] 提权启动失败：{err}")
+            log.info(f"提权启动失败：{err}")
             return 2
-        print("[main] 已请求管理员权限并在新窗口启动；请到新管理员窗口看日志，并切到游戏前台保持。本窗口可关闭。", flush=True)
+        log.info("已请求管理员权限并在新窗口启动；请到新管理员窗口看日志，并切到游戏前台保持。本窗口可关闭。")
         if args.pause_on_exit:
             _print_pause()
         return 0

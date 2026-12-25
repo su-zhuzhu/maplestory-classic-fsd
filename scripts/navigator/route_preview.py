@@ -258,7 +258,8 @@ def build_route_preview(planner: TravelPlanner, current_platform: Platform | Non
 
 def build_patrol_route_preview(planner: TravelPlanner, current_platform: Platform | None, world: WorldPos | None,
                                direction: str | None, cfg: NavigatorConfig) -> RoutePreview | None:
-    """本层 PATROL：沿真实平台坡面从当前脚底画到当前方向的折返点（与执行器 _step_patrol 同一 margin 规则）。"""
+    """调试用只读示意：本层 PATROL 沿真实平台坡面从当前脚底画到当前方向一侧的示意终点。
+    注意：生产执行器已改为“视口覆盖看全即原地观察”，此函数不持有覆盖状态，箭头终点仅为旧版边缘示意，不代表执行器会走到那里。"""
     if current_platform is None or world is None or str(current_platform.id) == "__temp__":
         return None
     if direction not in (DIR_LEFT, DIR_RIGHT):
@@ -267,7 +268,7 @@ def build_patrol_route_preview(planner: TravelPlanner, current_platform: Platfor
     wx = float(world.x)
     margin = min(float(cfg.patrol_edge_margin_mm), float(cur.width) * 0.25)
     d = direction
-    # 执行器到边当帧反向：路线必须跟随实际保持键方向，而不是过时决策方向。
+    # 仅按保持键方向绘制示意段，不驱动执行器。
     if wx >= float(cur.x2) - margin - 1e-9:
         d = DIR_LEFT
     elif wx <= float(cur.x1) + margin + 1e-9:

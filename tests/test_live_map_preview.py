@@ -308,11 +308,11 @@ class RecordMapHookTests(unittest.TestCase):
         launch.assert_not_called()
 
     def test_record_map_launch_failure_warns_but_keeps_recording(self):
-        rc, launch, _out, err = self._run_hooked(launch_result=lp.LiveMapPreviewHandle(error="Tk missing"))
+        rc, launch, out, _err = self._run_hooked(launch_result=lp.LiveMapPreviewHandle(error="Tk missing"))
         self.assertEqual(rc, 130)
         launch.assert_called_once()
-        self.assertIn("实时地图预览子进程启动失败", err)
-        self.assertIn("录制继续", err)
+        self.assertIn("][WARN][record] 实时地图预览子进程启动失败", out)
+        self.assertIn("录制继续", out)
 
 
 if __name__ == "__main__":

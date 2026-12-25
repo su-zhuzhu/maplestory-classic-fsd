@@ -15,6 +15,9 @@ import mss
 import numpy as np
 
 import config as cfg
+from logger import get_logger
+
+log = get_logger("vision")
 
 
 class ScreenCapturer:
@@ -53,11 +56,11 @@ class ScreenCapturer:
                         f"  原始错误：{type(exc).__name__}: {exc}\n"
                         "  请执行 .venv\\Scripts\\python.exe -m pip install dxcam，或把 config.CAPTURE_BACKEND 改成 \"mss\"。"
                     ) from exc
-                print(f"[vision] dxcam 不可用（{type(exc).__name__}: {exc}），自动退回较慢的 mss 抓屏。")
+                log.warn(f"dxcam 不可用（{type(exc).__name__}: {exc}），自动退回较慢的 mss 抓屏。")
         if self._dxcam is None:
             self._sct = mss.MSS()
             self.backend_name = "mss"
-        print(f"[vision] 屏幕采集后端          : {self.backend_name}")
+        log.info(f"屏幕采集后端          : {self.backend_name}")
 
     @staticmethod
     def _enable_dpi_awareness() -> None:
@@ -122,12 +125,12 @@ class ScreenCapturer:
         if int(self._user32.GetForegroundWindow()) == int(self._hwnd):
             return
         wait_sec = float(cfg.CAPTURE_FOCUS_WAIT_SEC)
-        print(f"[vision] 游戏窗口当前不在最前面，桌面抓屏会被其他窗口挡住。请点击游戏窗口切回（最多等待 {wait_sec:.0f} 秒）...", flush=True)
+        log.info(f"游戏窗口当前不在最前面，桌面抓屏会被其他窗口挡住。请点击游戏窗口切回（最多等待 {wait_sec:.0f} 秒）...")
         deadline = time.perf_counter() + wait_sec
         while time.perf_counter() < deadline:
             time.sleep(0.05)
             if int(self._user32.GetForegroundWindow()) == int(self._hwnd):
-                print("[vision] 游戏窗口已回到最前面，继续。", flush=True)
+                log.info("游戏窗口已回到最前面，继续。")
                 return
         raise RuntimeError(
             "游戏窗口不在最前面，无法可靠截屏（桌面抓屏只能看到最上层窗口）。\n"

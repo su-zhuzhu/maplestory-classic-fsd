@@ -261,10 +261,11 @@ class FailedTransitionReplanTests(unittest.TestCase):
         })
         g = HitRateGrid(HitRateConfig(persist_path=None), load=False)
         c = cfg(decision_period_sec=0.20, decision_switch_confirm_sec=0.15, decision_switch_margin=10.0,
-                exploration_reward_px=260.0, explore_unvisited_bonus_px=0.0, explore_revisit_penalty_px=80.0,
+                # 本测只隔离“怪物 TRANSITION 失败后的承诺作废/重决策”，关闭纯探索收益，避免无怪时选中未访问平台。
+                exploration_reward_px=0.0, explore_unvisited_bonus_px=0.0, explore_revisit_max_reward_px=0.0,
                 failed_transition_cooldown_sec=180.0, land_min_air_sec=0.0)
         nav = Navigator(md, grid=g, config=c, rng=random.Random(3))
-        nav.decider.note_visited("pB")      # 让重新决策的探索价值只由距离决定：pA DROP 比 pB JUMP 近
+        nav.decider.note_visited("pB")
         return nav, pa, pb, pc, md, c
 
     def test_failed_monster_transition_invalidates_commitment_and_redecides_from_actual_platform(self):
@@ -293,7 +294,7 @@ class FailedTransitionReplanTests(unittest.TestCase):
         self.assertEqual((s1.decision.intent, s1.decision.target_platform_id), (INTENT_PATROL, "pC"))
         self.assertNotEqual(s1.decision.target_platform_id, "pB", "不能沿用失败前 pB 承诺")
         fail_i = next(i for i, e in enumerate(s1.events) if "TRANSITION_FAILED" in e)
-        dec_i = next(i for i, e in enumerate(s1.events) if "[nav] DECISION" in e)
+        dec_i = next(i for i, e in enumerate(s1.events) if "][INFO][nav] DECISION" in e)
         self.assertLess(fail_i, dec_i, "失败后当帧立即重新决策，事件顺序可审计")
         self.assertEqual(nav.decider._last_exploratory_attack_at, old_cd, "作废承诺不得清未知格探索冷却")
         self.assertTrue(visited_before.issubset(nav.decider._visited), "visited 长期记忆保留")

@@ -48,9 +48,11 @@ for _p in (SCRIPTS_DIR, PROJECT_ROOT):
 import config as cfg  # noqa: E402
 from minimap_name import sanitize_map_name  # noqa: E402
 from navigator import NavigatorConfig, compute_platform_connectivity, map_data_from_document  # noqa: E402
+from logger import get_logger  # noqa: E402
 
 _EPS = 1e-9
 _NAV_DEFAULTS = NavigatorConfig()
+log = get_logger("build_map")
 
 
 @dataclass(frozen=True)
@@ -1119,25 +1121,25 @@ def build_one_recording(in_path: Path, map_name: str, out_dir: Path, cfg_build: 
     doc["connectivity"] = connectivity
     json_path = out_dir / f"{map_name}.json"
     json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[build_map] {in_path.name} -> {json_path} | 平台={len(platforms)}（平地={info['flats']}，斜坡={info['slopes']}） 绳子={len(ropes)} 连通边={len(connectivity['edges'])}")
-    print(f"[build_map]   原始行={stats['lines']} 坏行={stats['bad_lines']} 缺黄点跳过={stats['missing_dot']} 有效={len(frames)} | 地面帧={info['ground_frames']} 跳跃空中={info['jump_frames']} 爬绳={info['rope_frames']} 被动/坠落={info['passive_frames']} 无输入自移={info['self_motion_frames']} | 地面轨迹={info['stable_episodes']} 采用={info['qualified_seeds']} 碎段过滤={info['ignored_unqualified']} 合并={info['merged_seed_clusters']}")
+    log.info(f"{in_path.name} -> {json_path} | 平台={len(platforms)}（平地={info['flats']}，斜坡={info['slopes']}） 绳子={len(ropes)} 连通边={len(connectivity['edges'])}")
+    log.info(f"  原始行={stats['lines']} 坏行={stats['bad_lines']} 缺黄点跳过={stats['missing_dot']} 有效={len(frames)} | 地面帧={info['ground_frames']} 跳跃空中={info['jump_frames']} 爬绳={info['rope_frames']} 被动/坠落={info['passive_frames']} 无输入自移={info['self_motion_frames']} | 地面轨迹={info['stable_episodes']} 采用={info['qualified_seeds']} 碎段过滤={info['ignored_unqualified']} 合并={info['merged_seed_clusters']}")
     obs_n = sum(1 for e in connectivity["edges"] if e.get("evidence") == "observed_jump")
     inf_n = sum(1 for e in connectivity["edges"] if e.get("evidence") == "inferred")
-    print(f"[build_map]   证据优先级：实际跳跃观察={obs_n} 条最终边（解析 {info['jump_resolved']}/{info['jump_episodes']} 段；未解析落点 {info['jump_landing_unresolved']}，同平台 {info['jump_same_platform']}）| 几何推断保留={inf_n} 条；推断只补观察未覆盖范围")
+    log.info(f"  证据优先级：实际跳跃观察={obs_n} 条最终边（解析 {info['jump_resolved']}/{info['jump_episodes']} 段；未解析落点 {info['jump_landing_unresolved']}，同平台 {info['jump_same_platform']}）| 几何推断保留={inf_n} 条；推断只补观察未覆盖范围")
     if ropes:
-        print("[build_map]   绳来自走过的轨迹（无视觉标注）：x=稳定爬行世界其中位数，范围=实际经过的可爬 y：")
+        log.info("  绳来自走过的轨迹（无视觉标注）：x=稳定爬行世界其中位数，范围=实际经过的可爬 y：")
     for r in ropes:
         link = f"{r['low_platform_id']}<->{r['high_platform_id']}"
-        print(f"[build_map]   {r['id']} x={r['mx']:.2f} 拓扑={link} | attach_y={r['attach_top_y']:.2f}..{r['attach_bottom_y']:.2f} mm"
+        log.info(f"  {r['id']} x={r['mx']:.2f} 拓扑={link} | attach_y={r['attach_top_y']:.2f}..{r['attach_bottom_y']:.2f} mm"
               f" | climb_y={r['climb_top_y']:.2f}..{r['climb_bottom_y']:.2f} mm")
     preview_path = None
     if preview:
         preview_path = out_dir / f"{map_name}_preview.html"
         try:
             render_preview(frames, platforms, ropes, preview_path, title=map_name, connectivity=connectivity)
-            print(f"[build_map]   预览 HTML -> {preview_path}")
+            log.info(f"  预览 HTML -> {preview_path}")
         except Exception as exc:
-            print(f"[build_map] WARN 预览 HTML 生成失败（{in_path.name}）：{type(exc).__name__}: {exc}", file=sys.stderr)
+            log.warn(f"预览 HTML 生成失败（{in_path.name}）：{type(exc).__name__}: {exc}")
             preview_path = None
     return {"platforms": len(platforms), "slopes": info["slopes"], "ropes": len(ropes), "json": json_path, "preview": preview_path, "info": info}
 
@@ -1155,9 +1157,9 @@ def main() -> int:
     recordings = discover_recordings(args.input)
     if not recordings:
         if args.input is None:
-            print(f"[build_map] {cfg.DATA_DIR / 'recordings'} 下没有 *.jsonl 录制")
+            log.info(f"{cfg.DATA_DIR / 'recordings'} 下没有 *.jsonl 录制")
             return 0
-        print(f"[build_map] 找不到录制输入：{args.input}", file=sys.stderr)
+        log.error(f"找不到录制输入：{args.input}")
         return 2
     if args.name and len(recordings) != 1:
         parser.error("--name 仅可用于单个录制文件；批量模式地图名取自各录制文件名")
@@ -1180,9 +1182,9 @@ def main() -> int:
             totals["ropes"] += result["ropes"]
         except Exception as exc:
             failed += 1
-            print(f"[build_map] ERROR {in_path.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            log.error(f"{in_path.name}: {type(exc).__name__}: {exc}")
     if len(recordings) > 1 or failed:
-        print(f"[build_map] 批量完成：成功={ok} 失败={failed} / 共{len(recordings)} | 合计 平台={totals['platforms']}（斜坡={totals['slopes']}） 绳子={totals['ropes']} -> {out_dir}")
+        log.info(f"批量完成：成功={ok} 失败={failed} / 共{len(recordings)} | 合计 平台={totals['platforms']}（斜坡={totals['slopes']}） 绳子={totals['ropes']} -> {out_dir}")
     return 1 if failed else 0
 
 

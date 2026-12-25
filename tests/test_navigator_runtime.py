@@ -152,47 +152,40 @@ class NavigatorMacroExecutionTests(unittest.TestCase):
 
 
 class NavigatorPatrolRegressionTests(unittest.TestCase):
-    """回归：真实地图平台中部首拍 PATROL 曾因遗留 _patrol_platform_id 未初始化抛 AttributeError。"""
+    """回归：真实地图平台中部首拍 PATROL 不抛错；短平台第一帧已看全 → 原地观察，不无限往返。"""
 
-    def _first_patrol(self, world_x: float):
+    def _first_patrol(self, world_x: float, world_y: float = 100.0, source: str = "minimap_yellow_dot"):
         nav = Navigator(MapData((P0,), (), None), grid=grid(), config=cfg(), rng=random.Random(5))
-        step = nav.update(Observation(now=0.0, anchor=ANCHOR, world=WorldPos(float(world_x), 100.0, "t"), monsters=()))
+        step = nav.update(Observation(now=0.0, anchor=ANCHOR, world=WorldPos(float(world_x), world_y, source), monsters=()))
         return nav, step
 
-    def test_patrol_first_tick_at_middle_of_real_platform_does_not_raise_and_holds_scan_direction(self):
+    def test_short_platform_fully_visible_on_first_tick_observes_in_place_without_direction_key(self):
+        # 测试配置 px_per_mm_x=1、视口1366 世界单位，p0 仅宽400mm：一进 PATROL 就已经“见到了”整个平台。
         nav, step = self._first_patrol(150.0)
         self.assertEqual(nav.current_platform.id, "p0")
         self.assertEqual((step.decision.intent, step.decision.target_platform_id), (INTENT_PATROL, "p0"))
-        self.assertIsNotNone(step.command, "首次 PATROL 应发平台内扫描保持命令")
-        self.assertEqual((step.command.kind, step.command.keys), ("PATROL", ("right",)))
-        tok = step.command.token
-        # 原频率执行：下一帧不再重复发命令，持续保持右方向
-        s2 = nav.update(Observation(now=0.04, anchor=ANCHOR, world=WorldPos(151.0, 100.0, "t"), monsters=()))
+        self.assertIsNone(step.command, "已看全整个平台应原地观察，不发任何方向密钥")
+        self.assertFalse(step.release)
+        self.assertEqual((nav.phase, nav.patrol_direction, nav.executor._hold), ("", None, None))
+        self.assertEqual(nav.executor._patrol_mode, "OBSERVE")
+        self.assertTrue(any("PATROL_OBSERVE platform=p0" in e and "已把整个平台纳入视野" in e for e in step.events), step.events)
+        self.assertTrue(any("PATROL_COVERAGE_RESET platform=p0" in e for e in step.events), step.events)
+        # 原频率后续帧：同位置持续可见，继续原地观察也不反复发命令。
+        s2 = nav.update(Observation(now=0.04, anchor=ANCHOR, world=WorldPos(150.0, 100.0, "minimap_yellow_dot"), monsters=()))
         self.assertIsNone(s2.command)
         self.assertFalse(s2.release)
-        self.assertEqual(step.decision.decided_at, 0.0)
-        self.assertEqual(nav.update(Observation(now=0.20, anchor=ANCHOR, world=WorldPos(154.0, 100.0, "t"), monsters=())).decision.intent, INTENT_PATROL)
-        self.assertEqual(nav.executor._hold[0], tok, "同方向 Patrol 持续保持不应无故换 token")
+        self.assertEqual(nav.executor._patrol_mode, "OBSERVE")
+        self.assertFalse(any("PATROL_COVERAGE_EXPIRED" in e for e in s2.events), s2.events)
 
-    def test_patrol_turns_inward_at_real_platform_edges_narrow_platform_margin_capped(self):
-        _nav_r, at_right = self._first_patrol(399.0)   # P0 x2=400, margin=4 -> x>=396 向左
-        self.assertEqual((at_right.command.kind, at_right.command.keys), ("PATROL", ("left",)))
-        _nav_l, at_left = self._first_patrol(1.0)      # x1=0, margin=4 -> x<=4 向右
-        self.assertEqual((at_left.command.kind, at_left.command.keys), ("PATROL", ("right",)))
-        # 中间向右走后到达右边缘：同一次 PATROL 保持内换向发新 token 的 left 命令
-        nav = Navigator(MapData((P0,), (), None), grid=grid(), config=cfg(), rng=random.Random(5))
-        s0 = nav.update(Observation(now=0.0, anchor=ANCHOR, world=WorldPos(150.0, 100.0, "t"), monsters=()))
-        self.assertEqual(s0.command.keys, ("right",))
-        s1 = nav.update(Observation(now=0.04, anchor=ANCHOR, world=WorldPos(398.0, 100.0, "t"), monsters=()))
-        self.assertIsNotNone(s1.command)
-        self.assertNotEqual(s1.command.token, s0.command.token)
-        self.assertEqual((s1.command.kind, s1.command.keys), ("PATROL", ("left",)))
-        # 窄平台：容差不超过宽度 25%，不会把整段误判为两端同时到达而原地不动
-        narrow = Platform("pn", 50.0, 60.0, 100.0)
-        cn = cfg()
-        navn = Navigator(MapData((narrow,), (), None), grid=grid(), config=cn, rng=random.Random(5))
-        sn = navn.update(Observation(now=0.0, anchor=ANCHOR, world=WorldPos(55.0, 100.0, "t"), monsters=()))
-        self.assertEqual((sn.command.kind, sn.command.keys), ("PATROL", ("right",)))
+    def test_non_fresh_world_never_moves_by_anchor_edges(self):
+        # source=t 不是小地图黄点直接定位：不计覆盖，也不用屏幕锚点边缘规则猜方向；原地暂歇。
+        nav, step = self._first_patrol(150.0, source="t")
+        self.assertEqual((step.decision.intent, step.decision.target_platform_id), (INTENT_PATROL, "p0"))
+        self.assertIsNone(step.command)
+        self.assertFalse(step.release)
+        self.assertEqual((nav.phase, nav.executor._patrol_mode, nav.executor._patrol_dir), ("", "PAUSE", None))
+        self.assertEqual(nav.executor._patrol_coverage, [])
+        self.assertTrue(any("PATROL_WAIT" in e or "PATROL_OBS" in e for e in step.events), step.events)
 
 
 class FreshAimTests(unittest.TestCase):

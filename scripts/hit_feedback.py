@@ -18,6 +18,9 @@ import cv2
 import numpy as np
 
 import config as cfg
+from logger import get_logger
+
+log = get_logger("hit_feedback")
 
 
 @dataclass(frozen=True)
@@ -520,5 +523,5 @@ def detect_hp_bars(frame_bgr: np.ndarray, boxes) -> tuple[BarBox, ...]:
 
 
 if __name__ == "__main__":
-    print("[hit_feedback] 无 ID 血条检测（只读、不截屏、不发键、不计分）。")
-    print(f"  血条: 启用={bool(cfg.COMBAT_HIT_FEEDBACK_ENABLED)} 模糊残缺兜底={bool(cfg.MONSTER_HPBAR_FUZZY_ENABLED)}")
+    log.info("无 ID 血条检测（只读、不截屏、不发键、不计分）。")
+    log.info(f"血条: 启用={bool(cfg.COMBAT_HIT_FEEDBACK_ENABLED)} 模糊残缺兜底={bool(cfg.MONSTER_HPBAR_FUZZY_ENABLED)}")

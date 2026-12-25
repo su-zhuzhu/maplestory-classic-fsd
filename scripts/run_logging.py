@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""run_logging.py —— main.py 每次实际运行的终端日志持久化（stdout + stderr 原样双写）。
+"""run_logging.py —— main.py 每次实际运行的终端日志持久化（stdout + stderr 双写；落盘剥离终端 ANSI 着色）。
 
 行为（2026-12-22 用户要求）：
   * 日志保存在项目根目录 logs/（不存在自动创建），名称为本地启动时间 YYYY-MM-DD_HH-MM-SS.log；
     同一秒内重复启动追加 _2、_3 …，独占创建，绝不覆盖已有日志。
-  * 终端输出保持原样：print 仍写回原 stdout/stderr，同时以 UTF-8 立即写入日志并 flush。
+  * 终端输出保持原样（可有 WARN/ERROR 着色）：同时以 UTF-8、纯文本（去 ANSI）立即写入日志并 flush。
   * 仅自动打包/推理/按键主循环等实际运行通过 main._run_logged 开启会话；--help 或非管理员 UAC 父进程不创建空日志。
   * 日志目录/文件初始化失败不阻断自动流程：调用方打印警告后回退为仅终端输出。运行中写盘失败记录在 session.error，不抛出打断控制。
 """
@@ -13,9 +13,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import TextIO
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOG_DIR = PROJECT_ROOT / "logs"
@@ -105,6 +108,7 @@ class RunLogSession:
     def _append_log(self, text: str) -> None:
         if not text:
             return
+        text = _ANSI_RE.sub("", text)   # 终端可有着色；落盘日志保持纯文本统一格式
         with self._lock:
             if self._file.closed:
                 return

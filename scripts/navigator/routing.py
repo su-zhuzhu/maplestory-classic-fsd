@@ -34,6 +34,7 @@ class EdgePlan:
     rope_x: float | None = None
     point_x: float | None = None       # 起跳/下跳 x（平台世界 mm）
     landing_x: float = 0.0             # 预计落到目标平台的 x（世界 mm，仅用于下一跳估算）
+    evidence: str = ""                 # 地图连通边来源：observed_jump/observed_traversal 优先于 inferred
 
     @property
     def cost_px(self) -> float:
@@ -57,7 +58,17 @@ class TravelPlanner:
         self.by_id: dict[str, Platform] = {str(p.id): p for p in self.platforms}
         self.ropes: dict[str, Rope] = {str(r.id): r for r in map_data.ropes}
         self.rope_ends = resolve_rope_attachments(map_data, cfg)
-        self.edges: dict[tuple[str, str], tuple[dict, ...]] = map_data.connectivity or {}
+        raw_edges: dict[tuple[str, str], tuple[dict, ...]] = map_data.connectivity or {}
+        # 同一对有向平台、同一种换层方式若已有实测边(observed_*)，只保留实测选项。
+        # inferred 边是几何外推（p6->p4 曾因此优先选出向右起跳且更早的伪起跳点，实测记录是向左）。
+        self.edges: dict[tuple[str, str], tuple[dict, ...]] = {}
+        for key, options in raw_edges.items():
+            opts = tuple(options)
+            observed_kinds = {str(edge.get("kind", "")) for edge in opts
+                              if str(edge.get("evidence") or "").startswith("observed")}
+            self.edges[key] = tuple(edge for edge in opts
+                                    if str(edge.get("kind", "")) not in observed_kinds
+                                    or str(edge.get("evidence") or "").startswith("observed"))
         self.has_graph = map_data.connectivity is not None
         self._blocked: dict[tuple[str, str, str], float] = {}
         self._rope_blocked: dict[str, float] = {}
@@ -87,6 +98,17 @@ class TravelPlanner:
     def rope_blocked(self, rope_id: str, now: float) -> bool:
         return self._rope_blocked.get(str(rope_id), float("-inf")) > float(now) + _EPS
 
+    # ------------------------------------------------------------------ 只读冷却查询（叠加层诊断用，不清理/不改写状态）
+    def active_blocks(self, now: float) -> dict[tuple[str, str, str], float]:
+        """当前仍生效的失败路线封锁：{(src_id, dst_id, kind): 剩余秒数}；过期项不返回。"""
+        now = float(now)
+        return {key: float(until) - now for key, until in self._blocked.items() if float(until) > now + _EPS}
+
+    def active_rope_cooldowns(self, now: float) -> dict[str, float]:
+        """当前仍生效的绳子冷却：{rope_id: 剩余秒数}；过期项不返回。"""
+        now = float(now)
+        return {rid: float(until) - now for rid, until in self._rope_blocked.items() if float(until) > now + _EPS}
+
     def _walk(self, dx_mm: float) -> float:
         return abs(float(dx_mm)) * float(self.cfg.px_per_mm_x) * float(self.cfg.walk_cost_px_per_px)
 
@@ -112,7 +134,8 @@ class TravelPlanner:
                 turn = float(c.turn_penalty_px) if reverse else 0.0
                 land = min(max(float(px_x), float(dst.x1)), float(dst.x2))
                 out.append(EdgePlan(kind, str(src.id), str(dst.id), walk, float(c.jump_cost_px), turn,
-                                    direction=approach or jdir, jump_direction=jdir, point_x=float(px_x), landing_x=land))
+                                    direction=approach or jdir, jump_direction=jdir, point_x=float(px_x), landing_x=land,
+                                    evidence=str(edge.get("evidence") or "")))
         elif kind == DROP_DOWN:
             # 避开附着在源/目标平台上的绳心列：down+jump 落点贴近绳会变成挂绳而非下跳。
             blocked_rope_x = sorted({float(r.x) for rid, r in self.ropes.items()
@@ -128,7 +151,8 @@ class TravelPlanner:
                 approach = DIR_RIGHT if x_drop > x + _EPS else (DIR_LEFT if x_drop < x - _EPS else None)
                 land = min(max(float(x_drop), float(dst.x1)), float(dst.x2))
                 out.append(EdgePlan(kind, str(src.id), str(dst.id), self._walk(x_drop - x), float(c.drop_cost_px), 0.0,
-                                    direction=approach, point_x=float(x_drop), landing_x=land))
+                                    direction=approach, point_x=float(x_drop), landing_x=land,
+                                    evidence=str(edge.get("evidence") or "")))
         elif kind in (CLIMB_UP, CLIMB_DOWN):
             base = float(c.climb_up_cost_px if kind == CLIMB_UP else c.climb_down_cost_px)
             for rid in edge.get("rope_ids", ()):
@@ -140,7 +164,7 @@ class TravelPlanner:
                 land = min(max(float(rope.x), float(dst.x1)), float(dst.x2))
                 out.append(EdgePlan(kind, str(src.id), str(dst.id), self._walk(delta), base, 0.0,
                                     direction=approach or DIR_RIGHT, rope_id=str(rid), rope_x=float(rope.x),
-                                    point_x=float(rope.x), landing_x=land))
+                                    point_x=float(rope.x), landing_x=land, evidence=str(edge.get("evidence") or "")))
         return out
 
     @staticmethod

@@ -12,6 +12,7 @@ from __future__ import annotations
 import random
 
 from humanlike_control import DIR_LEFT, DIR_RIGHT, HumanlikeConfig, MotionComposer
+from logger import format_log_line
 
 from hit_rate_grid import HitRateConfig, HitRateGrid
 
@@ -157,17 +158,16 @@ class Navigator:
         )
         self._last_decision_at = now
         self._decision = decision
-        if self.executor.current_platform is not None and str(self.executor.current_platform.id) != TEMP_PLATFORM_ID:
-            self.decider.note_visited(str(self.executor.current_platform.id))
         sig = (decision.intent, decision.target_platform_id, decision.direction, decision.locked_platform_id)
         if sig != self._last_decision_announced:
             self._last_decision_announced = sig
             cur = self.executor.current_platform
             cur_txt = "-" if cur is None else str(cur.id)
-            self._events.append(
-                f"[nav] DECISION {decision.intent} platform={decision.target_platform_id or '-'} dir={decision.direction or '-'} "
-                f"current={cur_txt} score={decision.score:.1f} lock={decision.locked_platform_id or '-'} ({decision.reason})"
-            )
+            self._events.append(format_log_line(
+                "nav", "INFO",
+                f"DECISION {decision.intent} platform={decision.target_platform_id or '-'} dir={decision.direction or '-'} "
+                f"current={cur_txt} score={decision.score:.1f} lock={decision.locked_platform_id or '-'} ({decision.reason})",
+            ))
         return decision
 
     def update(self, obs: Observation) -> NavStep:
@@ -183,6 +183,7 @@ class Navigator:
                 anchor = None
         if anchor is None:
             self._motion_hist = []
+            self.decider.observe_absence()
             invalid_before = int(self.executor.transition_invalidations)
             cmd, release, fight, events = self.executor.step(obs, None, now)
             self._events.extend(events)
@@ -206,6 +207,11 @@ class Navigator:
             self._decision = None
             self._last_decision_at = None
             self._last_decision_announced = None
+        grounded_pid = self.executor.grounded_real_platform_id(obs.world)
+        if grounded_pid is None:
+            self.decider.observe_absence()
+        else:
+            self.decider.observe_presence(now, grounded_pid)
         moving = self._record_motion(now, anchor) or self.executor.moving_direction
         need_decision = self._last_decision_at is None or now - self._last_decision_at + _EPS >= float(self.cfg.decision_period_sec)
         if need_decision:
@@ -218,8 +224,6 @@ class Navigator:
             # decider.invalidate_commitment 只清瞬态承诺，不调用 reset，保留学习/visited/探索冷却。
             self.decider.invalidate_commitment()
             self._decide_now(now, anchor, obs, moving)
-        if self.executor.current_platform is not None and str(self.executor.current_platform.id) != TEMP_PLATFORM_ID:
-            self.decider.note_visited(str(self.executor.current_platform.id))
         intent = self._decision.intent if self._decision is not None else ""
         return NavStep(decision=self._decision, command=cmd, release=release, fight=fight, events=tuple(self._events),
                        phase=self.executor.phase, intent=intent)

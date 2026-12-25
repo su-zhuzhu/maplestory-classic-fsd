@@ -33,6 +33,16 @@ from .routing import RoutePlan, TravelPlanner
 from .world import WorldPos
 
 
+@dataclass
+class PlatformVisitState:
+    """探索记账：踩到不等于有效访问；完成访问后按真实离场时间恢复探索价值。"""
+    touched: bool = False
+    completed: bool = False
+    dwell_sec: float = 0.0
+    last_presence_at: float | None = None
+    last_left_at: float | None = None
+
+
 @dataclass(frozen=True)
 class MonsterCandidate:
     """当前帧一只怪的瞬态候选（帧内没有持久 ID）。"""
@@ -157,7 +167,8 @@ class UtilityDecider:
         self._committed: Decision | None = None
         self._pending_key: tuple[str, str | None] | None = None
         self._pending_since: float | None = None
-        self._visited: set[str] = set()
+        self._visits: dict[str, PlatformVisitState] = {}
+        self._presence_pid: str | None = None
         self._last_exploratory_attack_at: float | None = None   # 仅尝试数为0的未知格 ATTACK 承诺计时（冷却门控）
         # 同平台 MOVE_TO 方向滞回：当前已承诺的移动方向、所属平台及开始时间
         self._move_direction: str | None = None
@@ -175,7 +186,8 @@ class UtilityDecider:
         return self._committed
 
     def reset(self) -> None:
-        """前台暂停恢复：清瞬态承诺/方向计时/原始打分项，保留探索记忆与地图/学习器。"""
+        """前台暂停恢复：清瞬态承诺/方向计时/打分项；关闭在场段但保留停留累计/访问完成/离场冷却记忆。"""
+        self._close_presence()
         self._locked_platform_id = None
         self._committed = None
         self._pending_key = None
@@ -187,7 +199,7 @@ class UtilityDecider:
         self.last_items = ()
 
     def invalidate_commitment(self) -> None:
-        """换层失败/未知时作废旧目标承诺，但保留学习、visited、未知格探索冷却等长期状态。
+        """换层失败/未知时作废旧目标承诺，但保留学习、访问记忆、未知格探索冷却等长期状态。
 
         只清瞬态承诺与瞬态 MOVE 方向记忆；下一次 decide() 必须从真实落点重新比较所有候选。
         """
@@ -198,9 +210,55 @@ class UtilityDecider:
         self._move_direction_platform = None
         self._move_direction_since = None
 
-    def note_visited(self, platform_id: str | None) -> None:
-        if platform_id is not None and str(platform_id) != TEMP_PLATFORM_ID:
-            self._visited.add(str(platform_id))
+    @property
+    def _visited(self) -> set[str]:
+        """只读兼容诊断：已有效访问完成的平台集合；评分不再用它做永久二值切换。"""
+        return {pid for pid, st in self._visits.items() if st.completed}
+
+    def _close_presence(self) -> None:
+        pid = self._presence_pid
+        self._presence_pid = None
+        if pid is None:
+            return
+        st = self._visits.get(pid)
+        if st is not None and st.last_presence_at is not None:
+            st.last_left_at = st.last_presence_at
+
+    def observe_presence(self, now: float, platform_id: str | None) -> None:
+        """喂入新鲜小地图确认的接地真实平台；只有连续在场观测才累计有效停留，切换时记录旧平台离场。"""
+        if platform_id is None or str(platform_id) == TEMP_PLATFORM_ID:
+            self._close_presence()
+            return
+        pid, now = str(platform_id), float(now)
+        if self._presence_pid is not None and self._presence_pid != pid:
+            self._close_presence()
+        st = self._visits.setdefault(pid, PlatformVisitState())
+        was_here = self._presence_pid == pid and st.last_presence_at is not None
+        if was_here and not st.completed:
+            dt = now - float(st.last_presence_at)
+            if dt > 0.0:
+                st.dwell_sec += dt
+                if st.dwell_sec + _EPS >= float(self.cfg.explore_visit_min_dwell_sec):
+                    st.completed = True
+        st.touched = True
+        st.last_presence_at = now
+        self._presence_pid = pid
+
+    def observe_absence(self) -> None:
+        """本帧没有可靠的接地真实平台（绳上/换层/位置不明/暂停）：关闭在场段，不累计停留。"""
+        self._close_presence()
+
+    def note_visited(self, platform_id: str | None, now: float | None = None) -> None:
+        """显式标记有效访问完成（兼容测试/预置）；now 给定时可作为离开该平台的冷却起点。"""
+        if platform_id is None or str(platform_id) == TEMP_PLATFORM_ID:
+            return
+        pid = str(platform_id)
+        st = self._visits.setdefault(pid, PlatformVisitState())
+        st.touched = True
+        st.completed = True
+        if now is not None:
+            st.last_left_at = float(now)
+
 
     # ------------------------------------------------------------------ Attack 资格（决策/执行/采样共用）
     def attack_target_eligible(self, dx_px: float, dy_px: float, *, now: float | None = None) -> tuple[bool, str]:
@@ -298,34 +356,66 @@ class UtilityDecider:
                           target_world_x=target_world_x, target_world_y=target_world_y),
                 intent, direction_hint, route)
 
+    def _explore_value(self, pid: str, now: float) -> tuple[bool, float, str, float | None]:
+        """返回(是否进探索候选, 纯探索收益, 状态, 离场秒数)；冷却只排除探索，不碰任何 monster 项。"""
+        cfg = self.cfg
+        full_unvisited = float(cfg.exploration_reward_px) + float(cfg.explore_unvisited_bonus_px)
+        st = self._visits.get(pid)
+        if st is None or not st.touched:
+            return True, full_unvisited, "unvisited", None
+        left = st.last_left_at
+        if left is None:
+            # 已手动标记完成但未经历真实离场：视为足够陈旧；真实观察中的当前平台另由 current 排除。
+            if st.completed:
+                return True, float(cfg.explore_revisit_max_reward_px), "stale", None
+            return True, full_unvisited, "incomplete", None
+        dt = max(0.0, float(now) - float(left))
+        cooldown = float(cfg.explore_revisit_cooldown_sec)
+        if dt + _EPS < cooldown:
+            return False, 0.0, "cooldown", dt
+        if not st.completed:
+            return True, full_unvisited, "incomplete", dt
+        span = float(cfg.explore_stale_full_sec) - cooldown
+        frac = max(0.0, min(1.0, (dt - cooldown) / span))
+        return True, float(cfg.explore_revisit_max_reward_px) * frac, "stale", dt
+
     def _explore_items(self, *, now: float, current_platform: Platform | None, world: WorldPos | None,
                        covered_platforms: set[str], heading: str, moving_direction: str | None,
                        committed: Decision | None) -> list[tuple[ScoreItem, RoutePlan]]:
         cfg = self.cfg
         if not self.platforms or current_platform is None or world is None:
             return []
+        cur_id = str(current_platform.id)
+        cur_visit = self._visits.get(cur_id)
+        if self._presence_pid == cur_id and cur_visit is not None and cur_visit.touched and not cur_visit.completed:
+            # 纯探索到达后先给本次停留机会：完成有效访问前不另选探索目标；打怪等非探索项不受影响。
+            return []
         out: list[tuple[ScoreItem, RoutePlan]] = []
         for p in self.platforms:
             pid = str(p.id)
             if pid == str(current_platform.id) or pid in covered_platforms:
                 continue
-            if pid in self._visited:
-                # 已访问平台不再产生“探索奖励”，否则净正分会让 p14↔p12 永远互相刷巡逻。
-                continue
             plan = self.planner.plan(current_platform, float(world.x), p, now)
             if plan is None or not plan.steps:
+                continue
+            eligible, value, state, dt = self._explore_value(pid, now)
+            if not eligible:
                 continue
             first = plan.steps[0].direction or heading
             turn = float(cfg.turn_penalty_px) if first != heading and first in (DIR_LEFT, DIR_RIGHT) else 0.0
             trend = float(cfg.movement_trend_bonus_px) if moving_direction is not None and first == moving_direction else 0.0
-            value = float(cfg.exploration_reward_px) + float(cfg.explore_unvisited_bonus_px)
             continuity = 0.0
             if committed is not None and committed.target_platform_id == pid and committed.intent == INTENT_TRANSITION:
                 continuity = float(cfg.action_continuity_bonus_px)
-            score = value - float(plan.cost_px) - turn + trend + continuity
+            raw_cost = float(plan.cost_px)
+            factor = float(cfg.explore_route_cost_factor)
+            charged_cost = raw_cost * factor
+            score = value - charged_cost - turn + trend + continuity
+            dt_txt = "-" if dt is None else f"{dt:.2f}s"
             out.append((ScoreItem(kind="patrol_platform", score=score, target_platform_id=pid, direction=first,
-                                  walk_cost=float(plan.cost_px),
-                                  detail=f"unvisited cost={plan.cost_px:.1f} reward={value:.1f} turn={turn:.1f} trend={trend:.1f} continuity={continuity:.1f} net={score:.1f}"),
+                                  walk_cost=charged_cost,
+                                  detail=(f"{state} raw_cost={raw_cost:.1f} factor={factor:g} charged_cost={charged_cost:.1f} "
+                                          f"reward={value:.1f} dt={dt_txt} turn={turn:.1f} trend={trend:.1f} continuity={continuity:.1f} net={score:.1f}")),
                         plan))
         return out
 

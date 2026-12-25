@@ -41,8 +41,11 @@ from elevation import relaunch_elevated  # noqa: E402
 from live_map_preview import LiveMapPreviewHandle, launch_live_map_preview  # noqa: E402
 from minimap_name import MinimapNameReader, sanitize_map_name  # noqa: E402
 from navigator import MinimapYellowDotProvider  # noqa: E402
+from logger import get_logger  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor  # noqa: E402
 from screen_capture import ScreenCapturer  # noqa: E402
+
+log = get_logger("record")
 
 KEY_ORDER = ("left", "right", "up", "down", "jump")
 ANCHOR_VALID_SOURCES = ("nameplate", "last_pixel")
@@ -331,11 +334,11 @@ def run_record(args) -> int:
 
     hwnd = _find_game_hwnd(title)
     if not hwnd:
-        print(f"[record] 找不到标题严格为“{title}”的游戏窗口；请先启动游戏。", file=sys.stderr)
+        log.error(f"找不到标题严格为“{title}”的游戏窗口；请先启动游戏。")
         return 2
     keys = KeyState()
     if not keys.start():
-        print(f"[record] 键盘监听启动失败：{keys.error}", file=sys.stderr)
+        log.error(f"键盘监听启动失败：{keys.error}")
         return 1
     capturer = ScreenCapturer()
     capturer._hwnd = hwnd
@@ -344,15 +347,15 @@ def run_record(args) -> int:
     except Exception as exc:
         keys.stop()
         capturer.close()
-        print(f"[record] 游戏客户区不可用：{exc}", file=sys.stderr)
+        log.error(f"游戏客户区不可用：{exc}")
         return 1
     anchor = None
     try:
         anchor = ProgressiveNameplateAnchor()
     except Exception as exc:
-        print(f"[record] WARN 名字牌锚点初始化失败（ax/ay 记 null）：{exc}", file=sys.stderr, flush=True)
+        log.warn(f"名字牌锚点初始化失败（ax/ay 记 null）：{exc}")
     if anchor is not None and not anchor.available:
-        print(f"[record] WARN 名字牌锚点不可用（{anchor.error}）-> ax/ay 记 null", file=sys.stderr, flush=True)
+        log.warn(f"名字牌锚点不可用（{anchor.error}）-> ax/ay 记 null")
         anchor = None
     dot_provider = MinimapYellowDotProvider()
     name_reader = None if override_name else MinimapNameReader()
@@ -367,7 +370,7 @@ def run_record(args) -> int:
     live_preview: LiveMapPreviewHandle | None = None
     out_path: Path | None = None
     idle_gate = IdleWriteGate(float(args.idle_hz))
-    print(f"[record] 只读录制就绪（不发任何键）| {float(args.hz):g}Hz | 无视觉标注 | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}", flush=True)
+    log.info(f"只读录制就绪（不发任何键）| {float(args.hz):g}Hz | 无视觉标注 | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}")
 
     try:
         while True:
@@ -378,7 +381,7 @@ def run_record(args) -> int:
                 if not in_game:
                     if not active:
                         active = True       # 仅用于只打印一次“等待”
-                        print("[record] 等待游戏窗口回到前台（未开始写盘）...", flush=True)
+                        log.info("等待游戏窗口回到前台（未开始写盘）...")
                     time.sleep(0.05)
                     continue
                 try:
@@ -397,10 +400,10 @@ def run_record(args) -> int:
                     if not map_name:
                         ocr_fails += 1
                         if ocr_fails == 1:
-                            print("[record] 正在识别小地图左上角地图名称，保持游戏在前台...", flush=True)
+                            log.info("正在识别小地图左上角地图名称，保持游戏在前台...")
                         elif ocr_fails % 10 == 0:
                             err = name_reader.last_error or name_reader.error
-                            print(f"[record] 尚未识别到地图名（已尝试{ocr_fails}次{('，' + err) if err else ''}），继续重试；可用 --name 临时覆盖", file=sys.stderr, flush=True)
+                            log.error(f"尚未识别到地图名（已尝试{ocr_fails}次{('，' + err) if err else ''}），继续重试；可用 --name 临时覆盖")
                         time.sleep(0.05)
                         continue
                 out_path = output_dir / f"{map_name}.jsonl"
@@ -414,26 +417,26 @@ def run_record(args) -> int:
                     mode_txt = f"追加（已有 {writer.existing_lines} 条有效记录，新段 t 从 {writer.time_offset:.2f}s 起）"
                 else:
                     mode_txt = "新建"
-                print(f"[record] 小地图地图名=「{map_name}」 -> {out_path} | {mode_txt}", flush=True)
+                log.info(f"小地图地图名=「{map_name}」 -> {out_path} | {mode_txt}")
                 if not getattr(args, "no_live_map", False):
                     live_preview = launch_live_map_preview(out_path, writer.baseline_bytes, map_name)
                     if live_preview.error:
-                        print(f"[record] WARN 实时地图预览子进程启动失败（录制继续）：{live_preview.error}", file=sys.stderr, flush=True)
+                        log.warn(f"实时地图预览子进程启动失败（录制继续）：{live_preview.error}")
                     elif live_preview.started:
-                        print(f"[record] 实时地图预览子进程已启动：蓝粗实线=已有推断，洋红虚线=本次补录推断，灰点=本次轨迹，黄点白环=当前位置（--no-live-map 可关闭）。", flush=True)
-                print("[record] 游戏在前台：开始录制。Ctrl+C 保存并退出。", flush=True)
+                        log.info(f"实时地图预览子进程已启动：蓝粗实线=已有推断，洋红虚线=本次补录推断，灰点=本次轨迹，黄点白环=当前位置（--no-live-map 可关闭）。")
+                log.info("游戏在前台：开始录制。Ctrl+C 保存并退出。")
             else:
                 if not in_game:
                     if active:
                         active = False
                         idle_gate.reset()
-                        print(f"[record] 暂停：游戏窗口失去前台，已写 {lines} 行；回到前台继续。", flush=True)
+                        log.info(f"暂停：游戏窗口失去前台，已写 {lines} 行；回到前台继续。")
                     time.sleep(0.05)
                     continue
                 if not active:
                     active = True
                     next_tick = time.perf_counter()
-                    print(f"[record] 游戏回到前台：继续录制（已写 {lines} 行）。", flush=True)
+                    log.info(f"游戏回到前台：继续录制（已写 {lines} 行）。")
 
             try:
                 frame = prefetched if prefetched is not None else capturer.grab()
@@ -462,7 +465,7 @@ def run_record(args) -> int:
                 dot_ok = dot is not None
                 x_txt = f"{dot[0]:.1f}" if dot_ok else "-"
                 y_txt = f"{dot[1]:.1f}" if dot_ok else "-"
-                print(f"[debug] 名字牌={'O' if name_ok else 'X'} 黄点={'O' if dot_ok else 'X'} x={x_txt} y={y_txt}", flush=True)
+                log.info(f"名字牌={'O' if name_ok else 'X'} 黄点={'O' if dot_ok else 'X'} x={x_txt} y={y_txt}")
                 next_debug_at = now_perf + 1.0     # 录制仍按 --hz；debug 仅每秒一行
             if not ke.game_is_foreground(title, hwnd):
                 idle_gate.reset()
@@ -477,10 +480,10 @@ def run_record(args) -> int:
             if remain > 0:
                 time.sleep(remain)
     except KeyboardInterrupt:
-        print(f"\n[record] Ctrl+C：已保存 {lines} 行 -> {out_path if out_path is not None else '（尚未识别到地图名，未写盘）'}", flush=True)
+        log.info(f"Ctrl+C：已保存 {lines} 行 -> {out_path if out_path is not None else '（尚未识别到地图名，未写盘）'}")
         return 130
     except Exception as exc:
-        print(f"[record] 录制异常终止：{type(exc).__name__}: {exc}；已保存 {lines} 行 -> {out_path if out_path is not None else '（未写盘）'}", file=sys.stderr, flush=True)
+        log.error(f"录制异常终止：{type(exc).__name__}: {exc}；已保存 {lines} 行 -> {out_path if out_path is not None else '（未写盘）'}")
         return 1
     finally:
         if live_preview is not None:
@@ -524,14 +527,14 @@ def main() -> int:
     if float(args.idle_hz) > float(args.hz):
         parser.error("--idle-hz 不得高于采样 --hz")
     if not args.no_elevate and not ke.is_process_elevated():
-        print("[record] 当前非管理员：只读键盘钩子监听提权游戏需同权限，即将请求 UAC 提权（本脚本只读，不发送任何按键）。", flush=True)
+        log.info("当前非管理员：只读键盘钩子监听提权游戏需同权限，即将请求 UAC 提权（本脚本只读，不发送任何按键）。")
         ok, err = relaunch_elevated(__file__, sys.argv[1:])
         if not ok:
-            print(f"[record] 提权启动失败：{err}", file=sys.stderr)
+            log.error(f"提权启动失败：{err}")
             if args.pause_on_exit:
                 _pause_on_exit()
             return 2
-        print("[record] 已在新管理员窗口启动录制；请切到游戏窗口。本窗口可关闭。", flush=True)
+        log.info("已在新管理员窗口启动录制；请切到游戏窗口。本窗口可关闭。")
         return 0
     rc = run_record(args)
     if args.pause_on_exit:

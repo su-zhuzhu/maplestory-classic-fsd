@@ -65,7 +65,7 @@ log = get_logger("debug")
 
 # 纯绘制/投影在 debug_overlay.py，独立 debug 预览与 main.py --overlay 共用同一套样式与函数。
 from debug_overlay import (  # noqa: E402,F401
-    _clip_segment_to_rect, _clamp_box, _draw_platform_labels, _format_platform_label, _make_text_panel,
+    _clip_segment_to_rect, _clamp_box, _draw_platform_labels, _draw_rope_cooldowns, _format_platform_label, _make_text_panel,
     _match_target_detection, _monster_score_map, _paste_opaque_panel, _put_label, _visible_platform_centers,
     _world_to_screen, compose_snapshot, project_route, render_overlay_layer, save_snapshot_png,
     PLAYER_BOX_WIDTH, PLAYER_BOX_HEIGHT, PLAYER_BOX_THICKNESS, BAR_COLOR,
@@ -307,7 +307,9 @@ def _run_debug(args: argparse.Namespace) -> int:
                                          attack_hint=attack_hint,
                                          route_arrow=bool(route_label and route_label.startswith("PATROL")))
             # 可见平台 ID 标签：黑底白字实心小牌，位于平台可见部分的水平中点（随世界坐标投影移动，不是顶部信息框）。
-            _draw_platform_labels(layer, navigator, player_center, world_pos)
+            _draw_platform_labels(layer, navigator, player_center, world_pos,
+                                  score_items=(decision.scores if decision is not None else ()), now=now)
+            _draw_rope_cooldowns(layer, navigator, player_center, world_pos, now=now)
             try:
                 overlay.update(layer)
             except Exception as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from pathlib import Path
 import sys
 import unittest
@@ -397,8 +398,124 @@ class DebugPlatformLabelTests(unittest.TestCase):
         self.assertEqual(got["p1"], (550.0, 362.0))
         self.assertIn(TEMP_PLATFORM_ID, got)
         self.assertNotIn("far", got)
-        self.assertEqual(debug._format_platform_label("p3"), "PLAT #3")
+        self.assertEqual(debug._format_platform_label("p3"), "PLAT #P3")
         self.assertEqual(debug._format_platform_label("rope_x"), "PLAT #rope_x")
+        # 追加访问分：整数四舍五入；负数/0/非数字 id/非有限分都有确定输出。
+        self.assertEqual(debug._format_platform_label("p1", 323.0), "PLAT #P1 · 323")
+        self.assertEqual(debug._format_platform_label("p4", 322.6), "PLAT #P4 · 323")
+        self.assertEqual(debug._format_platform_label("p4", 322.5), "PLAT #P4 · 323")
+        self.assertEqual(debug._format_platform_label("p4", 322.4), "PLAT #P4 · 322")
+        self.assertEqual(debug._format_platform_label("p2", -566.0), "PLAT #P2 · -566")
+        self.assertEqual(debug._format_platform_label("p2", -2.5), "PLAT #P2 · -3")
+        self.assertEqual(debug._format_platform_label("p2", -0.2), "PLAT #P2 · 0")
+        self.assertEqual(debug._format_platform_label("rope_x", 123.4), "PLAT #rope_x · 123")
+        self.assertEqual(debug._format_platform_label("p5", float("nan")), "PLAT #P5")
+
+    def test_platform_explore_scores_use_only_finite_patrol_platform_items(self):
+        import debug_overlay as dov
+        items = (
+            ScoreItem(kind="monster", score=999.0, target_platform_id="p0"),
+            ScoreItem(kind="patrol_platform", score=-566.0, target_platform_id="p1"),
+            ScoreItem(kind="patrol_platform", score=322.6, target_platform_id="p2"),
+            ScoreItem(kind="patrol_platform", score=float("inf"), target_platform_id="p3"),
+            ScoreItem(kind="patrol", score=0.0, target_platform_id="p4"),
+            ScoreItem(kind="patrol_platform", score=100.0, target_platform_id="p1"),
+        )
+        self.assertEqual(dov._platform_explore_scores(items), {"p1": 100.0, "p2": 322.6})
+        self.assertEqual(dov._platform_explore_scores(None), {})
+
+    def test_draw_platform_labels_appends_rounded_access_score_or_dash(self):
+        from unittest import mock
+        import debug_overlay as dov
+        from navigator import Navigator, MapData
+        from hit_rate_grid import HitRateConfig, HitRateGrid
+        c = NavigatorConfig(px_per_mm_x=2.0, px_per_mm_y=2.0, feet_offset_y_px=0.0)
+        p0 = Platform("p0", 100.0, 300.0, 100.0)
+        p1 = Platform("p1", 100.0, 300.0, 70.0)
+        p9 = Platform("p9", 100.0, 300.0, 40.0)
+        nav = Navigator(MapData((p0, p1, p9), (), None), grid=HitRateGrid(HitRateConfig(persist_path=None), load=False), config=c)
+        layer = dov.render_overlay_layer(1000, 600, [])
+        seen = []
+        orig = dov._make_text_panel
+        def spy(text, *args, **kwargs):
+            seen.append(text)
+            return orig(text, *args, **kwargs)
+        items = (
+            ScoreItem(kind="patrol_platform", score=-566.0, target_platform_id="p1"),
+            ScoreItem(kind="patrol_platform", score=322.6, target_platform_id="p9"),
+            ScoreItem(kind="monster", score=999.0, target_platform_id="p0"),
+        )
+        with mock.patch.object(dov, "_make_text_panel", side_effect=spy):
+            dov._draw_platform_labels(layer, nav, (500.0, 400.0), WorldPos(100.0, 100.0), score_items=items)
+        self.assertEqual(seen, ["PLAT #P0 · -", "PLAT #P1 · -566", "PLAT #P9 · 323"], seen)
+        # 不传 scores（旧调用/无预览拍）：仍只画 ID 加 · -，不抛异常、不伪造分值。
+        seen.clear()
+        layer2 = dov.render_overlay_layer(1000, 600, [])
+        with mock.patch.object(dov, "_make_text_panel", side_effect=spy):
+            dov._draw_platform_labels(layer2, nav, (500.0, 400.0), WorldPos(100.0, 100.0))
+        self.assertEqual(seen, ["PLAT #P0 · -", "PLAT #P1 · -", "PLAT #P9 · -"], seen)
+
+    def test_platform_background_roles_current_dark_yellow_best_dark_green_others_default_black(self):
+        import debug_overlay as dov
+        scores = {"p1": 323.0, "p2": 322.6, "p3": -500.0}
+        # 当前平台深黄背景，即使它同时出现在分数表里也优先深黄。
+        self.assertIs(dov._platform_panel_bg_bgr("p0", "p0", scores), dov.PLATFORM_CURRENT_BG_BGR)
+        self.assertIs(dov._platform_panel_bg_bgr("p1", "p1", scores), dov.PLATFORM_CURRENT_BG_BGR)
+        # 非当前里访问分最高者深绿背景；并列最高都算最高；其它保持默认黑底。
+        self.assertIs(dov._platform_panel_bg_bgr("p1", "p0", scores), dov.PLATFORM_BEST_BG_BGR)
+        self.assertIs(dov._platform_panel_bg_bgr("p2", "p0", scores), dov.PLATFORM_DEFAULT_BG_BGR)
+        self.assertIs(dov._platform_panel_bg_bgr("p3", "p0", scores), dov.PLATFORM_DEFAULT_BG_BGR)
+        self.assertIs(dov._platform_panel_bg_bgr("p4", "p0", scores), dov.PLATFORM_DEFAULT_BG_BGR)
+        tied = {"p1": 323.0, "p2": 323.0}
+        self.assertIs(dov._platform_panel_bg_bgr("p1", "p0", tied), dov.PLATFORM_BEST_BG_BGR)
+        self.assertIs(dov._platform_panel_bg_bgr("p2", "p0", tied), dov.PLATFORM_BEST_BG_BGR)
+        self.assertIs(dov._platform_panel_bg_bgr("p1", "p0", {}), dov.PLATFORM_DEFAULT_BG_BGR)
+        self.assertIs(dov._platform_panel_bg_bgr("p1", None, {}), dov.PLATFORM_DEFAULT_BG_BGR)
+        # 只有最高负分时仍是“访问分最高”深绿（标签数值直接显示为负，不冒充正收益）。
+        self.assertIs(dov._platform_panel_bg_bgr("p3", "p0", scores | {"p1": -600.0, "p2": -700.0}), dov.PLATFORM_BEST_BG_BGR)
+        self.assertEqual(dov.PLATFORM_CURRENT_BG_BGR, (0, 128, 128))
+        self.assertEqual(dov.PLATFORM_BEST_BG_BGR, (0, 100, 0))
+        self.assertEqual(dov.PLATFORM_DEFAULT_BG_BGR, (0, 0, 0))
+        self.assertFalse(hasattr(dov, "PLATFORM_CURRENT_BORDER_BGR"), "边框着色已由背景着色替代")
+        self.assertFalse(hasattr(dov, "PLATFORM_BEST_BORDER_BGR"))
+
+    def test_draw_platform_labels_fills_dark_yellow_current_dark_green_best_and_keeps_third_black(self):
+        import debug_overlay as dov
+        from navigator import Navigator, MapData
+        from hit_rate_grid import HitRateConfig, HitRateGrid
+        c = NavigatorConfig(px_per_mm_x=2.0, px_per_mm_y=2.0, feet_offset_y_px=0.0)
+        p0 = Platform("p0", 100.0, 300.0, 100.0)
+        p1 = Platform("p1", 100.0, 300.0, 70.0)
+        p2 = Platform("p2", 100.0, 300.0, 40.0)
+        nav = Navigator(MapData((p0, p1, p2), (), None), grid=HitRateGrid(HitRateConfig(persist_path=None), load=False), config=c)
+        nav.current_platform = p0
+        items = (
+            ScoreItem(kind="patrol_platform", score=323.0, target_platform_id="p1"),
+            ScoreItem(kind="patrol_platform", score=100.0, target_platform_id="p2"),
+        )
+        layer = dov.render_overlay_layer(1000, 600, [])
+        dov._draw_platform_labels(layer, nav, (500.0, 400.0), WorldPos(100.0, 100.0), score_items=items)
+        alpha = layer[:, :, 3] == 255
+        dark_yellow = alpha & (layer[:, :, 0] == 0) & (layer[:, :, 1] == 128) & (layer[:, :, 2] == 128)
+        dark_green = alpha & (layer[:, :, 0] == 0) & (layer[:, :, 1] == 100) & (layer[:, :, 2] == 0)
+        black = alpha & (layer[:, :, 0] == 0) & (layer[:, :, 1] == 0) & (layer[:, :, 2] == 0)
+        white = alpha & (layer[:, :, 0] > 180) & (layer[:, :, 1] > 180) & (layer[:, :, 2] > 180)
+        self.assertGreater(int(dark_yellow.sum()), 100, "当前平台 p0 面板应为深黄背景")
+        self.assertGreater(int(dark_green.sum()), 100, "访问分最高平台 p1 面板应为深绿背景")
+        # 屏幕投影：p0 y=400，p1 y=340，p2 y=280；角色背景只出现在各自区域。
+        self.assertGreater(int(dark_yellow[380:421].sum()), 80)
+        self.assertEqual(int(dark_yellow[250:370].sum()), 0)
+        self.assertGreater(int(dark_green[320:361].sum()), 80)
+        self.assertEqual(int(dark_green[250:300].sum()), 0)
+        self.assertEqual(int(dark_green[400:421].sum()), 0)
+        # 三个面板都保留白字；其它平台 p2 仍是原黑底白字，无黄/绿背景。
+        for y0, y1 in ((385, 416), (325, 356), (265, 296)):
+            self.assertGreater(int(white[y0:y1].sum()), 10, (y0, y1))
+        region = layer[260:300]
+        self.assertGreater(int(black[260:300].sum()), 80)
+        self.assertEqual(int(dark_yellow[260:300].sum()) + int(dark_green[260:300].sum()), 0)
+        # 默认黑底面板也保持完全不透明矩形填充。
+        self.assertGreater(int((region[:, :, 3] == 255).sum()), 100)
 
     def test_draw_platform_labels_pastes_opaque_black_panel_with_white_text_near_platform_center(self):
         import debug
@@ -425,6 +542,131 @@ class DebugPlatformLabelTests(unittest.TestCase):
         layer2 = debug.render_overlay_layer(1000, 600, [])
         debug._draw_platform_labels(layer2, empty, (500.0, 400.0), WorldPos(100.0, 100.0))
         self.assertEqual(int(layer2[:, :, 3].sum()), 0)
+
+
+class CooldownOverlayTests(unittest.TestCase):
+    """debug_overlay：mark_blocked 目标平台红框+BLOCK剩余秒；冷却绳红框+COOL剩余秒；只读planner不改状态。"""
+
+    @staticmethod
+    def _nav(platforms, ropes=(), **cfgkw):
+        from navigator import MapData, Navigator
+        from hit_rate_grid import HitRateConfig, HitRateGrid
+        opts = dict(px_per_mm_x=2.0, px_per_mm_y=2.0, feet_offset_y_px=0.0,
+                    failed_transition_cooldown_sec=180.0, rope_cooldown_min_sec=12.0, rope_cooldown_max_sec=12.0)
+        opts.update(cfgkw)
+        c = NavigatorConfig(**opts)
+        md = MapData(tuple(platforms), tuple(ropes), None)
+        return Navigator(md, grid=HitRateGrid(HitRateConfig(persist_path=None), load=False), config=c, rng=random.Random(1))
+
+    def test_planner_active_blocks_and_rope_cooldowns_return_only_positive_remaining(self):
+        from navigator import Platform, Rope
+        p0, p1, p2 = (Platform("p0", 0, 100, 100), Platform("p1", 0, 100, 70), Platform("p2", 0, 100, 40))
+        r1 = Rope("r1", 50.0, 70.0, 100.0)
+        nav = self._nav((p0, p1, p2), (r1,))
+        pl = nav.planner
+        pl.mark_blocked("p0", "p1", JUMP_UP, 100.0)       # ->280
+        pl.mark_blocked("p2", "p1", DROP_DOWN, 150.0)     # ->330 (同目标较晚解封)
+        pl.mark_blocked("p0", "p2", JUMP_UP, 100.0)       # ->280
+        self.assertEqual(pl.active_blocks(110.0), {("p0", "p1", JUMP_UP): 170.0, ("p2", "p1", DROP_DOWN): 220.0, ("p0", "p2", JUMP_UP): 170.0})
+        self.assertEqual(pl.active_blocks(280.0), {("p2", "p1", DROP_DOWN): 50.0}, "恰好到期的封锁不再生效")
+        self.assertEqual(pl.active_blocks(330.0), {})
+        # 只读查询不得清掉原字典；冷却到期同样按 now 判定。
+        self.assertIn(("p0", "p1", JUMP_UP), pl._blocked)
+        self.assertEqual(pl.cool_rope("r1", 100.0), 112.0)
+        self.assertEqual(pl.active_rope_cooldowns(105.5), {"r1": 6.5})
+        self.assertEqual(pl.active_rope_cooldowns(112.0), {})
+        self.assertIn("r1", pl._rope_blocked)
+
+    def test_platform_label_and_remaining_seconds_formatting(self):
+        import debug_overlay as dov
+        self.assertEqual(dov._format_platform_label("p4", 322.6, block_seconds=178.2), "PLAT #P4 · 323 · BLOCK 179s")
+        self.assertEqual(dov._format_platform_label("p4", 322.6, block_seconds=180.0), "PLAT #P4 · 323 · BLOCK 180s")
+        self.assertEqual(dov._format_platform_label("p4", 322.6, block_seconds=0.01), "PLAT #P4 · 323 · BLOCK 1s")
+        self.assertEqual(dov._format_platform_label("p4", 322.6, block_seconds=0.0), "PLAT #P4 · 323")
+        self.assertEqual(dov._format_platform_label("p4", block_seconds=2.0), "PLAT #P4 · BLOCK 2s")
+        self.assertEqual(dov._rope_cooldown_label("r1", 6.5), "ROPE r1 COOL 7s")
+        self.assertEqual(dov._rope_cooldown_label("r2", 0.05), "ROPE r2 COOL 1s")
+        self.assertEqual(dov._format_remaining_seconds(float("nan")), 0)
+
+    def test_blocked_target_platform_panel_gets_red_border_and_remaining_seconds_keeping_background_role(self):
+        from unittest import mock
+        import debug_overlay as dov
+        from navigator import Platform
+        p0, p1, p2 = (Platform("p0", 100.0, 300.0, 100.0), Platform("p1", 100.0, 300.0, 70.0), Platform("p2", 100.0, 300.0, 40.0))
+        nav = self._nav((p0, p1, p2))
+        nav.current_platform = p0
+        nav.planner.mark_blocked("p0", "p1", JUMP_UP, 100.0)
+        nav.planner.mark_blocked("p2", "p1", DROP_DOWN, 100.0)
+        items = (
+            ScoreItem(kind="patrol_platform", score=323.0, target_platform_id="p1"),
+            ScoreItem(kind="patrol_platform", score=100.0, target_platform_id="p2"),
+        )
+        layer = dov.render_overlay_layer(1000, 600, [])
+        seen = []
+        orig = dov._make_text_panel
+        def spy(text, *args, **kwargs):
+            seen.append((text, kwargs.get("border_bgr")))
+            return orig(text, *args, **kwargs)
+        with mock.patch.object(dov, "_make_text_panel", side_effect=spy):
+            dov._draw_platform_labels(layer, nav, (500.0, 400.0), WorldPos(100.0, 100.0), score_items=items, now=110.0)
+        # p1 是两条封锁的共同目标：标红并取最长剩余时间(均到280→110时显示170s)；p2自身未被封锁。
+        self.assertEqual(seen, [("PLAT #P0 · -", None), ("PLAT #P1 · 323 · BLOCK 170s", dov.COOLDOWN_BORDER_BGR), ("PLAT #P2 · 100", None)], seen)
+        self.assertEqual(dov.COOLDOWN_BORDER_BGR, (0, 0, 255))
+        self.assertEqual(dov.COOLDOWN_BORDER_THICKNESS, 2)
+        red = (layer[:, :, 3] == 255) & (layer[:, :, 0] == 0) & (layer[:, :, 1] == 0) & (layer[:, :, 2] == 255)
+        dark_yellow = (layer[:, :, 3] == 255) & (layer[:, :, 0] == 0) & (layer[:, :, 1] == 128) & (layer[:, :, 2] == 128)
+        dark_green = (layer[:, :, 3] == 255) & (layer[:, :, 0] == 0) & (layer[:, :, 1] == 100) & (layer[:, :, 2] == 0)
+        white = (layer[:, :, 3] == 255) & (layer[:, :, 0] > 180) & (layer[:, :, 1] > 180) & (layer[:, :, 2] > 180)
+        # 投影 y：p0=400(y380..420), p1=340(y320..360), p2=280(y260..300)
+        self.assertGreater(int(red[320:361].sum()), 150, "P1 标签面板应有完整红框")
+        self.assertEqual(int(red[260:301].sum()), 0, "未封锁的 P2 不标红")
+        self.assertEqual(int(red[380:421].sum()), 0, "仅作为封锁起点的当前平台不标红")
+        self.assertGreater(int(dark_green[320:361].sum()), 100, "最高分平台仍保持深绿背景")
+        self.assertGreater(int(dark_yellow[380:421].sum()), 80, "当前平台仍保持深黄背景")
+        self.assertGreater(int(white[320:361].sum()), 10, "红框内仍显示白字与剩余时间")
+        # 只读绘制不改 planner 的封锁状态。
+        self.assertIn(("p0", "p1", JUMP_UP), nav.planner._blocked)
+        # 到期后不再标红/不显示 BLOCK。
+        layer2 = dov.render_overlay_layer(1000, 600, [])
+        seen.clear()
+        with mock.patch.object(dov, "_make_text_panel", side_effect=spy):
+            dov._draw_platform_labels(layer2, nav, (500.0, 400.0), WorldPos(100.0, 100.0), score_items=items, now=330.0)
+        self.assertEqual(seen, [("PLAT #P0 · -", None), ("PLAT #P1 · 323", None), ("PLAT #P2 · 100", None)], seen)
+        red2 = (layer2[:, :, 3] == 255) & (layer2[:, :, 0] == 0) & (layer2[:, :, 1] == 0) & (layer2[:, :, 2] == 255)
+        self.assertEqual(int(red2.sum()), 0)
+
+    def test_cooled_rope_gets_red_box_and_remaining_seconds_only_while_active(self):
+        from unittest import mock
+        import debug_overlay as dov
+        from navigator import Platform, Rope
+        p0 = Platform("p0", 0.0, 300.0, 100.0)
+        r1 = Rope("r1", 150.0, 70.0, 100.0)
+        r2 = Rope("r2", 200.0, 70.0, 100.0)
+        nav = self._nav((p0,), (r1, r2))
+        anchor, world = (500.0, 400.0), WorldPos(100.0, 100.0)
+        nav.planner.cool_rope("r1", 100.0)       # until112.0；r2 未冷却
+        layer = dov.render_overlay_layer(1000, 600, [])
+        labels = []
+        orig = dov._put_label
+        def spy(layer_arg, text, x, y, color=None):
+            labels.append((text, color))
+            return orig(layer_arg, text, x, y, color)
+        with mock.patch.object(dov, "_put_label", side_effect=spy):
+            dov._draw_rope_cooldowns(layer, nav, anchor, world, now=105.5)
+        self.assertEqual(labels, [("ROPE r1 COOL 7s", dov.COOLDOWN_BORDER_BGRA)])
+        self.assertEqual(dov.COOLDOWN_BORDER_BGRA, (0, 0, 255, 255))
+        red = (layer[:, :, 3] == 255) & (layer[:, :, 0] == 0) & (layer[:, :, 1] == 0) & (layer[:, :, 2] == 255)
+        # 投影：r1 x=600,y=340..400 → 框 x591..609,y336..404；r2 x=700 同高未冷却不画。
+        self.assertGreater(int(red[330:410, 585:615].sum()), 150, "r1 红框+红字应可见")
+        self.assertEqual(int(layer[:, :, 3][350:410, 640:760].sum()), 0, "未冷却 r2 的绳框区域完全透明")
+        # 102.5→remaining9.5；105.5→6.5。到期后整层为空且不写标签。
+        layer_exp = dov.render_overlay_layer(1000, 600, [])
+        labels.clear()
+        with mock.patch.object(dov, "_put_label", side_effect=spy):
+            dov._draw_rope_cooldowns(layer_exp, nav, anchor, world, now=112.0)
+        self.assertEqual(labels, [])
+        self.assertEqual(int(layer_exp[:, :, 3].sum()), 0)
+        self.assertIn("r1", nav.planner._rope_blocked, "只读绘制不清理planner冷却记录")
 
 
 if __name__ == "__main__":
