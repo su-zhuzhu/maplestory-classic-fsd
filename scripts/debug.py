@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""scripts/debug.py —— 人工审核只读预览 + 被动地图录制（不发键/不写学习网格）。
+"""scripts/debug.py —— 人工审核只读预览（不发键、不录制地图、不写学习网格）。
 
 只读复用生产感知与新的无 ID Utility 决策：
   * 抓帧 -> ONNX(仅 monster) -> 名字牌锚点/小地图黄点 -> 当前帧无 ID 怪框 -> Navigator.update 只读预演；
@@ -14,8 +14,8 @@
     路线同/异平台地面步行青色沿坡面曲线，JUMP_UP 橙色示意弧、DROP_DOWN 紫红映射线、CLIMB_UP/DOWN 绿色沿绳竖线；
     异平台来自与执行层同一 TravelPlanner.plan（含失败封锁），仅 debug 示意，不参与决策/执行/学习。
   * 终端在决策变化时打印 intent/target_platform_id/direction/score；不再有注意力框、旧三状态、旧学习器/命中归因；
-  * 默认复用 record_map 被动录制行走地图（只读旁听按键，--no-record 关闭且不提权）；--snapshot 定期存合成 PNG 到 tmp/。
-游戏不在前台自动隐藏暂停；Ctrl+C 结束。
+  * debug 只做只读预览，不监听键盘、不录制地图、不提权、不启动实时地图子进程；录制地图请使用 record_map.py。
+  * --snapshot 定期存合成 PNG 到 tmp/。游戏不在前台自动隐藏暂停；Ctrl+C 结束。
 """
 from __future__ import annotations
 
@@ -54,8 +54,6 @@ from navigator import (  # noqa: E402
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
 from logger import enable_console_ansi, get_logger  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
-from elevation import relaunch_elevated  # noqa: E402
-from record_map import KeyState, MapRecordingWriter  # noqa: E402
 
 SNAPSHOT_DIR = ROOT_DIR / "tmp"
 SNAPSHOT_INTERVAL_SEC = 5.0
@@ -88,25 +86,14 @@ def _format_decision(nav_step, nav: Navigator) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="debug.py 只读审核预览 + 被动地图录制（不发键/不写学习网格）")
+    parser = argparse.ArgumentParser(description="debug.py 只读审核预览（不录制地图/不监听键盘/不发键）")
     parser.add_argument("--snapshot", action="store_true", help=f"每 {SNAPSHOT_INTERVAL_SEC:g} 秒保存带框合成 PNG 到 {SNAPSHOT_DIR}")
-    parser.add_argument("--no-record", action="store_true", help="关闭被动地图录制，同时不请求提权")
-    parser.add_argument("--no-elevate", action="store_true", help="诊断用：不请求 UAC 提权")
-    parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
-
-
-def _pause_on_exit() -> None:
-    try:
-        if sys.stdin is not None and sys.stdin.isatty():
-            input("\n[debug] 按回车键退出...")
-    except (EOFError, KeyboardInterrupt):
-        pass
 
 
 def _run_debug(args: argparse.Namespace) -> int:
     rx, ry, rw, rh = INFER_ROI
-    log.info("只读 Utility 预演 + 被动地图录制（不发送任何按键/鼠标、不写命中率网格）")
+    log.info("只读 Utility 预演（不发送任何按键/鼠标、不录制地图、不写命中率网格）；地图录制请使用 record_map.py")
     log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；只画无 ID 框：怪物红/玩家粉/原始血条洋红；绳只画地图数据；决策只打印终端")
     if not MODEL_PATH.is_file():
         log.error(f"启动失败：找不到合并视觉模型：{MODEL_PATH}")
@@ -149,22 +136,6 @@ def _run_debug(args: argparse.Namespace) -> int:
     map_ocr_fails = 0
     map_data = MapData()
     navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=__import__("random").Random())
-
-    record_enabled = not bool(args.no_record)
-    record_keys: KeyState | None = None
-    recorder: MapRecordingWriter | None = None
-    record_t0 = 0.0
-    record_stopped = False
-    if record_enabled:
-        if not ke.is_process_elevated():
-            log.warning("当前非管理员且已禁用提权：只读键盘监听可能读不到提权游戏按键，录制数据可能不完整。")
-        record_keys = KeyState()
-        if not record_keys.start():
-            log.warning(f"只读键盘监听启动失败（{record_keys.error}）-> 本次 debug 不录制地图，其余预览照常。")
-            record_keys = None
-            record_enabled = False
-        else:
-            log.info("地图录制：只读键盘旁听已就绪，等待识别小地图地图名后追加/新建 data/recordings/<地图名>.jsonl。")
 
     snapshot_enabled = bool(args.snapshot)
     snap_seq = 0
@@ -222,21 +193,11 @@ def _run_debug(args: argparse.Namespace) -> int:
                         map_pending = False
                         last_nav_log = None
                         log.info(f"小地图地图名=「{detected_name}」 -> {map_file} | 平台={len(map_data.platforms)} 绳子={len(map_data.ropes)}")
-                        if record_enabled and record_keys is not None and recorder is None and not record_stopped:
-                            record_path = cfg.DATA_DIR / "recordings" / f"{_name or detected_name}.jsonl"
-                            try:
-                                recorder = MapRecordingWriter(record_path)
-                                record_t0 = now
-                                log.info(f"地图录制：{'追加' if recorder.existed else '新建'} -> {recorder.path}")
-                            except Exception as exc:
-                                record_stopped = True
-                                recorder = None
-                                log.error(f"地图录制文件打开失败：{record_path}（{type(exc).__name__}: {exc}）-> 本次只预览不录制。")
                     else:
                         map_ocr_fails += 1
                         if map_ocr_fails >= 5:
                             map_pending = False
-                            log.warning("小地图地图名OCR失败 -> 仅用临时平台预览；无法确定地图名，本次也不录制行走地图。")
+                            log.warning("小地图地图名OCR失败 -> 仅用临时平台预览；debug 不录制地图，需要录制请使用 record_map.py。")
                         time.sleep(0.01)
                         continue
                 detections: list[Detection] = []
@@ -247,8 +208,7 @@ def _run_debug(args: argparse.Namespace) -> int:
                     ax, ay, anchor_source = player_anchor.locate(frame, now, tuple(cfg.PLAYER_CENTER_FALLBACK))
                     if anchor_source in PLAYER_ANCHOR_VALID_SOURCES:
                         player_center = (float(ax), float(ay))
-                held_now = record_keys.snapshot() if record_keys is not None else []
-                world_pos = world_provider.get_world_pos(frame, now, anchor=player_center, held_keys=held_now)
+                world_pos = world_provider.get_world_pos(frame, now, anchor=player_center)
                 monster_dets = [d for d in detections if d.cls_name == "monster"]
                 # 只读预览：只做平台同步与降频 Utility 打分；不调用有状态执行器 step，不推进/锁存任何宏动作。
                 nav_step = navigator.preview_update(Observation(
@@ -267,20 +227,6 @@ def _run_debug(args: argparse.Namespace) -> int:
                         bars = detect_hp_bars(frame, boxes)
                     except Exception:
                         bars = ()
-                if recorder is not None:
-                    try:
-                        raw_dot = (float(world_pos.x), float(world_pos.y)) if world_pos is not None and world_pos.source == "minimap_yellow_dot" else None
-                        recorder.write(elapsed=max(0.0, now - record_t0), dot=raw_dot, anchor_xy=player_center,
-                                       keys=held_now)
-                    except Exception as exc:
-                        failed = recorder.path
-                        try:
-                            recorder.close()
-                        except Exception:
-                            pass
-                        recorder = None
-                        record_stopped = True
-                        log.error(f"地图录制写入失败：{type(exc).__name__}: {exc} -> 已停止录制（{failed}），预览继续。")
             except Exception as exc:
                 if not paused:
                     overlay.hide()
@@ -386,32 +332,14 @@ def _run_debug(args: argparse.Namespace) -> int:
                 counts = {"monster": 0}
                 for det in detections:
                     counts[det.cls_name] = counts.get(det.cls_name, 0) + 1
-                rec_txt = "off"
-                if recorder is not None:
-                    rec_txt = f"{recorder.lines_written}行 -> {recorder.path}"
-                elif record_enabled and not record_stopped:
-                    rec_txt = "waiting-map-name"
                 route_txt = route_label or "ROUTE -"
                 log.info(f"{frames / max(1e-6, now - window_t):4.1f} FPS | monster {counts['monster']} 个 | "
-                         f"{_format_decision(nav_step, navigator) if nav_step is not None else 'DECISION -'} | {route_txt} | bars={len(bars)} | record={rec_txt} (preview only, no keys sent)")
+                         f"{_format_decision(nav_step, navigator) if nav_step is not None else 'DECISION -'} | {route_txt} | bars={len(bars)} | preview only, no record, no keys sent")
                 frames = 0
                 window_t = now
     except KeyboardInterrupt:
         log.info("Ctrl+C，已停止显示。")
     finally:
-        if recorder is not None:
-            done_writer = recorder
-            recorder = None
-            try:
-                done_writer.close()
-                log.info(f"地图录制已保存：本次写入 {done_writer.lines_written} 条 -> {done_writer.path}")
-            except Exception as exc:
-                log.warning(f"地图录制收尾关闭失败：{type(exc).__name__}: {exc}")
-        if record_keys is not None:
-            try:
-                record_keys.stop()
-            except Exception:
-                pass
         if overlay is not None:
             try:
                 overlay.close()
@@ -428,23 +356,7 @@ def _run_debug(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     enable_console_ansi()
-    if not args.no_record and not args.no_elevate and not ke.is_process_elevated():
-        log.info("当前非管理员：默认地图录制需要只读键盘旁听提权游戏的按键（不发送任何键），即将请求 UAC 提权重启 debug。")
-        extra_args = sys.argv[1:] if argv is None else list(argv)
-        ok, err = relaunch_elevated(__file__, extra_args)
-        if not ok:
-            log.error(f"提权启动失败：{err}")
-            if args.pause_on_exit:
-                _pause_on_exit()
-            return 2
-        log.info("已请求管理员权限并在新窗口启动 debug。")
-        if args.pause_on_exit:
-            _pause_on_exit()
-        return 0
-    rc = _run_debug(args)
-    if args.pause_on_exit:
-        _pause_on_exit()
-    return rc
+    return _run_debug(args)
 
 
 if __name__ == "__main__":

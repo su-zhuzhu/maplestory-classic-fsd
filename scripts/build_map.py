@@ -82,7 +82,9 @@ class BuildConfig:
     # ---- 被动/自然腾空：无 jump/down+jump 触发但垂直速度异常 ----
     passive_ay_half_window_sec: float = 0.13
     passive_ay_down_speed_px_s: float = 150.0 # 帧外无触发键时，屏幕 ay 向下速度达到此值视为坠落/击飞段种子
-    passive_fallback_my_speed_mm_s: float = 5.0   # 无可用 ay 的录制（合成测试）改用世界 y 速度
+    passive_fallback_my_speed_mm_s: float = 5.0   # 无可用 ay 的旧/合成录制：世界 y 垂直速度绝对值阈值
+    passive_my_down_speed_mm_s: float = 10.0      # ay 可用时额外用世界 y 向下速度补抓镜头跟随后的真坠落；高于普通下坡行走速度，避免把正常地形走成腾空
+    passive_my_max_half_window_sec: float = 0.55  # 世界 my 斜率窗口自适应上限：低帧率时至少覆盖4个实际样本，25Hz 仍用原 ±half
     passive_seed_gap_frames: int = 3
     passive_ay_fall_tol_px: float = 3.0       # 回溯起跳：自局部极小值回升超过此值才认为有上抛阶段
     passive_max_back_frames: int = 8
@@ -102,7 +104,16 @@ class BuildConfig:
     merge_extrap_y_tol_mm: float = 0.90       # 用局部斜率外推到对方端点后的偏差上限
     merge_x_gap_mm: float = 6.0               # 仅重叠或间距 <=6mm 才比较；不跨大空档猜连通
     merge_overlap_min_mm: float = 0.0
+    merge_overlap_sample_step_mm: float = 0.25   # 重叠区鲁棒统计采样步长
+    merge_overlap_quantile: float = 0.90         # 高度/局部斜率差的 P90 必须落入门限
+    merge_overlap_median_frac: float = 0.50      # 中位差必须 <= 原门限的此比例，避免系统性偏移靠少数点混层
     max_ground_x_step_mm: float = 8.0         # 相邻地面帧 x 跳变超过此值视为不连续，另起一段
+    max_ground_y_step_mm: float = 2.5         # 相邻地面帧突然向下跳超过此值（而非常规坡度行走）视为台阶/失足断点，另起段
+    min_ground_track_frames: int = 4          # 有效地面轨迹最低帧数（剔除两三帧瞬态落地/滑落）
+    min_ground_track_duration_sec: float = 0.30  # 有效地面轨迹最短持续时间（保留0.4s级真实短桥接轨迹，剔除3帧/0.2s级失足残片）
+    short_track_duration_sec: float = 0.60     # 短于此时长的轨迹必须覆盖足够横向跨度，才可独立成为平台证据
+    short_track_min_x_span_mm: float = 3.0     # 短轨迹横向覆盖门槛；真正桥接段可并入主平台，1~2mm擦边小块不足以自证新平台
+    max_platform_grade: float = 0.85          # 最终平台整体 |dy|/|dx| 上限：挡住混合近垂直坠落残影；常规坡实测约0.17~0.36
     # ---- 旧参数（仅保留命令行/旧调用兼容，新平台算法不使用“持续2s同y”口径） ----
     min_stable_sec: float = 2.0
     max_stable_gap_sec: float = 0.50
@@ -158,68 +169,80 @@ class FlatCluster:
 # =============================================================================
 # 1. 读日志
 # =============================================================================
-def load_frames(path: str | Path) -> tuple[list[RawFrame], dict]:
+def parse_recording_lines(lines) -> tuple[list[RawFrame], dict, list[tuple[float, float]]]:
+    """把 JSONL 文本行解析为推断用 RawFrame，同时返回实际写盘的有限原始黄点。
+
+    - RawFrame 会按原规则把 idle_skipped 展开为等间隔重复帧，供平台/绳推断。
+    - raw_points 是每行实际写入的 (mx,my)：不包含空闲压缩恢复出的重复帧，也不包含
+      null/非有限黄点；实时预览的原始轨迹圆点直接消费它。
+    """
     stats = {"lines": 0, "bad_lines": 0, "missing_dot": 0, "idle_skipped_lines": 0, "idle_restored_frames": 0}
     frames: list[tuple[float, int, RawFrame]] = []
+    raw_points: list[tuple[float, float]] = []
     prev_phys: RawFrame | None = None
-    with open(path, "r", encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh):
-            s = line.strip()
-            if not s:
+    for lineno, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        stats["lines"] += 1
+        try:
+            obj = json.loads(s)
+        except Exception:
+            stats["bad_lines"] += 1
+            continue
+        if not isinstance(obj, dict):
+            stats["bad_lines"] += 1
+            continue
+        try:
+            t = float(obj.get("t"))
+            mx_raw, my_raw = obj.get("mx"), obj.get("my")
+            if mx_raw is None or my_raw is None:
+                stats["missing_dot"] += 1
                 continue
-            stats["lines"] += 1
-            try:
-                obj = json.loads(s)
-            except Exception:
-                stats["bad_lines"] += 1
-                continue
-            if not isinstance(obj, dict):
-                stats["bad_lines"] += 1
-                continue
-            try:
-                t = float(obj.get("t"))
-                mx_raw, my_raw = obj.get("mx"), obj.get("my")
-                if mx_raw is None or my_raw is None:
-                    stats["missing_dot"] += 1
-                    continue
-                mx, my = float(mx_raw), float(my_raw)
-            except (TypeError, ValueError):
-                stats["bad_lines"] += 1
-                continue
-            if not all(math.isfinite(v) for v in (t, mx, my)):
-                stats["bad_lines"] += 1
-                continue
-            try:
-                ax = None if obj.get("ax") is None else float(obj.get("ax"))
-                ay = None if obj.get("ay") is None else float(obj.get("ay"))
-                if ax is not None and not math.isfinite(ax):
-                    ax = None
-                if ay is not None and not math.isfinite(ay):
-                    ay = None
-            except (TypeError, ValueError):
-                ax = ay = None
-            raw_keys = obj.get("keys") if isinstance(obj.get("keys"), list) else []
-            keys = frozenset(str(k).strip().lower() for k in raw_keys)
-            # 攀爬只来自轨迹与按键 telemetry；旧录制即使带 ropes 键也不解析、不读取。
-            raw = RawFrame(t, mx, my, ax, ay, keys)
-            # 空闲写盘压缩：N 个被略去的样本必为空闲、坐标与上一真实样本完全相同（keys 为空）。
-            # 仅在内存里按真实时间区间均匀恢复，当前物理行的实际读数原样保留；旧录制没有该键。
-            skipped_raw = obj.get("idle_skipped", 0)
-            skipped = 0
-            if isinstance(skipped_raw, int) and not isinstance(skipped_raw, bool) and skipped_raw > 0:
-                skipped = skipped_raw
-            if skipped and prev_phys is not None and t > prev_phys.t:
-                stats["idle_skipped_lines"] += 1
-                stats["idle_restored_frames"] += skipped
-                span = t - prev_phys.t
-                for j in range(1, skipped + 1):
-                    tj = prev_phys.t + span * j / (skipped + 1)
-                    frames.append((tj, lineno, RawFrame(tj, prev_phys.mx, prev_phys.my, prev_phys.ax, prev_phys.ay, frozenset())))
-            frames.append((t, lineno, raw))
-            prev_phys = raw
+            mx, my = float(mx_raw), float(my_raw)
+        except (TypeError, ValueError):
+            stats["bad_lines"] += 1
+            continue
+        if not all(math.isfinite(v) for v in (t, mx, my)):
+            stats["bad_lines"] += 1
+            continue
+        try:
+            ax = None if obj.get("ax") is None else float(obj.get("ax"))
+            ay = None if obj.get("ay") is None else float(obj.get("ay"))
+            if ax is not None and not math.isfinite(ax):
+                ax = None
+            if ay is not None and not math.isfinite(ay):
+                ay = None
+        except (TypeError, ValueError):
+            ax = ay = None
+        raw_keys = obj.get("keys") if isinstance(obj.get("keys"), list) else []
+        keys = frozenset(str(k).strip().lower() for k in raw_keys)
+        # 攀爬只来自轨迹与按键 telemetry；旧录制即使带 ropes 键也不解析、不读取。
+        raw = RawFrame(t, mx, my, ax, ay, keys)
+        raw_points.append((mx, my))
+        # 空闲写盘压缩：N 个被略去的样本必为空闲、坐标与上一真实样本完全相同（keys 为空）。
+        # 仅在内存里按真实时间区间均匀恢复，当前物理行的实际读数原样保留；旧录制没有此键。
+        skipped_raw = obj.get("idle_skipped", 0)
+        skipped = 0
+        if isinstance(skipped_raw, int) and not isinstance(skipped_raw, bool) and skipped_raw > 0:
+            skipped = skipped_raw
+        if skipped and prev_phys is not None and t > prev_phys.t:
+            stats["idle_skipped_lines"] += 1
+            stats["idle_restored_frames"] += skipped
+            span = t - prev_phys.t
+            for j in range(1, skipped + 1):
+                tj = prev_phys.t + span * j / (skipped + 1)
+                frames.append((tj, lineno, RawFrame(tj, prev_phys.mx, prev_phys.my, prev_phys.ax, prev_phys.ay, frozenset())))
+        frames.append((t, lineno, raw))
+        prev_phys = raw
     frames.sort(key=lambda item: (item[0], item[1]))
-    return [item[2] for item in frames], stats
+    return [item[2] for item in frames], stats, raw_points
 
+
+def load_frames(path: str | Path) -> tuple[list[RawFrame], dict]:
+    with open(path, "r", encoding="utf-8") as fh:
+        frames, stats, _raw_points = parse_recording_lines(fh)
+    return frames, stats
 
 # =============================================================================
 # 2. 爬绳识别（从粗轨迹纯垂直单调段提取，与平台完全独立）
@@ -482,31 +505,38 @@ def detect_jump_air_frames(frames: list[RawFrame], cfg: BuildConfig) -> list[boo
     return out
 
 
-def _centered_slope(frames: list[RawFrame], i: int, half: float, attr: str, only: list[bool] | None = None) -> float | None:
+def _centered_slope(frames: list[RawFrame], i: int, half: float, attr: str, only: list[bool] | None = None,
+                    *, min_samples: int = 3, max_half: float | None = None) -> float | None:
     t = float(frames[i].t)
-    lo = i
-    while lo > 0 and t - float(frames[lo - 1].t) <= half + _EPS:
-        lo -= 1
-    hi = i
     n = len(frames)
-    while hi < n - 1 and float(frames[hi + 1].t) - t <= half + _EPS:
-        hi += 1
-    if only is not None and any(not only[j] for j in range(lo, hi + 1)):
-        return None       # 回归窗不得跨入已标注的跳跃/爬绳帧，避免把相邻地面帧带成“被动飞行”
-    ts: list[float] = []
-    ys: list[float] = []
-    for j in range(lo, hi + 1):
-        v = getattr(frames[j], attr)
-        if v is None:
-            continue
-        ts.append(float(frames[j].t))
-        ys.append(float(v))
-    if len(ts) < 3:
-        return None
-    return _slope_mm_per_s(ts, ys, 3)
+    h = float(half)
+    while True:
+        lo = i
+        while lo > 0 and t - float(frames[lo - 1].t) <= h + _EPS:
+            lo -= 1
+        hi = i
+        while hi < n - 1 and float(frames[hi + 1].t) - t <= h + _EPS:
+            hi += 1
+        if only is not None and any(not only[j] for j in range(lo, hi + 1)):
+            return None       # 回归窗不得跨入已标注的跳跃/爬绳帧，避免把相邻地面帧带成“被动飞行”
+        ts: list[float] = []
+        ys: list[float] = []
+        for j in range(lo, hi + 1):
+            v = getattr(frames[j], attr)
+            if v is None:
+                continue
+            ts.append(float(frames[j].t))
+            ys.append(float(v))
+        if len(ts) >= int(min_samples):
+            return _slope_mm_per_s(ts, ys, int(min_samples))
+        # 固定半窗在低帧率下可能一个邻点都覆盖不到：仅对显式允许的中心回归逐级扩窗，直到有足够实际样本。
+        if max_half is None or h >= float(max_half) - _EPS:
+            return None
+        h = min(float(max_half), h * 1.5 + _EPS)
 
 
 def _passive_seed_expand(seed_lo: int, seed_hi: int, frames: list[RawFrame], base: list[bool], cfg: BuildConfig, use_ay: bool) -> tuple[int, int]:
+    """无按键被动飞行/坠落的种子扩展：屏幕 ay 可补抓上抛前段，世界 my 必须负责镜头跟随后直到真正落地。"""
     n = len(frames)
     a, b = seed_lo, seed_hi
     if use_ay:
@@ -519,22 +549,34 @@ def _passive_seed_expand(seed_lo: int, seed_hi: int, frames: list[RawFrame], bas
             fell = interior and frames[mn - 1].ay is not None and frames[mn - 1].ay > frames[mn].ay
             if fell and frames[a].ay - frames[mn].ay >= float(cfg.passive_ay_fall_tol_px) - _EPS:
                 a = mn
-        # 下坠种子止于下降途中；向后延伸到 ay 的落地峰值（允许一个平台采样）即落地时刻。
-        eq = 0
-        while b + 1 < n and frames[b + 1].ay is not None and frames[b].ay is not None \
-                and frames[b + 1].ay >= frames[b].ay - _EPS:
-            if frames[b + 1].ay == frames[b].ay:
-                eq += 1
-                if eq > 1:
-                    break
-            else:
-                eq = 0
-            b += 1
-    else:
-        # 无 ay 证据的合成录制：沿种子两端各扩一帧，保证起飞/落地沿完整剔除。
+    # 世界 my 向下为正：向任一种子前方回溯连续下落帧；y 向下的真实位移不受镜头跟随影响。
+    while a > 0 and base[a - 1] and frames[a].my - frames[a - 1].my > _EPS:
+        a -= 1
+
+    def world_landed(k: int) -> bool:
+        """从 k 起未来稳定窗内世界 y 已稳定，说明 k 是落地确认帧而非仍在下降。"""
+        win = float(cfg.jump_stable_window_sec)
+        t0 = frames[k].t
+        ys = [frames[k].my]
+        j = k + 1
+        while j < n and frames[j].t - t0 <= win + _EPS:
+            ys.append(frames[j].my)
+            j += 1
+        if len(ys) < 3 or frames[j - 1].t - t0 < win * 0.65:
+            return False
+        return max(ys) - min(ys) <= float(cfg.flat_y_range_mm) + _EPS
+
+    # 向后沿世界 y 持续下降推进到落地：ay 峰值在镜头跟随后会饱和/回落，不能作为终点。
+    while b + 1 < n and base[b + 1]:
+        cur, nxt = frames[b], frames[b + 1]
+        if nxt.my - cur.my <= _EPS or world_landed(b + 1):
+            break
+        b += 1
+    if not use_ay:
+        # 无屏幕证据的合成录制：起飞/落地的量化边界各多剔除一帧。
         if a > 0 and base[a - 1]:
             a -= 1
-        if b + 1 < n and base[b + 1]:
+        if b + 1 < n and base[b + 1] and not world_landed(b + 1):
             b += 1
     return a, b
 
@@ -553,21 +595,21 @@ def annotate_frame_actions(frames: list[RawFrame], rope_runs: list[RopeRun], cfg
     ays = [f.ay for f in frames if f.ay is not None]
     use_ay = len(ays) >= max(3, n // 2) and (max(ays) - min(ays)) > float(cfg.ay_informative_span_px) + _EPS
     half = float(cfg.passive_ay_half_window_sec)
-    seeds_raw: list[int] = []
-    if use_ay:
-        for i in range(n):
-            if not base[i] or frames[i].ay is None:
-                continue
-            v = _centered_slope(frames, i, half, "ay", only=base)
-            if v is not None and v >= float(cfg.passive_ay_down_speed_px_s) - _EPS:
-                seeds_raw.append(i)
-    else:
-        for i in range(n):
-            if not base[i]:
-                continue
-            v = _centered_slope(frames, i, half, "my", only=base)
-            if v is not None and abs(v) >= float(cfg.passive_fallback_my_speed_mm_s) - _EPS:
-                seeds_raw.append(i)
+    seed_set: set[int] = set()
+    my_thr = float(cfg.passive_my_down_speed_mm_s if use_ay else cfg.passive_fallback_my_speed_mm_s)
+    for i in range(n):
+        if not base[i]:
+            continue
+        # 屏幕锚点证据与地图世界 y 证据取并集：镜头跟随后 ay 可饱和，但世界 my 仍真实下降。
+        if use_ay and frames[i].ay is not None:
+            v_ay = _centered_slope(frames, i, half, "ay", only=base)
+            if v_ay is not None and v_ay >= float(cfg.passive_ay_down_speed_px_s) - _EPS:
+                seed_set.add(i)
+        v_my = _centered_slope(frames, i, half, "my", only=base, min_samples=4,
+                               max_half=float(cfg.passive_my_max_half_window_sec))
+        if v_my is not None and (v_my >= my_thr - _EPS if use_ay else abs(v_my) >= my_thr - _EPS):
+            seed_set.add(i)
+    seeds_raw = sorted(seed_set)
     groups: list[list[int]] = []
     for i in seeds_raw:
         if groups and i - groups[-1][-1] <= int(cfg.passive_seed_gap_frames):
@@ -648,7 +690,8 @@ def _ground_segments(frames: list[RawFrame], ground_idx: list[int], cfg: BuildCo
             prev = cur[-1]
             # 被任一非地面态/缺失帧隔开的两个 GROUND 片段不属于同一连续轨迹
             if i != prev_i + 1 or f.t - prev.t > float(cfg.max_stable_gap_sec) + _EPS \
-                    or abs(f.mx - prev.mx) > float(cfg.max_ground_x_step_mm) + _EPS:
+                    or abs(f.mx - prev.mx) > float(cfg.max_ground_x_step_mm) + _EPS \
+                    or f.my - prev.my > float(cfg.max_ground_y_step_mm) + _EPS:
                 segments.append(cur)
                 cur = []
         cur.append(f)
@@ -659,7 +702,13 @@ def _ground_segments(frames: list[RawFrame], ground_idx: list[int], cfg: BuildCo
     dust = 0
     for seg in segments:
         xs = [f.mx for f in seg]
-        if max(xs) - min(xs) + _EPS < float(cfg.min_track_x_span_mm):
+        duration = float(seg[-1].t) - float(seg[0].t)
+        x_span = max(xs) - min(xs)
+        weak = (len(seg) < int(cfg.min_ground_track_frames)
+                or duration + _EPS < float(cfg.min_ground_track_duration_sec)
+                or (duration + _EPS < float(cfg.short_track_duration_sec)
+                    and x_span + _EPS < float(cfg.short_track_min_x_span_mm)))
+        if x_span + _EPS < float(cfg.min_track_x_span_mm) or weak:
             dust += 1
             continue
         kept.append(seg)
@@ -746,22 +795,39 @@ def _poly_slope_at(points: list[tuple[float, float]], x: float, half_window: flo
     return sum((p[0] - mx) * (p[1] - my) for p in sel) / den
 
 
+def _quantile(values: list[float], q: float) -> float:
+    ordered = sorted(float(v) for v in values)
+    if not ordered:
+        return 0.0
+    k = max(0.0, min(1.0, float(q))) * (len(ordered) - 1)
+    lo, hi = int(math.floor(k)), int(math.ceil(k))
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
+
+
 def _domains_compatible(a: list[tuple[float, float]], b: list[tuple[float, float]], cfg: BuildConfig) -> bool:
-    """比较两条已拟合折线在重叠/紧邻处的实际 y(x) 与局部斜率连续性。"""
+    """比较两条已拟合折线在重叠/紧邻处的实际 y(x) 与局部斜率连续性。
+
+    重叠区用鲁棒统计（中位差 + P90）而非单点最大值：重复走过的同一坡面允许端点/分箱平滑造成少量离群，
+    但中间至少一半采样和 90% 采样必须分别稳定落入门限，系统性偏移的另一层不会仅靠少数点混入。
+    """
     ax1, ax2 = a[0][0], a[-1][0]
     bx1, bx2 = b[0][0], b[-1][0]
     lo, hi = max(ax1, bx1), min(ax2, bx2)
     slope_tol = float(cfg.slope_min_local_tol)
     if lo <= hi + _EPS:
         span = max(0.0, hi - lo)
-        ns = 1 if span <= _EPS else max(2, int(math.ceil(span / 0.75)) + 1)
+        step = max(0.05, float(cfg.merge_overlap_sample_step_mm))
+        ns = 1 if span <= _EPS else max(2, int(math.ceil(span / step)) + 1)
         xs = [lo + span * j / (ns - 1) for j in range(ns)] if ns > 1 else [lo]
-        max_dy = max(abs(_poly_y_at(a, x) - _poly_y_at(b, x)) for x in xs)
-        if max_dy > float(cfg.merge_overlap_y_tol_mm) + _EPS:
+        dys = [abs(_poly_y_at(a, x) - _poly_y_at(b, x)) for x in xs]
+        sds = [abs(_poly_slope_at(a, x) - _poly_slope_at(b, x)) for x in xs]
+        q = float(cfg.merge_overlap_quantile)
+        frac = float(cfg.merge_overlap_median_frac)
+        y_tol = float(cfg.merge_overlap_y_tol_mm)
+        if _quantile(dys, 0.5) > y_tol * frac + _EPS or _quantile(dys, q) > y_tol + _EPS:
             return False
-        for x in xs:
-            if abs(_poly_slope_at(a, x) - _poly_slope_at(b, x)) > slope_tol + _EPS:
-                return False
+        if _quantile(sds, 0.5) > slope_tol * frac + _EPS or _quantile(sds, q) > slope_tol + _EPS:
+            return False
         return True
     gap = lo - hi  # > 0: x ranges disjoint
     if gap > float(cfg.merge_x_gap_mm) + _EPS:
@@ -835,10 +901,14 @@ def build_platforms(frames: list[RawFrame], rope_runs: list[RopeRun], cfg: Build
             if changed:
                 break
     platforms: list[dict] = []
+    steep_dropped = 0
     for c in clusters:
         is_slope, pts, x1, x2, ylo, yhi = _finalize_platform(c.polyline, cfg)
         if x2 <= x1 + _EPS:
             continue
+        if (yhi - ylo) / max(x2 - x1, _EPS) > float(cfg.max_platform_grade) + _EPS:
+            steep_dropped += 1
+            continue                   # 输出前物理合理性兜底：近垂直残影不是可行走平台
         if is_slope:
             y_rep = round(_poly_y_at(pts, (x1 + x2) / 2.0), 2)
         else:
@@ -859,6 +929,7 @@ def build_platforms(frames: list[RawFrame], rope_runs: list[RopeRun], cfg: Build
         "qualified_seeds": seeds,                        # 兼容旧键：通过跨度过滤的地面轨迹数
         "ignored_unqualified": dust,                     # 兼容旧键：被过滤的极小抖动碎段
         "merged_seed_clusters": merges,
+        "steep_dropped": steep_dropped,
         "attached_short_fragments": 0,
         "platforms": len(platforms),
         "flats": sum(not p["is_slope"] for p in platforms),

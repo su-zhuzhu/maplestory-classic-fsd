@@ -12,7 +12,10 @@
 直接输出 data/recordings/<map_name>.jsonl；同名文件**有则追加、无则新建**（不覆盖旧数据），追加段的时间 t
 自动接在文件已有最大 t 之后（间隔 APPEND_TIME_GAP_SEC），保证 build_map 按 t 排序/分段不会把两次录制混在一起。
 录制进程只读键盘钩子与提权游戏同权限才可靠，默认像 main.py 一样自动请求 UAC；--no-elevate 仅诊断用。
-debug.py 也复用本模块的 KeyState / MapRecordingWriter 做被动录制（同样不写任何视觉标注）。
+地图录制只由本脚本负责；debug.py 只做只读预览，不再录制地图、不监听键盘、不启动实时地图预览子进程。
+录制开始后默认用 live_map_preview.py 启动一个只读实时地图子进程：录制前已有记录推断为蓝色粗实线；
+本次追加记录单独推断为洋红虚线，并只画本次原始轨迹（普通点为小灰点，当前位置为大黄点+粗白外环）。
+--no-live-map 可关闭；子进程只读 JSONL，不抓屏/不发键/不写地图。
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ for _p in (SCRIPTS_DIR, PROJECT_ROOT):
 import config as cfg  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
 from elevation import relaunch_elevated  # noqa: E402
+from live_map_preview import LiveMapPreviewHandle, launch_live_map_preview  # noqa: E402
 from minimap_name import MinimapNameReader, sanitize_map_name  # noqa: E402
 from navigator import MinimapYellowDotProvider  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor  # noqa: E402
@@ -269,6 +273,11 @@ class MapRecordingWriter:
         if needs_newline:
             self._fh.write("\n")
             self._fh.flush()
+        # 实时预览的精确分界：本次第一条记录之前的全部字节（含为旧文件补的尾部换行）。
+        try:
+            self.baseline_bytes = int(self.path.stat().st_size)
+        except OSError:
+            self.baseline_bytes = 0
 
     @property
     def created(self) -> bool:
@@ -355,6 +364,7 @@ def run_record(args) -> int:
     ocr_fails = 0
     next_debug_at = 0.0
     writer: MapRecordingWriter | None = None
+    live_preview: LiveMapPreviewHandle | None = None
     out_path: Path | None = None
     idle_gate = IdleWriteGate(float(args.idle_hz))
     print(f"[record] 只读录制就绪（不发任何键）| {float(args.hz):g}Hz | 无视觉标注 | 地图名={'覆盖:' + override_name if override_name else '等待小地图OCR自动读取'}", flush=True)
@@ -405,6 +415,12 @@ def run_record(args) -> int:
                 else:
                     mode_txt = "新建"
                 print(f"[record] 小地图地图名=「{map_name}」 -> {out_path} | {mode_txt}", flush=True)
+                if not getattr(args, "no_live_map", False):
+                    live_preview = launch_live_map_preview(out_path, writer.baseline_bytes, map_name)
+                    if live_preview.error:
+                        print(f"[record] WARN 实时地图预览子进程启动失败（录制继续）：{live_preview.error}", file=sys.stderr, flush=True)
+                    elif live_preview.started:
+                        print(f"[record] 实时地图预览子进程已启动：蓝粗实线=已有推断，洋红虚线=本次补录推断，灰点=本次轨迹，黄点白环=当前位置（--no-live-map 可关闭）。", flush=True)
                 print("[record] 游戏在前台：开始录制。Ctrl+C 保存并退出。", flush=True)
             else:
                 if not in_game:
@@ -467,6 +483,8 @@ def run_record(args) -> int:
         print(f"[record] 录制异常终止：{type(exc).__name__}: {exc}；已保存 {lines} 行 -> {out_path if out_path is not None else '（未写盘）'}", file=sys.stderr, flush=True)
         return 1
     finally:
+        if live_preview is not None:
+            live_preview.stop()
         if writer is not None:
             try:
                 writer.close()
@@ -494,6 +512,7 @@ def main() -> int:
     parser.add_argument("--idle-hz", type=float, default=4.0, help="无按键且坐标连续不变时的心跳写盘频率（2~5Hz，默认4）；抓帧不降频")
     parser.add_argument("--debug", action="store_true", help="可选：每秒打印一行 名字牌=O/X 黄点=O/X x= y=（不影响录制帧率）")
     parser.add_argument("--out-dir", default=None, help="输出目录（默认 data/recordings）")
+    parser.add_argument("--no-live-map", action="store_true", help="关闭录制时自动弹出的只读实时地图子进程窗口")
     parser.add_argument("--no-elevate", action="store_true", help="诊断用：不提权（可能读不到提权游戏的按键）")
     # relaunch_elevated 会给管理员子进程追加 --pause-on-exit，让报错/结束信息留在新窗口；必须显式接收。
     parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
