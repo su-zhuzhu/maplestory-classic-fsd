@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""record_map / build_map 离线测试：不抓屏、不监听真实键盘、不发送按键；只在临时目录写合成日志/地图。"""
+"""record_map / build_learned_map 离线测试：不抓屏、不监听真实键盘、不发送按键；只在临时目录写合成日志/地图。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import build_map as bm  # noqa: E402
+import build_learned_map as bm  # noqa: E402
 import record_map as rm  # noqa: E402
 from navigator import Platform, load_map  # noqa: E402
 
@@ -256,7 +256,7 @@ class RopeFreeCollectionTests(unittest.TestCase):
         self.assertFalse({"visual_top_y", "visual_bottom_y", "avg_yolo_w", "needs_jump_grab", "launch_jump"} & set(r))
 
     def test_checked_in_map_comes_from_traversal_without_visual_rope_fields(self):
-        doc = json.loads((ROOT / "data" / "maps" / "魔法密林北郊.json").read_text(encoding="utf-8"))
+        doc = json.loads((ROOT / "data" / "learned_maps" / "魔法密林北郊.json").read_text(encoding="utf-8"))
         self.assertEqual(len(doc["ropes"]), 3)
         gone = {"visual_top_y", "visual_bottom_y", "avg_yolo_w", "needs_jump_grab", "launch_jump"}
         expected = {
@@ -443,7 +443,7 @@ class BuildMapTests(unittest.TestCase):
             self.assertEqual(len(platforms), 1)
             self.assertGreaterEqual(info["ignored_unqualified"], 1)
 
-    def test_cli_writes_map_json_preview_and_navigator_can_load(self):
+    def test_cli_writes_map_json_only_and_navigator_can_load(self):
         dt = 0.04
         recs = []
         t = 0.0
@@ -464,25 +464,23 @@ class BuildMapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             inp = _write(tmp, recs, name="测试坡_20261222_120000.jsonl")
-            out_dir = tmp / "maps"
-            r = subprocess.run([sys.executable, str(SCRIPTS / "build_map.py"), str(inp), "--out-dir", str(out_dir)], capture_output=True)
+            out_dir = tmp / "learned_maps"
+            r = subprocess.run([sys.executable, str(SCRIPTS / "build_learned_map.py"), str(inp), "--out-dir", str(out_dir)], capture_output=True)
             self.assertEqual(r.returncode, 0, r.stderr[:500])
             json_path = out_dir / "测试坡.json"
-            html_path = out_dir / "测试坡_preview.html"
             self.assertTrue(json_path.is_file())
-            self.assertTrue(html_path.is_file() and html_path.stat().st_size > 15000)
-            self.assertFalse((out_dir / "测试坡_preview.png").exists(), "不再生成 PNG 预览")
-            page = html_path.read_text(encoding="utf-8")
-            self.assertTrue(page.startswith("<!DOCTYPE html>"))
-            self.assertIn("测试坡 · 平台连通性多种视图对比", page)
-            self.assertIn("真实空间叠加图", page)
-            self.assertIn("分层拓扑有向图", page)
+            # build_learned_map 只写 learned JSON，不再生成任何预览 HTML/PNG。
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["测试坡.json"])
+            self.assertEqual(list(out_dir.glob("*.html")), [])
+            self.assertEqual(list(out_dir.glob("*.png")), [])
             doc = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(doc["map_name"], "测试坡")
             self.assertEqual(doc["coord_space"], "minimap")
             self.assertEqual(len(doc["platforms"]), 2)
             self.assertEqual(len(doc["ropes"]), 1)
+            self.assertTrue(all((p["source"], p["verified"]) == ("learned", True) for p in doc["platforms"]))
             rope = doc["ropes"][0]
+            self.assertEqual((rope["source"], rope["verified"]), ("learned", True))
             self.assertEqual((rope["y_top"], rope["y_bottom"], rope["top_y"], rope["bottom_y"]),
                              (rope["climb_top_y"], rope["climb_bottom_y"], rope["climb_top_y"], rope["climb_bottom_y"]))
             self.assertEqual(rope["attach_bottom_y"], 40.0)
@@ -491,7 +489,7 @@ class BuildMapTests(unittest.TestCase):
             for gone in ("visual_top_y", "visual_bottom_y", "needs_jump_grab", "avg_yolo_w", "launch_jump"):
                 self.assertNotIn(gone, rope)
             self.assertTrue(all("ropes" not in json.loads(line) for line in inp.read_text(encoding="utf-8").splitlines()))
-            # 平台/绳子定稿后连通图已由 build_map 写入产物；Navigator 加载即得到权威图，不在 init 现场建。
+            # 平台/绳子定稿后连通图已由 build_learned_map 写入产物；Navigator 加载即得到权威图，不在 init 现场建。
             self.assertIn("connectivity", doc)
             self.assertEqual(doc["connectivity"]["version"], 1)
             self.assertIsInstance(doc["connectivity"]["edges"], list)
@@ -510,38 +508,6 @@ class BuildMapTests(unittest.TestCase):
             kinds = {(e["from"], e["to"], e["kind"]) for e in doc["connectivity"]["edges"] if e["kind"].startswith("CLIMB")}
             self.assertEqual(kinds, {(lower.id, upper.id, "CLIMB_UP"), (upper.id, lower.id, "CLIMB_DOWN")})
 
-
-    def test_preview_html_is_self_contained_and_embeds_final_map_for_all_views(self):
-        import re
-        doc = json.loads((ROOT / "data" / "maps" / "魔法密林北郊.json").read_text(encoding="utf-8"))
-        conn = doc.get("connectivity")
-        self.assertIsInstance(conn, dict)
-        self.assertGreater(len(conn.get("edges") or []), 0)
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "preview.html"
-            bm.render_preview([], doc["platforms"], doc["ropes"], out, title="魔法密林北郊", connectivity=conn)
-            page = out.read_text(encoding="utf-8")
-        self.assertNotIn("__MAP_DATA__", page)
-        self.assertNotIn("__MAP_TITLE__", page)
-        self.assertNotRegex(page, r"<script[^>]+src=|<link[^>]+href=|@import|url\(['\"]?https?://")
-        m = re.search(r"^const MAP_DATA = (.*);\s*$", page, re.M)
-        self.assertIsNotNone(m)
-        embedded = json.loads(m.group(1))
-        self.assertEqual(embedded, doc)
-        # 四个视图并存；真实空间、分层有向图均由注入数据动态渲染，不含 demo 的魔法密林硬编码坐标。
-        for marker in ("1. 真实空间叠加图", "邻接矩阵", "3. 分层拓扑有向图", "纯平台/绳子骨架",
-                       "function drawSpatial", "function drawLayered", "const _bounds =", "const _gridStep =",
-                       "observed_jump", "inferred"):
-            self.assertIn(marker, page)
-        self.assertNotIn("p14 / p15 高度贴合易抖动", page)
-        self.assertNotIn("const minX = 6, maxX = 132", page)
-        # HTML 转义与脚本闭合安全：任意地图名不能注入标签或提前结束 data script。
-        with tempfile.TemporaryDirectory() as td:
-            evil = Path(td) / "evil.html"
-            bm.render_preview([], doc["platforms"], doc["ropes"], evil, title="</script><b>x&y</b>", connectivity=conn)
-            text = evil.read_text(encoding="utf-8")
-        self.assertIn("<title>&lt;/script&gt;&lt;b&gt;x&amp;y&lt;/b&gt;", text)
-        self.assertEqual(text.count("</script>"), 1)
 
     def test_no_bottom_floor_connectivity_guess_two_walked_ends_stay_separate(self):
         """删除底部连通推断：即使中间有绳底落在同层，也只输出实际持续2s走过的左右两段平地，不跨空档造整条底地板。"""
@@ -607,17 +573,18 @@ class BuildMapTests(unittest.TestCase):
                 _write(rec_dir, recs, name=f"{name}.jsonl")
             _write(rec_dir / "_invalid", [_rec(0.0, 10.0, 20.0)], name="不应生成.jsonl")
             buf = io.StringIO()
-            argv = ["build_map.py"]  # 无 input 参数
-            with mock.patch.object(bm.cfg, "DATA_DIR", data_dir), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(buf):
+            argv = ["build_learned_map.py"]  # 无 input 参数
+            learned_dir = data_dir / "learned_maps"
+            with mock.patch.object(bm.cfg, "DATA_DIR", data_dir), mock.patch.object(bm.cfg, "LEARNED_MAPS_DIR", learned_dir), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(buf):
                 rc = bm.main()
             log = buf.getvalue()
             self.assertEqual(rc, 0, log)
-            maps = sorted(p.name for p in (data_dir / "maps").glob("*.json"))
+            maps = sorted(p.name for p in learned_dir.glob("*.json"))
             self.assertEqual(maps, ["乙图.json", "甲图.json"])
-            self.assertTrue((data_dir / "maps" / "甲图_preview.html").is_file())
-            self.assertTrue((data_dir / "maps" / "乙图_preview.html").is_file())
-            self.assertEqual(list((data_dir / "maps").glob("*.png")), [], "批处理也不再写预览 PNG")
-            self.assertFalse((data_dir / "maps" / "不应生成.json").exists())
+            self.assertEqual(list(learned_dir.glob("*.html")), [], "learned 构建器不再生成预览 HTML")
+            self.assertEqual(list(learned_dir.glob("*.png")), [], "批处理也不写 PNG")
+            self.assertFalse((learned_dir / "不应生成.json").exists())
+            self.assertFalse((data_dir / "maps").exists(), "学习阶段不得直接写运行时 data/maps")
             self.assertIn("批量完成", log)
             # 指定目录等价于该目录全部（忽略子目录）；显式单文件仍可用
             self.assertEqual([p.name for p in bm.discover_recordings(rec_dir)], ["乙图.jsonl", "甲图.jsonl"])
@@ -632,7 +599,7 @@ class BuildMapTests(unittest.TestCase):
             _write(rec_dir, [_rec(0.0, 10.0, 40.0)], name="a.jsonl")
             _write(rec_dir, [_rec(0.0, 10.0, 40.0)], name="b.jsonl")
             err = io.StringIO()
-            with mock.patch.object(bm.cfg, "DATA_DIR", data_dir), mock.patch.object(sys, "argv", ["build_map.py", "--name", "x"]), contextlib.redirect_stderr(err):
+            with mock.patch.object(bm.cfg, "DATA_DIR", data_dir), mock.patch.object(sys, "argv", ["build_learned_map.py", "--name", "x"]), contextlib.redirect_stderr(err):
                 with self.assertRaises(SystemExit) as cm:
                     bm.main()
             self.assertEqual(cm.exception.code, 2)

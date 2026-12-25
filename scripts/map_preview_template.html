@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>__MAP_TITLE__ · 平台连通性多种视图对比</title>
+<title>__MAP_TITLE__</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -18,6 +18,7 @@
     --accent: #a78bfa;
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -25,40 +26,73 @@
     color: var(--text);
     display: flex;
     flex-direction: column;
-    min-height: 100vh;
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
   }
+  header, .controls { flex: 0 0 auto; }
   header {
-    padding: 14px 20px;
+    padding: 10px 18px;
     background: var(--panel);
     border-bottom: 1px solid var(--panel-border);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    justify-content: flex-start;
+    gap: 8px 14px;
   }
   header h1 {
     margin: 0;
     font-size: 16px;
     font-weight: 600;
     letter-spacing: 0.2px;
+    white-space: nowrap;
   }
   .stats {
     font-size: 12px;
     color: var(--muted);
     display: flex;
-    gap: 14px;
+    gap: 6px 14px;
     flex-wrap: wrap;
+    margin-left: auto;
+    justify-content: flex-end;
   }
+  /* 合成图 / 底图 / 自学习图导航并入顶部菜单栏，紧凑横排。 */
+  .mode-bar {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    align-items: center;
+  }
+  .mode-btn {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--panel-border);
+    background: #131d31;
+    color: var(--muted);
+    text-decoration: none;
+    transition: all .15s;
+    white-space: nowrap;
+  }
+  .mode-btn:hover { border-color: #64748b; color: var(--text); }
+  .mode-btn.active { background: #1e3a5f; border-color: #38bdf8; color: #fff; box-shadow: inset 0 0 0 1px rgba(56,189,248,.35); }
+  .mode-btn .m-title { font-size: 13px; font-weight: 700; }
+  .mode-btn .m-sub { display: none; }
   .controls {
-    padding: 10px 20px;
+    padding: 8px 18px;
     background: #162032;
     border-bottom: 1px solid var(--panel-border);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px 10px;
   }
   .tabs, .filters {
     display: flex;
@@ -99,27 +133,45 @@
     width: 9px; height: 9px; border-radius: 50%; display: inline-block;
   }
   main {
-    flex: 1;
+    flex: 1 1 auto;
     display: grid;
-    grid-template-columns: 1fr 290px;
-    min-height: 580px;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    min-height: 0;
+    overflow: hidden;
+    align-items: stretch;
   }
   @media (max-width: 980px) {
-    main { grid-template-columns: 1fr; }
+    main { grid-template-columns: minmax(0, 1fr) 240px; }
   }
+  /* 左栏永不滚动：stage-box 占用标题/工具栏之外的全部可用空间，SVG 由 fitStageBox() 等比缩放到框内。 */
   .canvas-wrap {
     position: relative;
-    padding: 16px;
+    padding: 10px 16px 8px;
     display: flex;
     flex-direction: column;
     align-items: center;
+    justify-content: flex-start;
+    overflow: hidden;
+    min-width: 0;
+    min-height: 0;
+  }
+  .stage-box {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    align-items: center;
     justify-content: center;
-    overflow: auto;
+    overflow: hidden;
+    position: relative;
   }
   svg#stage {
     width: 100%;
-    max-width: 1080px;
-    height: auto;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    flex: 0 0 auto;
     background: #0b1220;
     border: 1px solid var(--panel-border);
     border-radius: 10px;
@@ -132,9 +184,13 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    min-height: 0;
+    height: 100%;
     overflow-y: auto;
-    max-height: calc(100vh - 110px);
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
   }
+  .sidebar > .card { flex: 0 0 auto; }
   .card {
     background: #0f172a;
     border: 1px solid var(--panel-border);
@@ -204,7 +260,8 @@
     font-weight: 700;
   }
   .hint {
-    margin-top: 8px;
+    flex: 0 0 auto;
+    margin-top: 6px;
     font-size: 12px;
     color: var(--muted);
     text-align: center;
@@ -238,6 +295,7 @@
   table.matrix td.cell:hover { outline: 2px solid #fff; z-index: 2; position: relative; }
   .matrix-wrap {
     width: 100%;
+    height: 100%;
     overflow: auto;
     padding: 8px;
     display: none;
@@ -260,34 +318,77 @@
     border-radius: 0 4px 4px 0;
     margin-bottom: 6px;
   }
+  .info-item {
+    font-size: 12px;
+    line-height: 1.55;
+    padding: 6px 8px;
+    border-left: 3px solid var(--accent);
+    background: rgba(167,139,250,.08);
+    border-radius: 0 4px 4px 0;
+    margin-bottom: 6px;
+    color: #cbd5e1;
+  }
+  .bg-chip input[type="range"] { width: 92px; accent-color: var(--accent); }
+  #stage image { pointer-events: none; }
+  #stage .ov-line { fill: none; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; transition: opacity .12s; }
+  #stage .ov-hit { fill: none; stroke: transparent; vector-effect: non-scaling-stroke; cursor: pointer; }
+  #stage .ov-rope { fill: none; vector-effect: non-scaling-stroke; stroke-linecap: round; }
+  #stage .ov-cap { vector-effect: non-scaling-stroke; }
+  #stage .ov-label-bg { fill: #0b1220; fill-opacity: .88; stroke-width: 1; vector-effect: non-scaling-stroke; }
+  #stage .ov-label { font-size: 12px; font-weight: 700; text-anchor: middle; pointer-events: none; }
+  .overlay-legend {
+    flex: 0 0 auto;
+    display: none;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 7px;
+    justify-content: center;
+  }
+  .overlay-legend .sw { display:inline-block; width:22px; height:0; border-top:3px solid #22d3ee; border-radius:2px; vertical-align:middle; margin-right:4px; }
+  .overlay-legend .sw.fallback { border-top:3px dashed #fbbf24; }
+  .overlay-legend .sw.rope { border-top-color:#34d399; }
+  .overlay-legend .sw.rope.fallback { border-top-color:#fb923c; border-top-style:dashed; }
 </style>
 </head>
 <body>
 <header>
-  <h1>__MAP_TITLE__ · 平台连通性多种视图对比</h1>
+  <h1>__MAP_TITLE__</h1>
+  <nav class="mode-bar" id="modeBar" aria-label="地图三视图"></nav>
   <div class="stats" id="statsBar"></div>
 </header>
 
 <div class="controls">
   <div class="tabs">
-    <button class="tab active" data-view="spatial">1. 真实空间叠加图</button>
+    <button class="tab active" id="overlayTab" data-view="overlay" style="display:none">原图叠加核查</button>
+    <button class="tab active" id="spatialTab" data-view="spatial">1. 真实空间叠加图</button>
     <button class="tab" data-view="matrix" id="matrixTab">2. 邻接矩阵</button>
-    <button class="tab" data-view="layered">3. 分层拓扑有向图</button>
+    <button class="tab" id="layeredTab" data-view="layered">3. 分层拓扑有向图</button>
     <button class="tab" data-view="geometry">4. 纯平台/绳子骨架</button>
   </div>
-  <div class="filters">
-    <label class="chip"><input type="checkbox" id="fltJump" checked /><span class="dot" style="background:var(--jump)"></span>JUMP_UP</label>
-    <label class="chip"><input type="checkbox" id="fltDrop" checked /><span class="dot" style="background:var(--drop)"></span>DROP_DOWN</label>
-    <label class="chip"><input type="checkbox" id="fltClimb" checked /><span class="dot" style="background:var(--climb)"></span>CLIMB</label>
-    <label class="chip"><input type="checkbox" id="fltOutOnly" />仅看选中出发边</label>
+  <div class="filters" id="edgeFilters">
+    <label class="chip edge-chip"><input type="checkbox" id="fltJump" checked /><span class="dot" style="background:var(--jump)"></span>JUMP_UP</label>
+    <label class="chip edge-chip"><input type="checkbox" id="fltDrop" checked /><span class="dot" style="background:var(--drop)"></span>DROP_DOWN</label>
+    <label class="chip edge-chip"><input type="checkbox" id="fltClimb" checked /><span class="dot" style="background:var(--climb)"></span>CLIMB</label>
+    <label class="chip edge-chip"><input type="checkbox" id="fltOutOnly" />仅看选中出发边</label>
+    <label class="chip bg-chip" id="bgOpacityChip" style="display:none"><input type="range" id="bgOpacity" min="10" max="100" step="5" /><span id="bgOpacityVal"></span></label>
     <button class="tab" id="btnClear" style="padding:4px 9px;font-size:12px;">清除选中</button>
   </div>
 </div>
 
 <main>
   <div class="canvas-wrap">
-    <svg id="stage" viewBox="0 0 1080 640"></svg>
-    <div class="matrix-wrap" id="matrixWrap"></div>
+    <div class="stage-box" id="stageBox">
+      <svg id="stage" viewBox="0 0 1080 640"></svg>
+      <div class="matrix-wrap" id="matrixWrap"></div>
+    </div>
+    <div class="overlay-legend" id="overlayLegend">
+      <span><i class="sw"></i>已验证实测平台（实线）</span>
+      <span><i class="sw fallback"></i>未验证 init 回退（虚线）</span>
+      <span><i class="sw rope"></i>已验证实测绳</span>
+      <span><i class="sw rope fallback"></i>未验证 init 绳</span>
+    </div>
     <div class="hint" id="viewHint">点击任意平台或右侧按钮，可单独高亮该平台的入边/出边并查看详情</div>
   </div>
   <aside class="sidebar">
@@ -307,21 +408,81 @@
 </main>
 
 <script>
-const MAP_DATA = __MAP_DATA__;
+const MAP_PACKAGE = __MAP_DATA__;
 
-const platforms = MAP_DATA.platforms;
+// 唯一地图预览模板：一个 HTML 同时内嵌三份数据 —— 合成图(maps/final) / 底图(init_maps) / 自学习图(learned_maps)。
+// 顶部按钮通过 location.hash 切换当前数据（#fused 默认、#init、#learned）；页面按选中数据重建全部视图。
+// 选中后在本地按 mode 归一字段（init 用 polyline/y_top，runtime 用 points/top_y），不改写嵌入 JSON。
+const PACKAGE_MODES = Array.isArray(MAP_PACKAGE.modes) ? MAP_PACKAGE.modes : [];
+const HASH_MODE = decodeURIComponent((window.location.hash || "").replace(/^#/, ""));
+const MODE_KEY = PACKAGE_MODES.some(m => m.key === HASH_MODE) ? HASH_MODE : (MAP_PACKAGE.default_mode || (PACKAGE_MODES[0] && PACKAGE_MODES[0].key));
+const ACTIVE_MODE = PACKAGE_MODES.find(m => m.key === MODE_KEY) || { key: MODE_KEY, label: MODE_KEY, source: "" };
+const MAP_DATA = ACTIVE_MODE.data;
+document.getElementById("modeBar").innerHTML = PACKAGE_MODES.map(m =>
+  `<a class="mode-btn${m.key === MODE_KEY ? " active" : ""}" href="#${m.key}" data-mode="${m.key}"><span class="m-title">${m.label}</span><span class="m-sub">${m.source}</span></a>`
+).join("");
+document.querySelector("header h1").textContent = `${MAP_PACKAGE.title} · ${ACTIVE_MODE.label}`;
+document.title = `${MAP_PACKAGE.title} · ${ACTIVE_MODE.label}`;
+window.addEventListener("hashchange", () => window.location.reload());
+const MODE = MAP_DATA.mode || MODE_KEY;
+const PREVIEW = MAP_DATA.preview || {};
+const BACKGROUND = (PREVIEW.background && PREVIEW.background.src) ? PREVIEW.background : null;
+const hasGraph = !!(MAP_DATA.connectivity && Array.isArray(MAP_DATA.connectivity.edges));
+const _isNum = v => typeof v === "number" && Number.isFinite(v);
+function _pointYAt(pts, x) {
+  if (x <= pts[0][0]) return pts[0][1];
+  if (x >= pts[pts.length - 1][0]) return pts[pts.length - 1][1];
+  for (let i = 1; i < pts.length; i++) {
+    if (x <= pts[i][0]) {
+      const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+      return x1 === x0 ? y0 : y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+const platforms = (MAP_DATA.platforms || []).map((raw, idx) => {
+  let pts = Array.isArray(raw.points) && raw.points.length >= 2 ? raw.points : (Array.isArray(raw.polyline) ? raw.polyline : null);
+  if (!pts) pts = [[Number(raw.x1), Number(raw.y)], [Number(raw.x2), Number(raw.y)]];
+  pts = pts.map(q => [Number(q[0]), Number(q[1])]).sort((a, b) => a[0] - b[0]);
+  const xs = pts.map(q => q[0]), ys = pts.map(q => q[1]);
+  const x1 = Number.isFinite(Number(raw.x1)) ? Number(raw.x1) : xs[0];
+  const x2 = Number.isFinite(Number(raw.x2)) ? Number(raw.x2) : xs[xs.length - 1];
+  const yMin = _isNum(raw.y_min) ? raw.y_min : Math.min(...ys);
+  const yMax = _isNum(raw.y_max) ? raw.y_max : Math.max(...ys);
+  const y = _isNum(raw.y) ? raw.y : _pointYAt(pts, (x1 + x2) / 2);
+  const id = String(raw.id ?? `p${idx}`);
+  return Object.assign({}, raw, {
+    id, points: pts, x1, x2, x_min: _isNum(raw.x_min) ? raw.x_min : x1, x_max: _isNum(raw.x_max) ? raw.x_max : x2,
+    y, y_min: yMin, y_max: yMax, is_slope: raw.is_slope !== undefined ? !!raw.is_slope : (yMax - yMin > 0.01),
+    source: raw.source || (MODE === "learned" ? "learned" : (MODE === "init" ? "v6_cold_start" : "")),
+    verified: raw.verified !== undefined ? !!raw.verified : MODE === "learned",
+    origin_id: raw.origin_id ?? raw.id ?? id,
+  });
+});
 const pMap = Object.fromEntries(platforms.map(p => [p.id, p]));
-const ropes = MAP_DATA.ropes;
-const rawEdges = MAP_DATA.connectivity.edges;
+const ropes = (MAP_DATA.ropes || []).map((raw, idx) => {
+  const yt = Number(raw.y_top ?? raw.top_y), yb = Number(raw.y_bottom ?? raw.bottom_y);
+  const id = String(raw.id ?? `r${idx}`);
+  return Object.assign({}, raw, {
+    id, x: Number(raw.x), y_top: yt, y_bottom: yb, top_y: raw.top_y ?? yt, bottom_y: raw.bottom_y ?? yb,
+    attach_top_y: raw.attach_top_y !== undefined && raw.attach_top_y !== null ? Number(raw.attach_top_y) : null,
+    attach_bottom_y: raw.attach_bottom_y !== undefined && raw.attach_bottom_y !== null ? Number(raw.attach_bottom_y) : null,
+    source: raw.source || (MODE === "learned" ? "learned" : (MODE === "init" ? "v6_cold_start" : "")),
+    verified: raw.verified !== undefined ? !!raw.verified : MODE === "learned",
+    origin_id: raw.origin_id ?? raw.id ?? id,
+  });
+});
+const rawEdges = hasGraph ? MAP_DATA.connectivity.edges : [];
 
 const state = {
-  view: "spatial",
+  view: BACKGROUND ? "overlay" : "spatial",
   selected: null,
   showJump: true,
   showDrop: true,
   showClimb: true,
   outOnly: false,
   selectedPair: null,
+  bgOpacity: BACKGROUND && Number.isFinite(Number(BACKGROUND.opacity)) ? Math.round(Math.min(1, Math.max(0.05, Number(BACKGROUND.opacity))) * 100) : 50,
 };
 
 const PALETTE = [
@@ -364,12 +525,47 @@ const cntJump = rawEdges.filter(e => e.kind === "JUMP_UP").length;
 const cntDrop = rawEdges.filter(e => e.kind === "DROP_DOWN").length;
 const cntClimb = rawEdges.filter(e => e.kind.startsWith("CLIMB")).length;
 document.getElementById("matrixTab").textContent = `2. ${platforms.length}×${platforms.length} 邻接矩阵`;
-document.getElementById("statsBar").innerHTML = `
-  <span>平台 <b>${platforms.length}</b></span>
-  <span>绳子 <b>${ropes.length}</b></span>
-  <span>最终边 <b>${rawEdges.length}</b>（J:${cntJump} / D:${cntDrop} / C:${cntClimb}；观察跳跃 ${rawEdges.filter(e => e.evidence === "observed_jump").length} / 推断 ${rawEdges.filter(e => e.evidence === "inferred").length}）</span>
-  <span>有向点对 <b>${pairMap.size}</b></span>
-`;
+const verifiedPlatforms = platforms.filter(p => p.verified);
+const fallbackPlatforms = platforms.filter(p => !p.verified);
+const verifiedRopes = ropes.filter(r => r.verified);
+const fallbackRopes = ropes.filter(r => !r.verified);
+let statsHtml = `<span>平台 <b>${platforms.length}</b></span><span>绳子 <b>${ropes.length}</b></span>`;
+if (MODE !== "learned") {
+  const modeName = MODE === "init" ? "init 冷启动底图" : "融合成图";
+  statsHtml += `<span><b>${modeName}</b></span><span>已验证(实测) <b>${verifiedPlatforms.length}</b> 平台 / <b>${verifiedRopes.length}</b> 绳</span><span>未验证 init 回退 <b>${fallbackPlatforms.length}</b> 平台 / <b>${fallbackRopes.length}</b> 绳</span>`;
+}
+if (hasGraph) {
+  statsHtml += `<span>最终边 <b>${rawEdges.length}</b>（J:${cntJump} / D:${cntDrop} / C:${cntClimb}；观察跳跃 ${rawEdges.filter(e => e.evidence === "observed_jump").length} / 推断 ${rawEdges.filter(e => e.evidence === "inferred").length}）</span><span>有向点对 <b>${pairMap.size}</b></span>`;
+} else {
+  statsHtml += `<span>尚无连通图（init 仅冷启动底图，待实测融合）</span>`;
+}
+document.getElementById("statsBar").innerHTML = statsHtml;
+
+// 能力按数据自动裁剪：有背景才显示“原图叠加核查”；有 connectivity 才显示图/矩阵/边筛选。
+const overlayTab = document.getElementById("overlayTab");
+const spatialTab = document.getElementById("spatialTab");
+overlayTab.style.display = BACKGROUND ? "" : "none";
+overlayTab.classList.toggle("active", state.view === "overlay");
+spatialTab.classList.toggle("active", state.view === "spatial");
+if (!hasGraph) {
+  document.getElementById("matrixTab").style.display = "none";
+  document.getElementById("layeredTab").style.display = "none";
+  spatialTab.style.display = "none";
+  document.querySelectorAll(".edge-chip").forEach(node => { node.style.display = "none"; });
+}
+const bgChip = document.getElementById("bgOpacityChip");
+const bgSlider = document.getElementById("bgOpacity");
+const bgValue = document.getElementById("bgOpacityVal");
+if (BACKGROUND) {
+  bgChip.style.display = "inline-flex";
+  bgSlider.value = String(state.bgOpacity);
+  bgValue.textContent = `背景 ${state.bgOpacity}%`;
+  bgSlider.oninput = () => {
+    state.bgOpacity = Number(bgSlider.value);
+    bgValue.textContent = `背景 ${state.bgOpacity}%`;
+    if (state.view === "overlay") render();
+  };
+}
 
 // Auto warnings: drop range near rope, and platform midpoint overlaps
 const warnings = [];
@@ -380,7 +576,8 @@ for (const e of rawEdges) {
       for (const r of ropes) {
         const srcP = pMap[e.from];
         if (!srcP) continue;
-        const closeY = srcP.y_min <= r.attach_bottom_y + 2 && srcP.y_max >= r.attach_top_y - 2;
+        const rTop = r.attach_top_y ?? r.y_top, rBottom = r.attach_bottom_y ?? r.y_bottom;
+        const closeY = srcP.y_min <= rBottom + 2 && srcP.y_max >= rTop - 2;
         if (closeY && Math.abs(mid - r.x) < 3.0) {
           warnings.push(`<b>${e.from}→${e.to}</b> 下跳区间 [${x1.toFixed(1)}, ${x2.toFixed(1)}] 贴近绳 <b>${r.id}</b> (x=${r.x.toFixed(2)})，实机易挂绳`);
         }
@@ -405,11 +602,13 @@ for (const item of pairMap.values()) {
   degOut[item.from]++; degIn[item.to]++;
 }
 const islands = platforms.filter(p => degIn[p.id] === 0 || degOut[p.id] === 0).map(p => `${p.id}(入${degIn[p.id]}/出${degOut[p.id]})`);
-const warnHtml = [
-  ...overlaps.map(t => `<div class="warn-item">${t}</div>`),
-  ...warnings.slice(0, 6).map(t => `<div class="warn-item" style="border-left-color:#fbbf24;background:rgba(251,191,36,.08)">${t}</div>`),
-  islands.length ? `<div class="warn-item">存在入/出度为 0 的平台：${islands.join(", ")}</div>` : `<div class="detail-text" style="color:#34d399;margin-top:4px;">✓ 所有 ${platforms.length} 个平台均有入边和出边，无孤岛或死胡同。</div>`
-].join("");
+const warnHtml = !hasGraph
+  ? `<div class="info-item"><b>init 冷启动底图</b>：仅包含从高清 WebP 提取的 <b>${platforms.length}</b> 条平台折线与 <b>${ropes.length}</b> 根悬垂绳，全部 source=<code>v6_cold_start</code> / verified=<code>false</code>。<br>尚无 connectivity；经实机录轨迹生成 learned 并由 build_map 融合后才会产生连通边与已验证项。</div>`
+  : [
+      ...overlaps.map(t => `<div class="warn-item">${t}</div>`),
+      ...warnings.slice(0, 6).map(t => `<div class="warn-item" style="border-left-color:#fbbf24;background:rgba(251,191,36,.08)">${t}</div>`),
+      islands.length ? `<div class="warn-item">存在入/出度为 0 的平台：${islands.join(", ")}</div>` : `<div class="detail-text" style="color:#34d399;margin-top:4px;">✓ 所有 ${platforms.length} 个平台均有入边和出边，无孤岛或死胡同。</div>`
+    ].join("");
 document.getElementById("warnBox").innerHTML = warnHtml;
 
 // Platform quick buttons
@@ -475,7 +674,13 @@ function renderDetail() {
     }).join("");
     return `<div class="edge-row" style="cursor:pointer" onclick="selectPair('${x.from}','${x.to}')"><span>${arrow} <b>${target}</b></span><span>${badges}</span></div>`;
   };
-  box.innerHTML = `
+  const provColor = p.verified ? "#22d3ee" : "#fbbf24";
+  const prov = `<div style="color:${provColor};margin-bottom:6px;font-size:11.5px;">source=${p.source || "?"} · verified=${p.verified} · origin=${p.origin_id || p.id}</div>`;
+  if (!hasGraph) {
+    box.innerHTML = prov + `<div style="margin-bottom:6px"><b>${p.id}</b> · x=[${p.x1.toFixed(1)}, ${p.x2.toFixed(1)}] · y 范围 [${p.y_min.toFixed(2)}, ${p.y_max.toFixed(2)}] ${MAP_DATA.coord_space || ""}</div><div style="color:var(--muted)">init 冷启动项尚无实测连通图；该几何仅作未验证回退。</div>`;
+    return;
+  }
+  box.innerHTML = prov + `
     <div style="margin-bottom:6px"><b>${p.id}</b> · x=[${p.x1.toFixed(1)}, ${p.x2.toFixed(1)}] · y=${p.y.toFixed(2)} ${p.is_slope ? "(斜坡)" : "(平)"}</div>
     <div style="color:var(--muted);margin:6px 0 3px;">出边 (${outEdges.length})：</div>
     <div class="edge-list">${outEdges.map(x => fmtPair(x, "→", x.to)).join("") || "无"}</div>
@@ -599,17 +804,21 @@ function drawSpatial(svg, withEdges) {
 
   // Ropes
   for (const r of ropes) {
-    svg.appendChild(el("line", {
-      x1: sx(r.x), y1: sy(r.attach_top_y), x2: sx(r.x), y2: sy(r.attach_bottom_y),
-      stroke: "#34d399", "stroke-width": 4, "stroke-opacity": 0.45, "stroke-dasharray": "4,3"
-    }));
+    const ropeCol = r.verified === false ? "#fb923c" : "#34d399";
+    const ropeText = r.verified === false ? "#fdba74" : "#6ee7b7";
+    if (r.attach_top_y !== null && r.attach_bottom_y !== null) {
+      svg.appendChild(el("line", {
+        x1: sx(r.x), y1: sy(r.attach_top_y), x2: sx(r.x), y2: sy(r.attach_bottom_y),
+        stroke: ropeCol, "stroke-width": 4, "stroke-opacity": 0.45, "stroke-dasharray": "4,3"
+      }));
+    }
     svg.appendChild(el("line", {
       x1: sx(r.x), y1: sy(r.y_top), x2: sx(r.x), y2: sy(r.y_bottom),
-      stroke: "#34d399", "stroke-width": 5, "stroke-linecap": "round"
+      stroke: ropeCol, "stroke-width": 5, "stroke-linecap": "round", "stroke-dasharray": r.verified === false ? "6,4" : "none"
     }));
     svg.appendChild(el("text", {
       x: sx(r.x) + 8, y: sy((r.y_top + r.y_bottom) / 2),
-      fill: "#6ee7b7", "font-size": 11, "font-weight": 700
+      fill: ropeText, "font-size": 11, "font-weight": 700
     }, r.id));
   }
 
@@ -638,6 +847,72 @@ function drawSpatial(svg, withEdges) {
       "font-size": 10, "font-weight": 700, "text-anchor": "middle"
     }, p.id));
     grp.addEventListener("click", () => selectPlatform(state.selected === p.id ? null : p.id));
+    svg.appendChild(grp);
+  });
+}
+
+// 原图叠加核查（init / fused）：可选淡化背景 + 来源着色。init 坐标为 WebP px；fused 为 minimap 绝对 px，
+// 通过 preview.background.transform 逆变换回 WebP px 后直接铺在 <image> 上，不经过 1080×640 坐标投影。
+function drawOverlay(svg) {
+  const bg = BACKGROUND;
+  const bw = Number(bg.width), bh = Number(bg.height);
+  svg.setAttribute("viewBox", `0 0 ${bw} ${bh}`);
+  const tf = bg.transform || null;
+  const toBg = tf
+    ? (x, y) => [(x - tf.origin_x) * tf.webp_px_per_minimap_px, (y - tf.origin_y) * tf.webp_px_per_minimap_px]
+    : (x, y) => [x, y];
+  svg.appendChild(el("image", {
+    href: encodeURI(bg.src), x: 0, y: 0, width: bw, height: bh,
+    opacity: (state.bgOpacity / 100).toFixed(2), preserveAspectRatio: "xMidYMid meet",
+  }));
+  const sel = state.selected;
+
+  // 绳：已验证实测=实线绿；未验证 init=橙色虚线。画在平台下层。
+  for (const r of ropes) {
+    const [x1, y1] = toBg(r.x, r.y_top), [x2, y2] = toBg(r.x, r.y_bottom);
+    const col = r.verified ? "#34d399" : "#fb923c";
+    const grp = el("g", { opacity: sel ? 0.35 : 1 });
+    grp.appendChild(el("line", {
+      class: "ov-rope", x1: x1.toFixed(2), y1: y1.toFixed(2), x2: x2.toFixed(2), y2: y2.toFixed(2),
+      stroke: col, "stroke-width": r.verified ? 3.2 : 2.4, "stroke-dasharray": r.verified ? "none" : "7 5",
+    }));
+    if (r.verified) {
+      grp.appendChild(el("circle", { class: "ov-cap", cx: x1.toFixed(2), cy: y1.toFixed(2), r: 3.4, fill: col, stroke: "#064e3b", "stroke-width": 0.8 }));
+      grp.appendChild(el("circle", { class: "ov-cap", cx: x2.toFixed(2), cy: y2.toFixed(2), r: 3.4, fill: col, stroke: "#064e3b", "stroke-width": 0.8 }));
+    }
+    grp.appendChild(el("title", {}, `${r.id} · ${r.source} · verified=${r.verified} · origin=${r.origin_id} · x=${r.x}, y=${r.y_top}..${r.y_bottom}`));
+    svg.appendChild(grp);
+  }
+
+  // 平台：已验证实测=青色实线；未验证 init=琥珀色虚线；选中项加标签并保持高亮，其余淡化。
+  platforms.forEach((p, idx) => {
+    const col = p.verified ? "#22d3ee" : "#fbbf24";
+    const pts = p.points.map(q => { const [x, y] = toBg(q[0], q[1]); return `${x.toFixed(2)},${y.toFixed(2)}`; }).join(" ");
+    const isSel = sel === p.id;
+    const dim = sel && !isSel;
+    const grp = el("g", { opacity: dim ? 0.18 : 1 });
+    grp.appendChild(el("polyline", {
+      class: "ov-line", points: pts, stroke: "#020617", "stroke-opacity": 0.55,
+      "stroke-width": p.verified ? 5.2 : 4.2,
+    }));
+    grp.appendChild(el("polyline", {
+      class: "ov-line", points: pts, stroke: isSel ? "#ffffff" : col,
+      "stroke-width": isSel ? (p.verified ? 3.8 : 3.2) : (p.verified ? 2.8 : 2.1),
+      "stroke-dasharray": p.verified ? "none" : "8 5",
+    }));
+    const hit = el("polyline", { class: "ov-hit", points: pts, "stroke-width": 14 });
+    hit.addEventListener("click", () => selectPlatform(state.selected === p.id ? null : p.id));
+    grp.appendChild(hit);
+    grp.appendChild(el("title", {}, `${p.id} · ${p.source} · verified=${p.verified} · origin=${p.origin_id} · ${p.points.length} 顶点${MODE === "fused" ? (p.verified ? " · 实测" : " · init 回退") : ""}`));
+    if (isSel) {
+      const mid = pMid(p);
+      const [lx, ly] = toBg(mid[0], mid[1]);
+      const label = p.id;
+      const lw = Math.max(38, label.length * 7.4 + 16), lh = 18;
+      const topY = ly - 26;
+      grp.appendChild(el("rect", { class: "ov-label-bg", x: (lx - lw / 2).toFixed(2), y: topY.toFixed(2), width: lw.toFixed(1), height: lh, rx: 4, stroke: col }));
+      grp.appendChild(el("text", { class: "ov-label", x: lx.toFixed(2), y: (topY + 13).toFixed(2), fill: "#f8fafc" }, label));
+    }
     svg.appendChild(grp);
   });
 }
@@ -764,12 +1039,41 @@ function drawMatrix() {
   });
 }
 
+// 左栏等比适配：只按 viewBox 宽高比缩放 SVG 的 CSS 盒到 stageBox 可用宽/高的较小者；
+// 不滚动左栏、不拉伸图形；右侧 sidebar 独立 overflow-y:auto。
+function fitStageBox() {
+  const svg = document.getElementById("stage");
+  const box = document.getElementById("stageBox");
+  if (!svg || !box || svg.style.display === "none") return;
+  const rect = box.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const vb = svg.viewBox && svg.viewBox.baseVal ? svg.viewBox.baseVal : null;
+  const aspect = vb && vb.width > 0 && vb.height > 0 ? vb.width / vb.height : 1080 / 640;
+  let w = rect.width, h = w / aspect;
+  if (h > rect.height) { h = rect.height; w = h * aspect; }
+  svg.style.width = `${Math.max(1, Math.floor(w * 100) / 100)}px`;
+  svg.style.height = `${Math.max(1, Math.floor(h * 100) / 100)}px`;
+}
+
 function render() {
   const svg = document.getElementById("stage");
   const mWrap = document.getElementById("matrixWrap");
+  const legend = document.getElementById("overlayLegend");
   const hint = document.getElementById("viewHint");
   svg.innerHTML = "";
+  legend.style.display = "none";
 
+  if (state.view === "overlay" && BACKGROUND) {
+    mWrap.style.display = "none";
+    svg.style.display = "block";
+    drawOverlay(svg);
+    legend.style.display = "flex";
+    hint.textContent = MODE === "init"
+      ? `原图叠加核查：背景为 data/maps/images 原 WebP（当前淡化 ${state.bgOpacity}%）。虚线=未验证 init 平台/绳；可拖动“背景”滑块调整淡化，点击平台查看溯源，其余视图看纯几何骨架。`
+      : `融合成图叠加核查：背景为原 WebP（当前淡化 ${state.bgOpacity}%）。青色实线/绿色实线=learned 已验证实测项；琥珀/橙色虚线=init 未验证回退项；可拖动“背景”滑块调整淡化。`;
+    fitStageBox();
+    return;
+  }
   if (state.view === "matrix") {
     svg.style.display = "none";
     mWrap.style.display = "block";
@@ -778,16 +1082,22 @@ function render() {
   } else {
     mWrap.style.display = "none";
     svg.style.display = "block";
+    svg.setAttribute("viewBox", "0 0 1080 640");
     if (state.view === "spatial") {
       drawSpatial(svg, true);
       hint.textContent = "按游戏小地图真实坐标绘制（Y 轴向下）。默认连线半透明防乱，点击任意平台仅看它的所有出入边。";
     } else if (state.view === "geometry") {
       drawSpatial(svg, false);
-      hint.textContent = `纯几何核对视图：只看 ${platforms.length} 条最终平台折线 + ${ropes.length} 根实际走过的绳；不再叠加推断连线。`;
+      hint.textContent = MODE === "init"
+        ? `纯几何核对：只看从 WebP 提取的 ${platforms.length} 条未验证 init 平台折线 + ${ropes.length} 根悬垂绳；init 尚无连通图。`
+        : (MODE === "fused"
+          ? `最终成图纯几何：${platforms.length} 条平台（实测实线/回退橙色）+ ${ropes.length} 根绳；不再叠加推断连线。`
+          : `纯几何核对视图：只看 ${platforms.length} 条最终平台折线 + ${ropes.length} 根实际走过的绳；不再叠加推断连线。`);
     } else {
       drawLayered(svg);
       hint.textContent = "按平台高度分层排布节点、按有向点对聚合最终边（观察优先、推断只补未观察范围），适合观察上下层级流向与高连接度枢纽。";
     }
+    fitStageBox();
   }
 }
 
@@ -804,6 +1114,7 @@ document.getElementById("fltDrop").onchange = e => { state.showDrop = e.target.c
 document.getElementById("fltClimb").onchange = e => { state.showClimb = e.target.checked; render(); };
 document.getElementById("fltOutOnly").onchange = e => { state.outOnly = e.target.checked; render(); };
 document.getElementById("btnClear").onclick = () => selectPlatform(null);
+window.addEventListener("resize", () => { if (state.view !== "matrix") fitStageBox(); });
 
 render();
 </script>

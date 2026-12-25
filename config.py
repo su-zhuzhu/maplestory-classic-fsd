@@ -17,6 +17,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent  # 本文件所在目录=项目根目录；其余目录都相对它定位
 ASSETS_DIR = PROJECT_ROOT / "assets"          # 运行时静态素材目录（名字牌模板 nameplate.png 等）
 DATA_DIR = PROJECT_ROOT / "data"              # 运行期学习/持久化数据（data/maps 地图、学习账本等）
+# 地图三层离线管线：images(高清原图) -> init_maps(冷启动底图) / learned_maps(实机学习) -> maps(融合成图，运行时只读这里)
+MAPS_DIR = DATA_DIR / "maps"
+MAP_IMAGES_DIR = MAPS_DIR / "images"
+INIT_MAPS_DIR = DATA_DIR / "init_maps"
+LEARNED_MAPS_DIR = DATA_DIR / "learned_maps"
 MODELS_DIR = PROJECT_ROOT / "models"          # ONNX 模型目录（视觉模型 models/mc_vision_v3s.onnx）
 
 # -----------------------------------------------------------------------------

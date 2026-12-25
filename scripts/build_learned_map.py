@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""scripts/build_map.py —— 离线把 record_map JSONL 推断为可走地面折线平台（平地/缓坡）+ 绳子：data/maps/<地图>.json + preview.html（不再生成 PNG）。
+"""scripts/build_learned_map.py —— 离线把 record_map JSONL 推断为实测可走地面折线平台（平地/缓坡）+ 绳子：
+data/learned_maps/<地图>.json（只写 JSON，不生成 HTML/PNG）。输出 coord_space=minimap，条目 source=learned / verified=true；
+这是“实机学习”阶段，不读 init_maps，也不写运行时 data/maps（由 build_map.py 融合两份数据后生成）。
 
 平台推断（2026-12-22 四步重构）：
   1. 帧级动作状态标注，严格剔除非地面帧：
@@ -51,6 +53,7 @@ from navigator import NavigatorConfig, compute_platform_connectivity, map_data_f
 
 _EPS = 1e-9
 _NAV_DEFAULTS = NavigatorConfig()
+LEARNED_SOURCE = "learned"
 
 
 @dataclass(frozen=True)
@@ -995,31 +998,6 @@ def infer_map(frames: list[RawFrame], cfg: BuildConfig | None = None) -> tuple[l
     return platforms, ropes, info
 
 
-# =============================================================================
-# 4. 预览图（蓝色平地 + 橙色斜坡折线 + 绿色竖绳 + 原始轨迹淡色点）
-# =============================================================================
-PREVIEW_TEMPLATE_PATH = SCRIPTS_DIR / "map_preview_template.html"
-
-
-def render_preview(frames: list[RawFrame], platforms: list[dict], ropes: list[dict], out_path: Path,
-                   title: str = "Map preview", connectivity: dict | None = None) -> None:
-    """生成自包含预览 HTML（不再画 PNG）：真实空间叠加图 + 邻接矩阵 + 分层拓扑有向图 + 纯几何骨架。
-
-    模板参照 data/maps/demo.html 交互，静态 CSS/JS 内联，地图数据作为唯一注入内容；节点、
-    坐标范围、平台/绳数量和最终连通边全部由本次构建产物决定。预览只读最终平台/绳/边，不消费原始帧。
-    """
-    import html as _html
-    template = PREVIEW_TEMPLATE_PATH.read_text(encoding="utf-8")
-    doc = {
-        "map_name": str(title), "coord_space": "minimap", "platforms": list(platforms), "ropes": list(ropes),
-        "connectivity": connectivity if connectivity is not None else {"version": 1, "edges": []},
-    }
-    # 防止地图名/未来字段中出现 </script> 提前关闭内联数据块。
-    payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-    page = template.replace("__MAP_TITLE__", _html.escape(str(title))).replace("__MAP_DATA__", payload)
-    Path(out_path).write_text(page, encoding="utf-8")
-
-
 def _default_map_name(input_path: Path) -> str:
     stem = input_path.stem
     return re.sub(r"_\d{8}_\d{6}(?:_\d+)?$", "", stem) or stem
@@ -1037,9 +1015,17 @@ def discover_recordings(input_path: str | Path | None = None) -> list[Path]:
     return []
 
 
-def build_one_recording(in_path: Path, map_name: str, out_dir: Path, cfg_build: BuildConfig, *, preview: bool = True) -> dict:
+def build_one_recording(in_path: Path, map_name: str, out_dir: Path, cfg_build: BuildConfig) -> dict:
+    """只写 learned_maps/<地图名>.json（含 connectivity）；不生成任何预览 HTML。"""
     frames, stats = load_frames(in_path)
     platforms, ropes, info = infer_map(frames, cfg_build)
+    # 来源/验证标记直接写入每条记录，后续融合层据此执行“实测优先”，未知键会被 load_map 忽略。
+    for p in platforms:
+        p["source"] = LEARNED_SOURCE
+        p["verified"] = True
+    for r in ropes:
+        r["source"] = LEARNED_SOURCE
+        r["verified"] = True
     doc = {"map_name": map_name, "coord_space": "minimap", "platforms": platforms, "ropes": ropes}
     # 平台/绳子最终定稿后离线生成有向连通图并随地图持久化；运行时 Navigator 只读，不再按玩家位置推断可达性。
     # 先定稿走路平台/绳，再用实际跳跃观察裁剪几何推断；未解析落点不会进入运行期图。
@@ -1048,45 +1034,35 @@ def build_one_recording(in_path: Path, map_name: str, out_dir: Path, cfg_build: 
     doc["connectivity"] = connectivity
     json_path = out_dir / f"{map_name}.json"
     json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[build_map] {in_path.name} -> {json_path} | 平台={len(platforms)}（平地={info['flats']}，斜坡={info['slopes']}） 绳子={len(ropes)} 连通边={len(connectivity['edges'])}")
-    print(f"[build_map]   原始行={stats['lines']} 坏行={stats['bad_lines']} 缺黄点跳过={stats['missing_dot']} 有效={len(frames)} | 地面帧={info['ground_frames']} 跳跃空中={info['jump_frames']} 爬绳={info['rope_frames']} 被动/坠落={info['passive_frames']} 无输入自移={info['self_motion_frames']} | 地面轨迹={info['stable_episodes']} 采用={info['qualified_seeds']} 碎段过滤={info['ignored_unqualified']} 合并={info['merged_seed_clusters']}")
+    print(f"[build_learned_map] {in_path.name} -> {json_path} | 平台={len(platforms)}（平地={info['flats']}，斜坡={info['slopes']}） 绳子={len(ropes)} 连通边={len(connectivity['edges'])}")
+    print(f"[build_learned_map]   原始行={stats['lines']} 坏行={stats['bad_lines']} 缺黄点跳过={stats['missing_dot']} 有效={len(frames)} | 地面帧={info['ground_frames']} 跳跃空中={info['jump_frames']} 爬绳={info['rope_frames']} 被动/坠落={info['passive_frames']} 无输入自移={info['self_motion_frames']} | 地面轨迹={info['stable_episodes']} 采用={info['qualified_seeds']} 碎段过滤={info['ignored_unqualified']} 合并={info['merged_seed_clusters']}")
     obs_n = sum(1 for e in connectivity["edges"] if e.get("evidence") == "observed_jump")
     inf_n = sum(1 for e in connectivity["edges"] if e.get("evidence") == "inferred")
-    print(f"[build_map]   证据优先级：实际跳跃观察={obs_n} 条最终边（解析 {info['jump_resolved']}/{info['jump_episodes']} 段；未解析落点 {info['jump_landing_unresolved']}，同平台 {info['jump_same_platform']}）| 几何推断保留={inf_n} 条；推断只补观察未覆盖范围")
+    print(f"[build_learned_map]   证据优先级：实际跳跃观察={obs_n} 条最终边（解析 {info['jump_resolved']}/{info['jump_episodes']} 段；未解析落点 {info['jump_landing_unresolved']}，同平台 {info['jump_same_platform']}）| 几何推断保留={inf_n} 条；推断只补观察未覆盖范围")
     if ropes:
-        print("[build_map]   绳来自走过的轨迹（无视觉标注）：x=稳定爬行世界其中位数，范围=实际经过的可爬 y：")
+        print("[build_learned_map]   绳来自走过的轨迹（无视觉标注）：x=稳定爬行世界其中位数，范围=实际经过的可爬 y：")
     for r in ropes:
         link = f"{r['low_platform_id']}<->{r['high_platform_id']}"
-        print(f"[build_map]   {r['id']} x={r['mx']:.2f} 拓扑={link} | attach_y={r['attach_top_y']:.2f}..{r['attach_bottom_y']:.2f} mm"
+        print(f"[build_learned_map]   {r['id']} x={r['mx']:.2f} 拓扑={link} | attach_y={r['attach_top_y']:.2f}..{r['attach_bottom_y']:.2f} mm"
               f" | climb_y={r['climb_top_y']:.2f}..{r['climb_bottom_y']:.2f} mm")
-    preview_path = None
-    if preview:
-        preview_path = out_dir / f"{map_name}_preview.html"
-        try:
-            render_preview(frames, platforms, ropes, preview_path, title=map_name, connectivity=connectivity)
-            print(f"[build_map]   预览 HTML -> {preview_path}")
-        except Exception as exc:
-            print(f"[build_map] WARN 预览 HTML 生成失败（{in_path.name}）：{type(exc).__name__}: {exc}", file=sys.stderr)
-            preview_path = None
-    return {"platforms": len(platforms), "slopes": info["slopes"], "ropes": len(ropes), "json": json_path, "preview": preview_path, "info": info}
+    return {"platforms": len(platforms), "slopes": info["slopes"], "ropes": len(ropes), "json": json_path, "info": info}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="离线把 record_map JSONL 推断为平地/斜坡折线平台 + 绳子 map.json + preview.html；无参数批量处理 data/recordings 全部 *.jsonl")
+    parser = argparse.ArgumentParser(description="离线把 record_map JSONL 推断为实机学习的平地/斜坡折线平台 + 绳子 -> data/learned_maps/<地图>.json（只写 JSON，不生成 HTML）；无参数批量处理 data/recordings 全部 *.jsonl")
     parser.add_argument("input", nargs="?", default=None, help="可选：单个 .jsonl 或目录；默认 data/recordings 下全部 *.jsonl")
     parser.add_argument("--name", default=None, help="可选覆盖地图名（仅单文件时可用；默认直接用录制文件名 stem）")
-    parser.add_argument("--out-dir", default=None, help="输出目录（默认 data/maps）")
+    parser.add_argument("--out-dir", default=None, help="输出目录（默认 data/learned_maps）")
     parser.add_argument("--rope-min-span", type=float, default=BuildConfig.rope_min_vertical_span_px)
     parser.add_argument("--min-stable-sec", type=float, default=BuildConfig.min_stable_sec, help="已弃用（旧平地算法参数，仅为兼容保留；新算法按地面轨迹拟合折线）")
     parser.add_argument("--stable-y-tol", type=float, default=BuildConfig.stable_y_tol_px, help="已弃用（旧平地算法参数，仅为兼容保留）")
-    parser.add_argument("--no-preview", action="store_true", help="只写 JSON，不生成 preview.html")
     args = parser.parse_args()
     recordings = discover_recordings(args.input)
     if not recordings:
         if args.input is None:
-            print(f"[build_map] {cfg.DATA_DIR / 'recordings'} 下没有 *.jsonl 录制")
+            print(f"[build_learned_map] {cfg.DATA_DIR / 'recordings'} 下没有 *.jsonl 录制")
             return 0
-        print(f"[build_map] 找不到录制输入：{args.input}", file=sys.stderr)
+        print(f"[build_learned_map] 找不到录制输入：{args.input}", file=sys.stderr)
         return 2
     if args.name and len(recordings) != 1:
         parser.error("--name 仅可用于单个录制文件；批量模式地图名取自各录制文件名")
@@ -1095,23 +1071,23 @@ def main() -> int:
         min_stable_sec=float(args.min_stable_sec),
         stable_y_tol_px=float(args.stable_y_tol),
     )
-    out_dir = Path(args.out_dir) if args.out_dir else (cfg.DATA_DIR / "maps")
+    out_dir = Path(args.out_dir) if args.out_dir else Path(cfg.LEARNED_MAPS_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
     totals = {"platforms": 0, "slopes": 0, "ropes": 0}
     ok = failed = 0
     for in_path in recordings:
         map_name = sanitize_map_name(args.name) if args.name else _default_map_name(in_path)
         try:
-            result = build_one_recording(in_path, map_name, out_dir, cfg_build, preview=not args.no_preview)
+            result = build_one_recording(in_path, map_name, out_dir, cfg_build)
             ok += 1
             totals["platforms"] += result["platforms"]
             totals["slopes"] += result["slopes"]
             totals["ropes"] += result["ropes"]
         except Exception as exc:
             failed += 1
-            print(f"[build_map] ERROR {in_path.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"[build_learned_map] ERROR {in_path.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
     if len(recordings) > 1 or failed:
-        print(f"[build_map] 批量完成：成功={ok} 失败={failed} / 共{len(recordings)} | 合计 平台={totals['platforms']}（斜坡={totals['slopes']}） 绳子={totals['ropes']} -> {out_dir}")
+        print(f"[build_learned_map] 批量完成：成功={ok} 失败={failed} / 共{len(recordings)} | 合计 平台={totals['platforms']}（斜坡={totals['slopes']}） 绳子={totals['ropes']} -> {out_dir}")
     return 1 if failed else 0
 
 
