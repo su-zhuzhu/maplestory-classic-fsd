@@ -13,8 +13,8 @@
       "iy": 0
     },
     {
-      "attempts": 2,
-      "hits": 2,
+      "attempts": 4,
+      "hits": 4,
       "ix": 2,
       "iy": -1
     },
@@ -25,8 +25,8 @@
       "iy": 0
     },
     {
-      "attempts": 1,
-      "hits": 1,
+      "attempts": 2,
+      "hits": 2,
       "ix": 3,
       "iy": 0
     },
@@ -35,6 +35,18 @@
       "hits": 0,
       "ix": 4,
       "iy": -4
+    },
+    {
+      "attempts": 4,
+      "hits": 4,
+      "ix": 4,
+      "iy": -2
+    },
+    {
+      "attempts": 3,
+      "hits": 3,
+      "ix": 4,
+      "iy": 0
     },
     {
       "attempts": 1,
@@ -46,25 +58,55 @@
       "attempts": 1,
       "hits": 0,
       "ix": 5,
-      "iy": 3
+      "iy": -4
     },
     {
-      "attempts": 1,
-      "hits": 1,
-      "ix": 6,
-      "iy": -3
-    },
-    {
-      "attempts": 1,
-      "hits": 1,
-      "ix": 6,
+      "attempts": 4,
+      "hits": 4,
+      "ix": 5,
       "iy": -2
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 5,
+      "iy": -1
+    },
+    {
+      "attempts": 4,
+      "hits": 4,
+      "ix": 5,
+      "iy": 0
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 5,
+      "iy": 3
     },
     {
       "attempts": 2,
       "hits": 2,
       "ix": 6,
+      "iy": -3
+    },
+    {
+      "attempts": 4,
+      "hits": 2,
+      "ix": 6,
+      "iy": -2
+    },
+    {
+      "attempts": 7,
+      "hits": 7,
+      "ix": 6,
       "iy": -1
+    },
+    {
+      "attempts": 4,
+      "hits": 4,
+      "ix": 6,
+      "iy": 0
     },
     {
       "attempts": 1,
@@ -75,6 +117,18 @@
     {
       "attempts": 1,
       "hits": 1,
+      "ix": 7,
+      "iy": -2
+    },
+    {
+      "attempts": 3,
+      "hits": 3,
+      "ix": 7,
+      "iy": -1
+    },
+    {
+      "attempts": 6,
+      "hits": 4,
       "ix": 7,
       "iy": 0
     },
@@ -97,10 +151,34 @@
       "iy": -3
     },
     {
+      "attempts": 3,
+      "hits": 2,
+      "ix": 8,
+      "iy": -2
+    },
+    {
       "attempts": 1,
       "hits": 1,
       "ix": 8,
+      "iy": -1
+    },
+    {
+      "attempts": 3,
+      "hits": 2,
+      "ix": 8,
       "iy": 0
+    },
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 8,
+      "iy": 1
+    },
+    {
+      "attempts": 1,
+      "hits": 0,
+      "ix": 9,
+      "iy": -3
     },
     {
       "attempts": 1,
@@ -115,8 +193,8 @@
       "iy": -1
     },
     {
-      "attempts": 2,
-      "hits": 2,
+      "attempts": 4,
+      "hits": 4,
       "ix": 9,
       "iy": 0
     },
@@ -136,7 +214,31 @@
       "attempts": 1,
       "hits": 1,
       "ix": 10,
+      "iy": -2
+    },
+    {
+      "attempts": 2,
+      "hits": 1,
+      "ix": 10,
       "iy": -1
+    },
+    {
+      "attempts": 6,
+      "hits": 4,
+      "ix": 10,
+      "iy": 0
+    },
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 11,
+      "iy": -1
+    },
+    {
+      "attempts": 1,
+      "hits": 1,
+      "ix": 11,
+      "iy": 2
     }
   ],
   "params": {

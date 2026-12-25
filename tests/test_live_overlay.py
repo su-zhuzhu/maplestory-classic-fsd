@@ -75,7 +75,7 @@ class LiveOverlayPresenterTests(unittest.TestCase):
         self.assertEqual(hint, (0, 900.0), "只标 FightIntent 实际指向的右怪，不标原始1200分左怪")
         self.assertIsNone(route)
         self.assertEqual((screen, label), ((), None))
-        # 渲染层确实把实际目标变粗绿；分数标签是 main last_items 原始分 + 当前帧置信度，直接数字。
+        # 渲染层确实把实际目标变粗绿；标签是“当前帧置信度 · main last_items 原始 Utility 分数”。
         seen = []
         orig = renderer.MONSTER_LABEL_ANNOTATOR.annotate
 
@@ -86,7 +86,7 @@ class LiveOverlayPresenterTests(unittest.TestCase):
         with mock.patch.object(renderer.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
             layer = p.render(width=1000, height=600, detections=dets, player_center=ANCHOR, world=WORLD,
                              bars=(), navigator=nav, step=step, nav_cfg=c, now=0.0)
-        self.assertEqual(seen, [["900.0 · 0.93", "1200.0 · 0.87"]])
+        self.assertEqual(seen, [["0.93 · 900.0", "0.87 · 1200.0"]])
         col = renderer.ATTACK_HINT_BGR
         green = (layer[:, :, 0] == col[0]) & (layer[:, :, 1] == col[1]) & (layer[:, :, 2] == col[2]) & (layer[:, :, 3] == 255)
         self.assertGreater(int(green[330:415, 520:610].sum()), 250, "右怪粗绿框")

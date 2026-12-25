@@ -2,7 +2,7 @@
 """debug_overlay.py —— debug.py 与 main.py --overlay 共用的只读叠加层绘制/实时状态呈现。
 
   * 纯呈现：不发键、不改 Navigator/网格、不做感知。
-  * supervision 圆角怪物框 + `分数 · 置信度` 标签直接画在透明 BGRA 图层；ATTACK 仅粗亮绿边框。
+  * supervision 圆角怪物框 + `置信度 · 分数` 标签直接画在透明 BGRA 图层（置信度缺失时只显示分数）；ATTACK 仅粗亮绿边框。
   * SEEK 路线与平台标签复用与 Navigator 相同的地图/坐标投影口径。
   * LiveOverlayPresenter 只用于 main 内置模式：分数取 main decider 最新原始项，行动提示严格取已提交的
     NavStep.fight / 决策 / 执行器正在进行的宏，不用独立预览的原始胜者。
@@ -151,12 +151,12 @@ def _paste_opaque_panel(layer: np.ndarray, panel_bgr: np.ndarray, x: int, y: int
 
 
 def _format_platform_label(platform_id) -> str:
-    """平台标签：p3 -> PLATFORM ID #3；其它 id 原样显示为 PLATFORM ID #<id>。"""
+    """平台标签：p3 -> PLAT #3；其它 id 原样显示为 PLAT #<id>。"""
     pid = str(platform_id)
     digits = pid[1:] if pid[:1].lower() == "p" else ""
     if digits.isdigit():
-        return f"PLATFORM ID #{digits}"
-    return f"PLATFORM ID #{pid}"
+        return f"PLAT #{digits}"
+    return f"PLAT #{pid}"
 
 
 def _clip_segment_to_rect(x0: float, y0: float, x1: float, y1: float,
@@ -322,7 +322,8 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
                          route_arrow: bool = False) -> np.ndarray:
     """生成透明叠加层 BGRA；画无 ID 检测框/玩家锚点/原始血条像素框/寻怪路线/怪物分数/攻击提示。
 
-    怪物圆角框与标签由 supervision 绘制；每个有分数的怪直接显示 `906.5 · 0.93`（分数 · 置信度）。
+    怪物圆角框与标签由 supervision 绘制；每个有分数的怪直接显示 `置信度 · 分数`（如 `0.93 · 906.5`，置信度2位小数、分数1位小数）；
+    若该检测没有有效置信度（缺失/非有限数）则降级为只显示 Utility 分数（如 `906.5`）。
     attack_hint=(当前帧怪框下标, 分数) 时只把该怪边框改成粗亮绿框，不添加任何额外文字；与 route_screen 互斥由调用方保证。
     """
     width, height = int(width), int(height)
@@ -407,8 +408,8 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
                 if math.isfinite(score):
                     score_dets_xy.append(monster_rows[row])
                     conf = monster_confs[row]
-                    # 分数保留1位小数、置信度保留2位小数；中间点 U+00B7 在 OpenCV Hershey 字体可直接显示。
-                    score_labels.append(f"{score:.1f} · {conf:.2f}" if math.isfinite(conf) else f"{score:.1f}")
+                    # 有置信度：置信度(2位) · Utility 分数(1位)；没有有效置信度：只显示 Utility 分数。
+                    score_labels.append(f"{conf:.2f} · {score:.1f}" if math.isfinite(conf) else f"{score:.1f}")
         score_dets = (sv.Detections(xyxy=np.asarray(score_dets_xy, dtype=np.float32), class_id=np.zeros(len(score_dets_xy), dtype=np.int64))
                       if score_dets_xy else None)
         target_row = None
@@ -424,7 +425,7 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
         if target_dets is not None:
             ATTACK_BOX_ANNOTATOR.annotate(scene=layer, detections=target_dets)
         if score_dets is not None:
-            # 所有有分数的怪（包括 ATTACK 目标）统一显示“分数 · 置信度”；ATTACK 只改变边框粗细/颜色，不附加文字。
+            # 所有有分数的怪（包括 ATTACK 目标）统一显示“置信度 · 分数”（置信度缺失则只显示分数）；ATTACK 只改变边框粗细/颜色，不附加文字。
             MONSTER_LABEL_ANNOTATOR.annotate(scene=layer, detections=score_dets, labels=score_labels)
     for bar in bars or ():
         x1, y1, x2, y2 = _clamp_box(bar.x, bar.y, bar.x + bar.width - 1, bar.y + bar.height - 1, width, height)
@@ -501,7 +502,7 @@ class LiveOverlayPresenter:
     """main.py --overlay 的只读呈现器：同一帧真实感知 + 真实网格 + 已提交决策/执行器状态。
 
     两种信息故意分工：
-      * 每个怪的 `分数 · 置信度` 取 main decider 最近一拍实际算出的原始项，用于解释“为何想换目标”；
+      * 每个怪的 `置信度 · 分数` 取当前帧检测置信度 + main decider 最近一拍实际算出的原始分，用于解释“为何想换目标”；
       * 粗绿 ATTACK 边框/SEEK/EXEC/PATROL 路线取 main 已提交且执行器当前真正执行的动作。
     空中/绳上不能抢占时锁存原换层目标；若决策已经改投别的动作，标签改为 EXEC（正在收尾旧宏，不冒充当前愿望）。
     仅缓存诊断用宏目标，不参与任何决策/执行。

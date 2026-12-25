@@ -48,13 +48,76 @@ class HpBarSamplingTests(unittest.TestCase):
             self.assertEqual(self.s.observe_frame(1.10 + k * 0.04, bars, [moved]), [])
         self.assertEqual(self.grid.total_attempts, 1)
 
-    def test_pre_press_existing_bar_near_target_discards_whole_press_no_attempt(self):
+    def test_pre_press_existing_clear_bar_unchanged_is_valid_nonhit_after_window(self):
+        # 新增口径：按前已有清晰血条不再整次丢弃；它作为长度基线，窗口内始终未缩短 -> 有效未命中尝试。
         self.s.observe_frame(1.00, [BAR_NEAR_TARGET], [TARGET])
-        self.assertFalse(self.s.on_d_key_down(1.02, target_platform_id="p1", direction="right", player_feet=FOOT))
+        self.assertTrue(self.s.on_d_key_down(1.02, target_platform_id="p1", direction="right", player_feet=FOOT))
+        self.assertTrue(self.s.busy)
+        self.assertIsNotNone(self.s._active.baseline_bar)
+        self.assertEqual(self.s._active.baseline_length, 40.0, "旧式纯位置 SampleBar 未给 fill_width 时退回外框 width")
+        outs = []
+        for t in (1.08, 1.16, 1.24, 1.32, 1.40, 1.48, 1.54):
+            outs.extend(self.s.observe_frame(t, [BAR_NEAR_TARGET], [TARGET]))
+        self.assertEqual(len(outs), 1)
+        self.assertFalse(outs[0].hit)
+        self.assertEqual(outs[0].reason, "window_elapsed_without_bar_shrink")
+        cell = self.grid.cell(3, 0)
+        self.assertEqual((cell.hits, cell.attempts, cell.failures), (0, 1, 1))
+        self.assertEqual(self.s.discarded, [])
+
+    def test_existing_bar_green_fill_shrinks_counts_hit_once(self):
+        base = SampleBar(723.0, 380.0, 40.0, 8.0, fill_width=34.0, fill_height=6.0, fill_area=204.0)
+        self.s.observe_frame(1.00, [base], [TARGET])
+        self.assertTrue(self.s.on_d_key_down(1.02, target_platform_id="p1", direction="right", player_feet=FOOT))
+        self.assertEqual(self.s._active.baseline_length, 34.0)
+        moved = SampleBox(716.0, 396.0, 776.0, 456.0, platform_id="p1")       # 目标/血条可无 ID 跟随小幅位移
+        shifted_same = SampleBar(726.0, 380.0, 40.0, 8.0, fill_width=34.0, fill_height=6.0, fill_area=204.0)
+        self.assertEqual(self.s.observe_frame(1.06, [shifted_same], [moved]), [])
+        self.assertTrue(self.s.busy)
+        shrunk = SampleBar(726.0, 380.0, 40.0, 8.0, fill_width=27.0, fill_height=6.0, fill_area=162.0)
+        out = self.s.observe_frame(1.10, [shrunk], [moved])
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].hit)
+        self.assertEqual(out[0].reason, "bar_length_shrunk")
+        self.assertEqual(out[0].bucket, (3, 0))
+        self.assertEqual((self.grid.total_hits, self.grid.total_attempts), (1, 1))
         self.assertFalse(self.s.busy)
-        self.assertEqual(self.s.discarded[-1].reason, "bar_already_present_before_press")
+        # 结算后继续缩短/消失不二次计分
+        for k, bars in enumerate(([SampleBar(726.0, 380.0, 40.0, 8.0, fill_width=10.0)], [], [shrunk])):
+            self.assertEqual(self.s.observe_frame(1.14 + k * 0.04, bars, [moved]), [])
+        self.assertEqual(self.grid.total_attempts, 1)
+
+    def test_existing_bar_shrink_below_threshold_is_not_hit(self):
+        base = SampleBar(723.0, 380.0, 40.0, 8.0, fill_width=32.0)
+        self.s.observe_frame(1.00, [base], [TARGET])
+        self.assertTrue(self.s.on_d_key_down(1.02, target_platform_id="p1", direction="right", player_feet=FOOT))
+        jitter = SampleBar(723.0, 380.0, 40.0, 8.0, fill_width=31.0)        # 只少 1px < 默认2px，抗抗锯齿/量化抖动
+        outs = []
+        for t in (1.08, 1.16, 1.24, 1.32, 1.40, 1.48, 1.54):
+            outs.extend(self.s.observe_frame(t, [jitter], [TARGET]))
+        self.assertEqual(len(outs), 1)
+        self.assertFalse(outs[0].hit)
+        self.assertEqual(outs[0].reason, "window_elapsed_without_bar_shrink")
+        self.assertEqual((self.grid.total_hits, self.grid.total_attempts), (0, 1))
+
+    def test_partial_or_lost_existing_bar_is_not_shrink_evidence_and_is_discarded(self):
+        # 按前只有模糊框：绿色可见长度可能被遮挡，不能建基线 -> 丢弃不记尝试
+        fuzzy = SampleBar(723.0, 380.0, 40.0, 8.0, fill_width=30.0, partial=True)
+        self.s.observe_frame(1.00, [fuzzy], [TARGET])
+        self.assertFalse(self.s.on_d_key_down(1.02, target_platform_id="p1", direction="right", player_feet=FOOT))
+        self.assertEqual(self.s.discarded[-1].reason, "baseline_bar_unmeasurable")
         self.assertEqual(self.grid.total_attempts, 0)
-        self.assertEqual(self.s.observe_frame(1.06, [BAR_NEAR_TARGET], [TARGET]), [])
+        # 基线清晰，但按后只剩模糊框（更短也不得误判 HIT）；到窗口末仍无法清晰量到 -> 丢弃不记 MISS
+        base = SampleBar(723.0, 380.0, 40.0, 8.0, fill_width=34.0)
+        self.s.observe_frame(2.00, [base], [TARGET])
+        self.assertTrue(self.s.on_d_key_down(2.02, target_platform_id="p1", direction="right", player_feet=FOOT))
+        outs = []
+        for t in (2.08, 2.16, 2.24, 2.32, 2.40, 2.48, 2.54):
+            outs.extend(self.s.observe_frame(t, [SampleBar(723.0, 380.0, 40.0, 8.0, fill_width=12.0, partial=True)], [TARGET]))
+        self.assertEqual(outs, [])
+        self.assertFalse(self.s.busy)
+        self.assertEqual(self.s.discarded[-1].reason, "bar_length_unobservable")
+        self.assertEqual(self.grid.total_attempts, 0)
 
     def test_valid_press_window_elapsed_without_new_bar_only_attempts_increments(self):
         self.assertTrue(self._open(t=1.02))

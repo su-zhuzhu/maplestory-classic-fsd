@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""hit_rate_grid.py —— 无 ID 的二维分桶命中率学习器（纯逻辑 + JSON 持久化）。
+"""hit_rate_grid.py —— 无 ID 的二维分桶命中率学习器（纯逻辑 + JSON 持久化 + 同名 JPG 技能范围预览）。
 
 口径（用户 2026-12-24 确认）：
   * 以玩家脚底为原点，dx = 目标脚底 x - 玩家脚底 x（水平对称取 |dx|），dy = 目标脚底 y - 玩家脚底 y（上下不共享）。
-  * 只记录每次 D 真实按下的一个样本：被选目标所在格子 attempts += 1；严格口径下按后目标附近出现新血条时 hits += 1。
-    不存 MISS 字段，失败数 = attempts - hits。
+  * 只记录每次 D 真实按下的一个样本：被选目标所在格子 attempts += 1；按后目标附近出现新血条，或按前已有清晰血条
+    而其可见绿色填充长度缩短（>= SamplingConfig.bar_shrink_min_px）时 hits += 1。不存 MISS 字段，失败数 = attempts - hits。
+  * save() 先原子写 hit_rate_grid.json，JSON 成功后立即把同一份网格渲染为同名 hit_rate_grid.jpg 技能范围预览（也原子替换）。
   * 每格命中率先验为 Beta(alpha0, beta0)（默认均匀 Beta(1,1)），后验 Beta(alpha0+hits, beta0+attempts-hits)。
   * 打分用「后验均值 + 不确定性奖励（UCB 近似）」：mean + kappa * sqrt(mean*(1-mean)/(alpha0+beta0+n+1))。
     n 越大奖励越小；没有样本时仍有乐观探索值，因此不需要单独的 probe/explore 动作。
@@ -177,21 +178,40 @@ class HitRateGrid:
         except Exception as exc:  # 损坏文件不影响启动，只保留警告
             self.load_warnings.append(f"读取命中率网格失败（{type(exc).__name__}: {exc}）：{path}")
 
+    @property
+    def preview_path(self) -> Path | None:
+        """与持久化 JSON 同目录同名的技能范围预览 JPG 路径；不落盘。"""
+        return None if self.cfg.persist_path is None else self.cfg.persist_path.with_suffix(".jpg")
+
     def save(self) -> bool:
+        """原子写 hit_rate_grid.json；JSON 成功后同步把同一份网格渲染为同名 .jpg 技能范围预览。
+
+        返回 True 表示 JSON 与 JPG 都成功。若 JSON 已写成功但 JPG 生成失败：保留新 JSON，last_save_error 记录预览错误并返回 False。
+        仅内存模式 persist_path=None 不写任何文件，直接返回 True。
+        """
         path = self.cfg.persist_path
         if path is None:
             return True
+        doc = self.to_document()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self.to_document(), ensure_ascii=False, indent=2, sort_keys=True)
+            payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True)
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False,
                                              prefix=path.name + ".", suffix=".tmp") as fh:
                 fh.write(payload)
                 fh.flush()
                 tmp = Path(fh.name)
             tmp.replace(path)
-            self.last_save_error = None
-            return True
         except Exception as exc:
-            self.last_save_error = f"{type(exc).__name__}: {exc}"
+            self.last_save_error = f"JSON: {type(exc).__name__}: {exc}"
             return False
+        # 预览与 JSON 同源（同一份 to_document 快照），JSON 每次成功落盘后都会刷新 JPG；JPG 自身也原子替换。
+        preview = path.with_suffix(".jpg")
+        try:
+            from hit_rate_preview import render_hit_rate_preview
+            render_hit_rate_preview(doc, preview)
+        except Exception as exc:
+            self.last_save_error = f"JPG 预览生成失败（{type(exc).__name__}: {exc}）：{preview}"
+            return False
+        self.last_save_error = None
+        return True

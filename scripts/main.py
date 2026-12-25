@@ -8,8 +8,9 @@
   * 感知（只读）：抓帧 -> mc_vision_v3s ONNX(DirectML) 仅 monster -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框；绳位姿只读地图。
   * 决策：navigator.Navigator 内部 UtilityDecider 降频打分（单列表、平台锁、UCB），执行层原频率产出 NavCommand/FightIntent。
   * 执行：NavCommand 交 keyboard_executor 原样播放；ATTACK 用 play_attack_async 在 D 真正按下前一刻用最新帧同平台目标重新校验/覆盖方向。
-  * 学习（无命中归因/无 track_id）：D 真实按下时 HpBarSampler 绑定被选目标格子；按前目标附近无血条、按后窗口内新血条出现 = HIT，
-    有效未出现只加 attempts；其余丢弃。HitRateGrid 以 Beta-Binomial 统计每格 hits/attempts。
+  * 学习（无命中归因/无 track_id）：D 真实按下时 HpBarSampler 绑定被选目标格子；按后窗口内目标附近首次出现新血条，
+    或按前已有清晰血条而其可见绿色填充长度缩短 = HIT；明确未出现/未缩短只加 attempts，观测丢失/模糊不可量则丢弃。
+    HitRateGrid 以 Beta-Binomial 统计每格 hits/attempts，并在每次保存 JSON 后刷新同名 .jpg 技能范围预览。
 旧 AttackRangeLearner/P90/探针、MonsterTrackTracker、attack_feedback、HitFeedbackDetector(track_id) 全部退出生产路径。
 """
 
@@ -204,7 +205,8 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                                                target_filter=navigator.decider.execution_attack_eligible, strict_direction=True)
             if opened:
                 active = sampler._active
-                print(f"[sample] START bucket={None if active is None else active.bucket} target_platform={pid} dir={direction} (按前目标附近无血条)", flush=True)
+                baseline_txt = "按前有血条→候绿色填充缩短" if (active is not None and active.baseline_bar is not None) else "按前无血条→候新条出现"
+                print(f"[sample] START bucket={None if active is None else active.bucket} target_platform={pid} dir={direction} ({baseline_txt})", flush=True)
             else:
                 if reject_reason is None:
                     reject_reason = sampler.discarded[-1].reason if sampler.discarded else "no_fresh_baseline_or_active_trial"
@@ -316,7 +318,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         print(f"[main] 决策：单列表 Utility（平台锁/UCB/Beta-Binomial）；决策拍={nav_cfg.decision_period_sec:g}s，执行层原频率；"
               f"格子={grid.cfg.cell_width_px:g}x{grid.cfg.cell_height_px:g}px reliable_n>={grid.cfg.reliable_min_attempts} "
               f"网格文件={grid.cfg.persist_path}", flush=True)
-        print(f"[main] 攻击档案：唯一自动技能 D（key={ACTIVE_ATTACK_KEY!r}）；普通攻击 A 禁用不发送；血条新出现才计 HIT，不做同目标归因。", flush=True)
+        print(f"[main] 攻击档案：唯一自动技能 D（key={ACTIVE_ATTACK_KEY!r}）；普通攻击 A 禁用不发送；新血条出现或既有清晰血条绿色填充缩短均计 HIT，不做同目标归因。", flush=True)
         print("[main] 切到游戏窗口保持前台即开始；离开前台自动中止当前动作松键并暂停。", flush=True)
 
         start_wall = time.perf_counter()
@@ -454,13 +456,17 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             if job_future is not None and job_future.done():
                 _reap_job(now)
 
-            # ---------------- 感知血条外框（无 ID；只用于新血条事件采样）----------------
+            # ---------------- 感知血条（无 ID；只用于新血条出现 / 既有血条绿色填充缩短的 HIT 采样）----------------
             raw_boxes = tuple(SampleBox(float(d.x1), float(d.y1), float(d.x2), float(d.y2)) for d in monster_dets)
             try:
                 raw_bars = detect_hp_bars(frame, raw_boxes)
             except Exception:
                 raw_bars = ()
-            sample_bars = tuple(SampleBar(float(b.x), float(b.y), float(b.width), float(b.height)) for b in raw_bars)
+            sample_bars = tuple(SampleBar(float(b.x), float(b.y), float(b.width), float(b.height),
+                                          fill_width=None if getattr(b, "fill_width", None) is None else float(b.fill_width),
+                                          fill_height=None if getattr(b, "fill_height", None) is None else float(b.fill_height),
+                                          fill_area=None if getattr(b, "area", None) is None else float(b.area),
+                                          partial=bool(getattr(b, "partial", False))) for b in raw_bars)
 
             # ---------------- Navigator：降频 Utility 决策 + 原频率执行（唯一决策内核）----------------
             active_token = active_nav_token if (job_kind == "nav" and job_future is not None and not job_future.done()) else None

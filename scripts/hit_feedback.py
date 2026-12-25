@@ -22,13 +22,20 @@ import config as cfg
 
 @dataclass(frozen=True)
 class BarBox:
-    """一帧中在某只怪物头顶定位到的一条受击血条外框（客户区整帧像素）。无任何 ID。"""
+    """一帧中在某只怪物头顶定位到的一条受击血条（客户区整帧像素，外框宽高 + 可见绿色填充）。无任何 ID。
+
+    width/height 是灰白外框尺寸（满血/残血外框恒定）；fill_width/fill_height 是框内可见亮绿填充的包围盒尺寸，
+    area 是可见绿色像素面积。残血时外框不变而 fill_width 变短；空血/绿色全被遮时 fill_width=0。partial=True 表示
+    该框来自模糊兜底，绿色可见长度可能受遮挡影响，不应当作精确的缩短证据。
+    """
     x: int
     y: int
     width: int
     height: int
     area: int = 0
     partial: bool = field(default=False, compare=False)
+    fill_width: int = 0
+    fill_height: int = 0
 
     @property
     def cx(self) -> float:
@@ -501,12 +508,13 @@ def detect_hp_bars(frame_bgr: np.ndarray, boxes) -> tuple[BarBox, ...]:
         x1, y1, x2, y2 = roi
         crop = frame_bgr[y1:y2, x1:x2]
         for located in _locate_monster_hp_bars(crop):
-            ox, oy, ow, oh, _gx, _gy, _gw, _gh, _dark_ratio, area = located.geometry
+            ox, oy, ow, oh, _gx, _gy, gw, gh, _dark_ratio, area = located.geometry
             key = (int(x1 + ox), int(y1 + oy), int(ow), int(oh))
             if key in seen:
                 continue
             seen.add(key)
-            bars.append(BarBox(key[0], key[1], key[2], key[3], area=int(area), partial=bool(located.partial)))
+            bars.append(BarBox(key[0], key[1], key[2], key[3], area=int(area), partial=bool(located.partial),
+                               fill_width=int(gw), fill_height=int(gh)))
     bars.sort(key=lambda b: (b.y, b.x, b.width, b.height, -b.area))
     return tuple(bars)
 

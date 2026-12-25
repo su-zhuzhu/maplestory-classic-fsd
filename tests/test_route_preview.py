@@ -232,8 +232,8 @@ class DebugActionHintTests(unittest.TestCase):
                                                attack_hint=(0, 906.5))
         # 直接绘制在返回的透明 BGRA 图层上，不再创建临时 BGR 画布或整帧复制/diff 写回。
         self.assertIs(scenes_seen[0], layer)
-        # 所有有分数的怪（包括 ATTACK 目标）统一显示“分数 · 置信度”；不显示 "score="，也没有额外 ATTACK 标签。
-        self.assertEqual(score_labels_seen, [["906.5 · 0.93", "700.0 · 0.87"]])
+        # 所有有分数的怪（包括 ATTACK 目标）统一显示“置信度 · 分数”；不显示 "score="，也没有额外 ATTACK 标签。
+        self.assertEqual(score_labels_seen, [["0.93 · 906.5", "0.87 · 700.0"]])
         for name in ("ATTACK_LABEL_ANNOTATOR_ABOVE", "ATTACK_LABEL_ANNOTATOR_BELOW", "ATTACK_LABEL_TEXT_COLOR"):
             self.assertFalse(hasattr(debug, name), name)
         # 亮绿色只用于目标怪的粗边框；标签所在区域（框上方）不能出现任何绿色文字/标签底色。
@@ -242,7 +242,7 @@ class DebugActionHintTests(unittest.TestCase):
         self.assertGreater(int(green[78:190, 20:180].sum()), 300, "目标怪应有 supervision 绿色粗圆角框")
         self.assertEqual(int(green[:78, :].sum()), 0, "ATTACK 只变边框，不应有任何额外绿色文字/标签")
         self.assertEqual(int(green[:, 220:380].sum()), 0, "其它高分怪没有攻击提示")
-        # 目标怪标签仍是普通珊瑚红底（内容为分数 · 置信度），没有变成绿色行动标签。
+        # 目标怪标签仍是普通珊瑚红底（内容为置信度 · 分数），没有变成绿色行动标签。
         coral = debug.MONSTER_BGR
         coral_px = (layer[:, :, 0] == coral[0]) & (layer[:, :, 1] == coral[1]) & (layer[:, :, 2] == coral[2]) & (layer[:, :, 3] == 255)
         self.assertGreater(int(coral_px[58:78, 35:150].sum()), 100, "目标怪仍保留普通数字+置信度标签")
@@ -347,8 +347,8 @@ class DebugMonsterScoreLabelTests(unittest.TestCase):
         with mock.patch.object(debug.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
             layer = debug.render_overlay_layer(520, 240, dets, monster_scores={0: 906.5, 2: 700.0})
         # 只有 idx0 怪物调用标签；idx1 无分不标（即使有置信度也不单独显示），绳即使 map 有值也不标。
-        # 格式严格为“分数 · 置信度”：分数1位小数、置信度2位小数，中间是 U+00B7。
-        self.assertEqual(seen, [["906.5 · 0.91"]])
+        # 格式严格为“置信度 · 分数”：置信度2位小数在前、Utility 分数1位小数在后，中间是 U+00B7。
+        self.assertEqual(seen, [["0.91 · 906.5"]])
         self.assertEqual(seen[0][0].count("·"), 1)
         self.assertNotIn("score=", seen[0][0])
         col = debug.MONSTER_BGR
@@ -362,6 +362,23 @@ class DebugMonsterScoreLabelTests(unittest.TestCase):
         # 模型 rope 已退役：即使调用方塞入残留 rope 框也不画；黄色旧绳框像素必须为 0。
         self.assertEqual(int(((layer[:, :, 0] == 0) & (layer[:, :, 1] == 255) & (layer[:, :, 2] == 255) & (layer[:, :, 3] == 255)).sum()), 0)
         self.assertEqual(set(int(v) for v in np.unique(layer[:, :, 3])), {0, 255})
+
+    def test_label_falls_back_to_score_only_when_confidence_missing_or_nonfinite(self):
+        import debug
+        from vision import Detection
+        from unittest import mock
+        dets = [Detection("monster", None, 40.0, 60.0, 140.0, 160.0),            # 没有置信度
+                Detection("monster", float("nan"), 240.0, 60.0, 340.0, 160.0)]   # 置信度非有限同样视为没有
+        seen = []
+        orig = debug.MONSTER_LABEL_ANNOTATOR.annotate
+
+        def spy(*args, **kwargs):
+            seen.append(list(kwargs.get("labels") or []))
+            return orig(*args, **kwargs)
+
+        with mock.patch.object(debug.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
+            debug.render_overlay_layer(520, 240, dets, monster_scores={0: 512.34, 1: 700.0})
+        self.assertEqual(seen, [["512.3", "700.0"]], "无有效置信度时只显示 Utility 分数（1位小数），不显示占位符或分隔点")
 
 
 class DebugPlatformLabelTests(unittest.TestCase):
@@ -380,8 +397,8 @@ class DebugPlatformLabelTests(unittest.TestCase):
         self.assertEqual(got["p1"], (550.0, 362.0))
         self.assertIn(TEMP_PLATFORM_ID, got)
         self.assertNotIn("far", got)
-        self.assertEqual(debug._format_platform_label("p3"), "PLATFORM ID #3")
-        self.assertEqual(debug._format_platform_label("rope_x"), "PLATFORM ID #rope_x")
+        self.assertEqual(debug._format_platform_label("p3"), "PLAT #3")
+        self.assertEqual(debug._format_platform_label("rope_x"), "PLAT #rope_x")
 
     def test_draw_platform_labels_pastes_opaque_black_panel_with_white_text_near_platform_center(self):
         import debug

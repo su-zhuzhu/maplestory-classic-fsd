@@ -442,9 +442,33 @@ class MapOnlyClimbAlignTests(unittest.TestCase):
         self.assertEqual(ex._update_rope_align(Observation(now=0.05, anchor=anchor, world=world, active_token=cmd.token), anchor, world, 0.05), (None, False))
         cmd, rel = ex._update_rope_align(Observation(now=0.36, anchor=anchor, world=world, active_token=cmd.token), anchor, world, 0.36)
         self.assertEqual((cmd, rel), (None, True))
-        self.assertIn("CLIMB_ALIGN_FAILED rope=r1 reason=align_blocked gap=+20.00mm tol=±0.50mm x=500.0 ref_x=500.0", ex.events[-1])
+        self.assertIn("CLIMB_ALIGN_FAILED rope=r1 reason=align_blocked gap=+20.00mm tol=±0.50mm x=500.0 ref_x=130.00", ex.events[-1])
         self.assertTrue(ex.planner.rope_blocked("r1", 0.36))
         self.assertIsNone(ex._align_ref_x)
+
+    def test_align_progress_and_stall_follow_world_x_even_when_screen_anchor_is_frozen_or_jittering(self):
+        # 真机走到镜头跟随区后，名字牌屏幕锚点 x 可长时间不变；只要小地图世界 x 在推进就不能判 align_blocked。
+        ex = self._exec()
+        anchor = (792.0, 400.0)
+        w = self._world(130.0)
+        cmd, _ = ex._update_rope_align(Observation(now=0.0, anchor=anchor, world=w), anchor, w, 0.0)
+        for now, wx in ((0.05, 131.0), (0.35, 138.0), (0.65, 145.0)):
+            world = self._world(wx)
+            out = ex._update_rope_align(Observation(now=now, anchor=anchor, world=world, active_token=cmd.token), anchor, world, now)
+            self.assertEqual(out, (None, False))
+            self.assertFalse(any("CLIMB_ALIGN_FAILED" in e for e in ex.events))
+        world = self._world(149.7)
+        out = ex._update_rope_align(Observation(now=0.85, anchor=anchor, world=world, active_token=cmd.token), anchor, world, 0.85)
+        self.assertEqual(out, (None, True), "世界 x 已到地图死区：松键进入停稳，而不是按冻结的屏幕锚点判卡死")
+        self.assertFalse(any("CLIMB_ALIGN_FAILED" in e for e in ex.events))
+        # 反向：屏幕锚点抖动不代表角色移动；小地图世界 x 连续 0.3s 不变仍应判 align_blocked。
+        ex2 = self._exec()
+        w0 = self._world(130.0)
+        cmd2, _ = ex2._update_rope_align(Observation(now=0.0, anchor=(500.0, 400.0), world=w0), (500.0, 400.0), w0, 0.0)
+        for now, ax in ((0.05, 510.0), (0.36, 520.0)):
+            out = ex2._update_rope_align(Observation(now=now, anchor=(ax, 400.0), world=w0, active_token=cmd2.token), (ax, 400.0), w0, now)
+        self.assertEqual(out, (None, True))
+        self.assertIn("reason=align_blocked gap=+20.00mm", ex2.events[-1])
 
     def test_no_fresh_world_releases_key_wait_then_fails_without_blind_grab(self):
         ex = self._exec(rope_align_position_timeout_sec=0.40)
@@ -494,7 +518,7 @@ class MapOnlyClimbAlignTests(unittest.TestCase):
         ex._align_hold = None
         ex._align_settling = True
         ex._align_release_at = 0.0
-        ex._ax_hist = [(0.0, 500.0), (0.10, 500.0)]
+        ex._wx_hist = [(0.05, 130.0), (0.10, 130.0)]   # 世界 x 停稳（单位 mm），不是屏幕锚点
         out = ex._update_rope_align(Observation(now=0.10, anchor=anchor, world=fresh), anchor, fresh, 0.10)
         self.assertEqual(out, (None, True))
         self.assertIn("reason=misaligned_stop gap=+20.00mm tol=±0.50mm", ex.events[-1])

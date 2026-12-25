@@ -2,11 +2,13 @@
 """二维分桶命中率（Beta-Binomial + UCB）核心验证：无 track_id、无 MISS 字段、只存 hits/attempts。"""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -78,7 +80,18 @@ class HitRateGridTests(unittest.TestCase):
             g.record(60.0, 0.0, hit=True)
             g.record(60.0, 0.0, hit=False)
             g.record(140.0, 45.0, hit=True)
+            self.assertEqual(g.preview_path, path.with_suffix(".jpg"))
             self.assertTrue(g.save(), g.last_save_error)
+            # JSON 成功落盘的同一次 save 必须同步生成同名 JPG 技能范围预览，且不留临时文件。
+            jpg = path.with_suffix(".jpg")
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["grid.jpg", "grid.json"])
+            raw_jpg = jpg.read_bytes()
+            self.assertTrue(raw_jpg.startswith(b"\xff\xd8\xff") and raw_jpg.endswith(b"\xff\xd9"))
+            from PIL import Image
+            with Image.open(jpg) as im:
+                self.assertEqual((im.format, im.mode), ("JPEG", "RGB"))
+                self.assertGreater(im.size[0], 800)
+                self.assertGreater(im.size[1], 500)
             h = HitRateGrid(cfg(persist_path=path, reliable_min_attempts=6))
             self.assertEqual([(c.ix, c.iy, c.hits, c.attempts) for c in h.cells()],
                              [(c.ix, c.iy, c.hits, c.attempts) for c in g.cells()])
@@ -86,6 +99,50 @@ class HitRateGridTests(unittest.TestCase):
             j = HitRateGrid(cfg(persist_path=path, cell_width_px=30.0))
             self.assertEqual(j.cells(), ())
             self.assertTrue(j.load_warnings)
+
+    def test_preview_generation_handles_empty_and_reliable_cells_and_refreshes_on_each_save(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_json = root / "empty" / "hit_rate_grid.json"
+            g0 = HitRateGrid(HitRateConfig(persist_path=empty_json, reliable_min_attempts=3), load=False)
+            self.assertTrue(g0.save(), g0.last_save_error)
+            jpg0 = empty_json.with_suffix(".jpg")
+            self.assertTrue(jpg0.is_file() and empty_json.is_file())
+            with Image.open(jpg0) as im:
+                im.verify()
+            first_bytes = jpg0.read_bytes()
+            # 再加入命中/未命中/达到可靠阈值的格：save 必须重新渲染（同一路径被刷新），且仍同时有 JSON。
+            g0.record(65.0, 5.0, hit=True)
+            g0.record(65.0, 5.0, hit=True)
+            g0.record(65.0, 5.0, hit=True)       # attempts=3 >= reliable_min 3 -> 粗框
+            g0.record(130.0, -35.0, hit=False)  # 上方未命中
+            g0.record(185.0, 25.0, hit=True)
+            self.assertTrue(g0.save(), g0.last_save_error)
+            second_bytes = jpg0.read_bytes()
+            self.assertNotEqual(second_bytes, first_bytes, "每次 JSON 写入都应刷新 JPG 内容")
+            self.assertTrue(second_bytes.startswith(b"\xff\xd8\xff"))
+            self.assertEqual(sorted(p.name for p in jpg0.parent.iterdir()), ["hit_rate_grid.jpg", "hit_rate_grid.json"])
+            self.assertEqual(json.loads(empty_json.read_text(encoding="utf-8"))["cells"][0]["attempts"], 3)
+
+    def test_preview_failure_reports_error_but_keeps_valid_json_and_memory_only_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "hit_rate_grid.json"
+            g = HitRateGrid(HitRateConfig(persist_path=path), load=False)
+            g.record(60.0, 0.0, hit=True)
+            import hit_rate_preview
+            with mock.patch.object(hit_rate_preview, "render_hit_rate_preview", side_effect=RuntimeError("disk jam")):
+                self.assertFalse(g.save())
+            self.assertIn("JPG 预览生成失败", g.last_save_error)
+            self.assertIn("disk jam", g.last_save_error)
+            self.assertTrue(path.is_file(), "JPG 失败不应回滚已经原子写好的 JSON")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["cells"][0]["hits"], 1)
+            self.assertFalse(path.with_suffix(".jpg").exists())
+            with tempfile.TemporaryDirectory() as td2:
+                mem = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+                self.assertIsNone(mem.preview_path)
+                self.assertTrue(mem.save())
+                self.assertEqual(list(Path(td2).iterdir()), [])
 
     def test_config_validation(self):
         with self.assertRaises(ValueError):
