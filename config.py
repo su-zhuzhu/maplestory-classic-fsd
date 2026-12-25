@@ -18,6 +18,17 @@ PROJECT_ROOT = Path(__file__).resolve().parent  # 本文件所在目录=项目�
 ASSETS_DIR = PROJECT_ROOT / "assets"          # 运行时静态素材目录（名字牌模板 nameplate.png 等）
 DATA_DIR = PROJECT_ROOT / "data"              # 运行期学习/持久化数据（data/maps 地图、学习账本等）
 MODELS_DIR = PROJECT_ROOT / "models"          # ONNX 模型目录（视觉模型 models/mc_vision_v3s.onnx）
+SKILLS_DIR = DATA_DIR / "skills"             # 每个技能独立命中率档案：<技能名>.json 与同名 <技能名>.jpg
+
+# -----------------------------------------------------------------------------
+# 0. 技能键盘绑定（scripts/skill_bindings.py 校验；main / debug / 预览共用）
+# -----------------------------------------------------------------------------
+# 每项恰为 {"key": 按键名, "skill": 技能名, "ratio": 0..100 整数使用比例}；全部 ratio 之和必须=100。
+# ratio=0 表示该绑定本期禁用。当前为单技能阶段：运行时按列表顺序仅使用第一个 ratio>0 的技能；
+# 每个技能拥有独立档案 data/skills/<技能名>.json/.jpg，多技能按比例混合出招留待后续。
+SKILL_KEY_BINDINGS = [
+    {"key": "d", "skill": "魔法双击", "ratio": 100},
+]
 
 # -----------------------------------------------------------------------------
 # 1. 窗口与屏幕采集（scripts/screen_capture.py；debug/main/record_map 等入口共用）

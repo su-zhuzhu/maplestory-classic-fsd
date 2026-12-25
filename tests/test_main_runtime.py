@@ -200,8 +200,9 @@ class FakeTransparentOverlay:
 
 
 class MainRuntimeWiringTests(unittest.TestCase):
-    def _run(self, *, grid: HitRateGrid, max_loops: int = 12, map_path="__default_explicit__", extra_patches=(),
-             overlay: bool = False, overlay_fail_updates: int = 0, overlay_pause_gate=None):
+    def _run(self, *, grid: HitRateGrid | None = None, max_loops: int = 12, map_path="__default_explicit__", extra_patches=(),
+             overlay: bool = False, overlay_fail_updates: int = 0, overlay_pause_gate=None,
+             bindings=None, skills_dir=None, use_real_grid: bool = False):
         FakeExecutor.last = None
         FakeTransparentOverlay.instances = []
         FakeTransparentOverlay.fail_updates = int(overlay_fail_updates)
@@ -219,14 +220,21 @@ class MainRuntimeWiringTests(unittest.TestCase):
             mock.patch.object(main, "ScreenCapturer", FakeCapturer),
             mock.patch.object(main, "_find_game_window_exact", lambda _title: 12345),
             mock.patch.object(main, "MinimapYellowDotProvider", FakeWorldProvider),
-            mock.patch.object(main, "HitRateConfig", lambda: HitRateConfig(persist_path=None)),
-            mock.patch.object(main, "HitRateGrid", lambda cfg: grid),
             mock.patch.object(main, "detect_hp_bars", lambda frame, boxes: ()),
             mock.patch.object(main.ke, "KeyboardTimelineExecutor", FakeExecutor),
             mock.patch.object(main.ke, "_DefaultEmergencyPoll", lambda: emergency_poll),
             mock.patch.object(main.ke, "game_is_foreground", lambda *a, **k: True),
             *extra_patches,
         ]
+        if not use_real_grid:
+            patches.extend([
+                mock.patch.object(main, "HitRateConfig", lambda *a, **k: HitRateConfig(persist_path=None)),
+                mock.patch.object(main, "HitRateGrid", lambda cfg, **k: grid),
+            ])
+        if bindings is not None:
+            patches.append(mock.patch.object(main.cfg, "SKILL_KEY_BINDINGS", bindings))
+        if skills_dir is not None:
+            patches.append(mock.patch.object(main.cfg, "SKILLS_DIR", Path(skills_dir)))
         explicit = ROOT / "tests" / "__no_such_map__.json" if map_path == "__default_explicit__" else map_path
         with contextlib.ExitStack() as stack:
             for p in patches:
@@ -235,17 +243,19 @@ class MainRuntimeWiringTests(unittest.TestCase):
                 rc = main.run_live(map_path=explicit, overlay=overlay)
         return rc, buf.getvalue(), FakeExecutor.last, loops["n"]
 
-    def test_in_range_monster_triggers_only_skill_d_with_fresh_direction_and_clean_shutdown(self):
+    def test_in_range_monster_triggers_only_bound_skill_with_fresh_direction_and_clean_shutdown(self):
         grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
         rc, log, ex, loops = self._run(grid=grid, max_loops=10)
         self.assertEqual(rc, 0)
         self.assertIn("][INFO][nav] DECISION ATTACK platform=__temp__ dir=right", log)
-        self.assertIn("ACTION ATTACK(D) platform=__temp__ hint=right", log)
+        self.assertIn("当前生效技能：key='a' skill='普通攻击' ratio=100", log)
+        self.assertIn("ACTION ATTACK(skill=普通攻击,key=a) platform=__temp__ hint=right", log)
+        self.assertIn("DISCARD bucket=- target_platform=__temp__ dir=right reason=temp_platform_not_learnable skill=普通攻击 key=a", log)
         self.assertEqual(ex.resolved_directions, ["right", "right"])
         self.assertEqual(len(ex.d_down_events), 1)
-        self.assertTrue(all(ev.key == "d" for ev in ex.d_down_events))
-        self.assertTrue(any(k == "attack" and keys == ("d",) for k, keys, _ in ex.started))
-        self.assertEqual({ev.key for ev in ex.d_down_events}, {"d"})
+        self.assertTrue(all(ev.key == "a" for ev in ex.d_down_events))
+        self.assertTrue(any(k == "attack" and keys == ("a",) for k, keys, _ in ex.started))
+        self.assertEqual({ev.key for ev in ex.d_down_events}, {"a"})
         self.assertTrue(ex.closed)
         self.assertEqual(ex.held_keys, ())
         # 临时平台可临时出招，但绝不能写命中率网格/生成学习样本
@@ -254,7 +264,7 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertEqual(grid.total_attempts, 0)
         self.assertIn("采样HIT=0 有效未命中=0 丢弃=1", log)
         self.assertIn("残留按键=()", log)
-        self.assertIn("实际按D次数=1", log)
+        self.assertIn("实际按技能键次数=1", log)
         self.assertIn("退出码=0", log)
         self.assertNotIn("ATTACK_CANCELLED", log)
 
@@ -271,7 +281,7 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertTrue(ex.closed)
         self.assertEqual(ex.held_keys, ())
         self.assertIn("残留按键=()", log)
-        self.assertIn("实际按D次数=0", log)
+        self.assertIn("实际按技能键次数=0", log)
         self.assertIn("退出码=0", log)
 
     def test_new_hp_bar_after_real_d_down_records_hit_in_bucketed_grid_without_track_id(self):
@@ -318,6 +328,61 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertEqual((grid.total_hits, grid.total_attempts), (1, 1))
         cell = grid.cell(3, 0)
         self.assertEqual((cell.hits, cell.attempts), (1, 1))
+
+    def test_default_binding_persists_empty_profile_under_data_skills_json_and_jpg(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            skills = Path(td) / "skills"
+            rc, log, ex, _loops = self._run(use_real_grid=True, skills_dir=skills, max_loops=8)
+            self.assertEqual(rc, 0)
+            self.assertEqual({ev.key for ev in ex.d_down_events}, {"a"})
+            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["普通攻击.jpg", "普通攻击.json"])
+            import json
+            doc = json.loads((skills / "普通攻击.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc["skill"], "普通攻击")
+            self.assertEqual(doc["cells"], [])
+            self.assertIn(f"JSON={skills / '普通攻击.json'}", log)
+            self.assertIn(f"预览={skills / '普通攻击.jpg'}", log)
+            self.assertIn("结束摘要：实际按技能键次数=1", log)
+            self.assertNotIn("按D", log)
+            self.assertNotIn("ATTACK(D)", log)
+
+    def test_custom_single_binding_uses_its_own_key_skill_and_profile_files(self):
+        import json
+        import tempfile
+        binding = [{"key": "d", "skill": "魔法双击", "ratio": 100}]
+        with tempfile.TemporaryDirectory() as td:
+            skills = Path(td) / "skills"
+            rc, log, ex, _loops = self._run(use_real_grid=True, skills_dir=skills, bindings=binding, max_loops=8)
+            self.assertEqual(rc, 0)
+            self.assertEqual({ev.key for ev in ex.d_down_events}, {"d"})
+            self.assertEqual([keys for k, keys, _ in ex.started if k == "attack"], [("d",)])
+            self.assertIn("当前生效技能：key='d' skill='魔法双击' ratio=100", log)
+            self.assertIn("ACTION ATTACK(skill=魔法双击,key=d)", log)
+            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["魔法双击.jpg", "魔法双击.json"])
+            self.assertEqual(json.loads((skills / "魔法双击.json").read_text(encoding="utf-8"))["skill"], "魔法双击")
+            self.assertFalse((skills / "普通攻击.json").exists())
+
+    def test_multiple_positive_bindings_use_only_first_enabled_in_this_phase(self):
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        binding = [{"key": "a", "skill": "普通攻击", "ratio": 30}, {"key": "d", "skill": "魔法双击", "ratio": 70}]
+        rc, log, ex, _loops = self._run(grid=grid, bindings=binding, max_loops=9)
+        self.assertEqual(rc, 0)
+        self.assertEqual({ev.key for ev in ex.d_down_events}, {"a"})
+        self.assertEqual([keys for k, keys, _ in ex.started if k == "attack"], [("a",)])
+        self.assertIn("本期单技能模式：按绑定顺序仅使用首个生效技能 key='a' skill='普通攻击' ratio=30", log)
+        self.assertIn("ACTION ATTACK(skill=普通攻击,key=a)", log)
+        self.assertNotIn("ACTION ATTACK(skill=魔法双击,key=d)", log)
+        self.assertNotIn("ACTION ATTACK(skill=魔法双击", log)
+
+    def test_invalid_bindings_fail_before_any_model_or_key_action(self):
+        binding = [{"key": "a", "skill": "普通攻击", "ratio": 90}]
+        rc, log, ex, loops = self._run(bindings=binding, max_loops=5)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(ex)
+        self.assertEqual(loops, 0)
+        self.assertIn("技能按键绑定配置无效", log)
+        self.assertIn("ratio 总和必须等于100", log)
 
     def test_overlay_is_optional_and_disabled_path_never_creates_window(self):
         grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
@@ -378,7 +443,7 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertEqual(ex.held_keys, ())
         self.assertEqual(log.count("][WARN][main] debug overlay 绘制/更新 失败"), 1)
         self.assertIn("仅禁用叠加层，自动流程继续", log)
-        self.assertIn("实际按D次数=1", log)
+        self.assertIn("实际按技能键次数=1", log)
         self.assertIn("退出码=0", log)
 
     def test_overlay_hides_on_foreground_pause_shows_on_resume_and_resets_presenter(self):

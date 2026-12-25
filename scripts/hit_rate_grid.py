@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""hit_rate_grid.py —— 无 ID 的二维分桶命中率学习器（纯逻辑 + JSON 持久化 + 同名 JPG 技能范围预览）。
+"""hit_rate_grid.py —— 无 ID 的二维分桶技能命中率学习器（纯逻辑 + 每技能独立 JSON/JPG 档案）。
 
-口径（用户 2026-12-24 确认）：
+口径（用户 2026-12-24 确认，2026-12-25 解耦为每技能档案）：
+  * 每个 HitRateGrid 实例只代表一个技能的一份档案，数据由 skill_bindings 定位到 data/skills/<技能名>.json；
+    同目录同名 <技能名>.jpg 是该技能范围预览。模块不再拥有全局 data/hit_rate_grid.json 路径。
   * 以玩家脚底为原点，dx = 目标脚底 x - 玩家脚底 x（水平对称取 |dx|），dy = 目标脚底 y - 玩家脚底 y（上下不共享）。
-  * 只记录每次 D 真实按下的一个样本：被选目标所在格子 attempts += 1；按后目标附近出现新血条，或按前已有清晰血条
+  * 只记录每次当前技能键真实按下的一个样本：被选目标所在格子 attempts += 1；按后目标附近出现新血条，或按前已有清晰血条
     而其可见绿色填充长度缩短（>= SamplingConfig.bar_shrink_min_px）时 hits += 1。不存 MISS 字段，失败数 = attempts - hits。
-  * save() 先原子写 hit_rate_grid.json，JSON 成功后立即把同一份网格渲染为同名 hit_rate_grid.jpg 技能范围预览（也原子替换）。
+  * save() 先原子写该技能的 .json，JSON 成功后立即把同一份网格渲染为同目录同名 .jpg 技能范围预览（也原子替换）。
   * 每格命中率先验为 Beta(alpha0, beta0)（默认均匀 Beta(1,1)），后验 Beta(alpha0+hits, beta0+attempts-hits)。
   * 打分用「后验均值 + 不确定性奖励（UCB 近似）」：mean + kappa * sqrt(mean*(1-mean)/(alpha0+beta0+n+1))。
     n 越大奖励越小；没有样本时仍有乐观探索值，因此不需要单独的 probe/explore 动作。
@@ -22,7 +24,6 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-DEFAULT_GRID_PATH = Path(__file__).resolve().parent.parent / "data" / "hit_rate_grid.json"
 GRID_VERSION = 1
 
 
@@ -35,7 +36,7 @@ class HitRateConfig:
     beta0: float = 1.0
     ucb_weight: float = 0.5
     reliable_min_attempts: int = 8              # 用户口径 5~10 次有效测试，先取中值 8
-    persist_path: Path | None = DEFAULT_GRID_PATH
+    persist_path: Path | None = None            # None=纯内存；生产由 skill_bindings.skill_paths() 显式给每技能路径
 
     def __post_init__(self) -> None:
         for name in ("cell_width_px", "cell_height_px", "alpha0", "beta0"):
@@ -86,11 +87,22 @@ def bucket_of(dx_px: float, dy_px: float, cfg: HitRateConfig | None = None) -> t
     return ix, iy
 
 
+def _paired_preview_path(json_path: Path) -> Path:
+    """同名预览路径；按文件名后缀整体替换，避免技能名内带点时 with_suffix 截断错名。"""
+    path = Path(json_path)
+    name = path.name
+    stem = name[:-5] if name.lower().endswith(".json") else path.stem
+    return path.with_name(stem + ".jpg")
+
+
 class HitRateGrid:
     """每格只存 (hits, attempts) 的 Beta-Binomial 统计表。"""
 
-    def __init__(self, cfg: HitRateConfig | None = None, *, load: bool = True) -> None:
+    def __init__(self, cfg: HitRateConfig | None = None, *, load: bool = True, skill_name: str | None = None) -> None:
         self.cfg = cfg or HitRateConfig()
+        if skill_name is not None and (not isinstance(skill_name, str) or not skill_name.strip()):
+            raise ValueError("skill_name 必须是非空字符串或 None")
+        self.skill_name = skill_name
         self._cells: dict[tuple[int, int], list[int]] = {}
         self.last_save_error: str | None = None
         self.load_warnings: list[str] = []
@@ -146,7 +158,7 @@ class HitRateGrid:
     # ------------------------------------------------------------------ 持久化
     def to_document(self) -> dict[str, Any]:
         c = self.cfg
-        return {
+        doc = {
             "version": GRID_VERSION,
             "params": {"cell_width_px": float(c.cell_width_px), "cell_height_px": float(c.cell_height_px),
                        "alpha0": float(c.alpha0), "beta0": float(c.beta0), "ucb_weight": float(c.ucb_weight),
@@ -154,6 +166,9 @@ class HitRateGrid:
             "cells": [{"ix": ix, "iy": iy, "hits": int(v[0]), "attempts": int(v[1])}
                       for (ix, iy), v in sorted(self._cells.items())],
         }
+        if self.skill_name is not None:
+            doc["skill"] = self.skill_name
+        return doc
 
     def _load(self, path: Path) -> None:
         try:
@@ -162,6 +177,10 @@ class HitRateGrid:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or raw.get("version") != GRID_VERSION:
                 self.load_warnings.append(f"忽略不兼容的命中率网格文件：{path}")
+                return
+            owner = raw.get("skill")
+            if self.skill_name is not None and owner is not None and str(owner) != self.skill_name:
+                self.load_warnings.append(f"技能档案归属不符（文件 skill={owner!r}，期望 {self.skill_name!r}），忽略旧表：{path}")
                 return
             params = raw.get("params", {})
             # 格子尺寸是分桶语义的一部分：与当前配置不一致的旧表无法直接合并，忽略并提示重新积累。
@@ -181,10 +200,10 @@ class HitRateGrid:
     @property
     def preview_path(self) -> Path | None:
         """与持久化 JSON 同目录同名的技能范围预览 JPG 路径；不落盘。"""
-        return None if self.cfg.persist_path is None else self.cfg.persist_path.with_suffix(".jpg")
+        return None if self.cfg.persist_path is None else _paired_preview_path(self.cfg.persist_path)
 
     def save(self) -> bool:
-        """原子写 hit_rate_grid.json；JSON 成功后同步把同一份网格渲染为同名 .jpg 技能范围预览。
+        """原子写本技能的 .json；JSON 成功后同步把同一份网格渲染为同目录同名 .jpg 技能范围预览。
 
         返回 True 表示 JSON 与 JPG 都成功。若 JSON 已写成功但 JPG 生成失败：保留新 JSON，last_save_error 记录预览错误并返回 False。
         仅内存模式 persist_path=None 不写任何文件，直接返回 True。
@@ -206,7 +225,7 @@ class HitRateGrid:
             self.last_save_error = f"JSON: {type(exc).__name__}: {exc}"
             return False
         # 预览与 JSON 同源（同一份 to_document 快照），JSON 每次成功落盘后都会刷新 JPG；JPG 自身也原子替换。
-        preview = path.with_suffix(".jpg")
+        preview = _paired_preview_path(path)
         try:
             from hit_rate_preview import render_hit_rate_preview
             render_hit_rate_preview(doc, preview)

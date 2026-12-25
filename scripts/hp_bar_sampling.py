@@ -2,7 +2,7 @@
 """hp_bar_sampling.py —— 无 ID 的“新血条出现 / 既有血条绿色填充缩短”学习采样器（纯逻辑，不抓屏/不读像素/不发键）。
 
 口径（2026-12-25 新增既有血条缩短）：
-  * 每次 D 真实按下只产生 1 个样本，记在被选目标（实际按下那一刻、同平台重新校验出的目标）脚下相对坐标所在格子。
+  * 每次当前攻击技能键真实按下只产生 1 个样本，记在被选目标（实际按下那一刻、同平台重新校验出的目标）脚下相对坐标所在格子。
   * 路径 A（按前目标附近无血条）：看“新条出现”。按下后窗口内该目标附近首次出现血条 -> HIT=1, attempts=1, reason=new_bar_near_target；
     窗口内始终无血条但目标邻域持续可观察 -> HIT=0, attempts=1, reason=window_elapsed_without_new_bar。
   * 路径 B（按前目标附近已有清晰血条）：看“绿色填充长度缩短”。以按前最近那条非模糊血条的可见绿色填充宽度 fill_width 为基线
@@ -92,7 +92,7 @@ class SampleBox:
 @dataclass(frozen=True)
 class SamplingConfig:
     """未标定起步默认值：采样窗口、目标邻域跟随门限与血条邻域判定。"""
-    confirm_window_sec: float = 0.55              # D 按下后等待新血条出现 / 既有血条缩短的窗口
+    confirm_window_sec: float = 0.55              # 技能键按下后等待新血条出现 / 既有血条缩短的窗口
     bar_shrink_min_px: float = 2.0                 # 既有血条可见绿色填充宽度较按前基线至少缩短这么多像素才计 HIT（抗抗锯齿抖动）
     bar_near_x_pad_px: float = 36.0               # 血条中心相对目标框中心的水平容差 = 半框宽 + 此值
     bar_above_max_px: float = 120.0               # 血条底边最高可到目标框顶上方多少像素
@@ -162,7 +162,7 @@ def bar_near_box(bar: SampleBar, box: SampleBox, cfg: SamplingConfig) -> bool:
 
 
 class HpBarSampler:
-    """把“D 真实按下 + 按下前后帧的血条/怪框”变成严格的 (hits, attempts) 样本。"""
+    """把“当前技能键真实按下 + 按下前后帧的血条/怪框”变成严格的 (hits, attempts) 样本。"""
 
     def __init__(self, grid: HitRateGrid, cfg: SamplingConfig | None = None) -> None:
         self.grid = grid
@@ -201,11 +201,11 @@ class HpBarSampler:
         self._last_frame_at = now
         return self._advance(now)
 
-    # ------------------------------------------------------------------ D 真实按下
-    def on_d_key_down(self, now: float, *, target_platform_id: str | None, direction: str | None,
+    # ------------------------------------------------------------------ 技能键真实按下
+    def on_attack_key_down(self, now: float, *, target_platform_id: str | None, direction: str | None,
                       player_feet: tuple[float, float], hint_box: SampleBox | None = None,
                       target_filter=None, strict_direction: bool = False) -> bool:
-        """执行层在 D 真正按下时调用：用最新完整帧的同平台目标重新校验方向并开启采样。
+        """执行层在攻击技能键真正按下时调用：用最新完整帧的同平台目标重新校验方向并开启采样。
 
         返回 True 表示本帧有合法新试验（或无效按下已被忽略？——只有真正开启有效试验才 True）。
         - 只看最近完整帧的当前可见框，没有持久 ID。

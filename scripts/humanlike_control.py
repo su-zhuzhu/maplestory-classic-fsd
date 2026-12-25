@@ -5,8 +5,8 @@
 本模块只保留两类东西：
   1. 节拍抖动：GaussianJitter 截断正态倍率，用于等待/出招间隔/起跳提前量；
   2. MotionComposer/KeyTimeline：把移动、连招、攻击脉冲、跳抓等编码为绝对时间按键保持区间，供 keyboard_executor 原样播放。
-D 技能独立时序参数（转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s）仍可按技能单独调；均未实机逐项标定。
-本模块纯规划、不 import ctypes/真实键盘后端、不抓屏、不发键。普通攻击 A 仍只是通用规划接口的默认键位，main 不自动发送。
+攻击动作时序（转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s）是通用参数；按键与技能名由根配置 SKILL_KEY_BINDINGS 决定，本模块不持有任何技能键。
+本模块纯规划、不 import ctypes/真实键盘后端、不抓屏、不发键；攻击规划接口必须由调用者显式给 attack_key。
 """
 
 from __future__ import annotations
@@ -56,18 +56,14 @@ class HumanlikeConfig:
     rope_slide_extra_min_sec: float = 0.35 # 不跳时继续下滑的额外时长范围
     rope_slide_extra_max_sec: float = 0.85
 
-    # 键名沿用已确认的旧配置命名；本模块只输出字符串标签，不映射/不发送
+    # 导航键名：本模块只输出字符串标签，不映射/不发送；技能/攻击键不从本配置取，统一见根 config.SKILL_KEY_BINDINGS
     key_left: str = "left"
     key_right: str = "right"
     key_up: str = "up"
     key_jump: str = "space"
-    key_attack: str = "a"          # 普通攻击（保持原键位；新 main.py 当前不使用）
-    key_skill_d: str = "d"         # 新增单体方向技能 D；独立射程账本 skill_d / 独立拟人时序
-    # ---- D 技能独立拟人时序（初值近似普通攻击A：转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s；可单独调，不影响A）----
-    skill_d_turn_lead_sec: float = 0.07
-    skill_d_pulse_sec: float = 0.06
-    skill_d_interval_sec: float = 0.42
-    skill_d_follow_sec: float = 0.10
+    # ---- 通用攻击技能拟人时序（转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s；具体按哪个键由绑定/调用者显式给）----
+    attack_turn_lead_sec: float = 0.07
+    attack_follow_sec: float = 0.10
 
     def __post_init__(self) -> None:
         if not (0.0 <= float(self.jitter_fraction) <= 1.0) or not math.isfinite(float(self.jitter_fraction)):
@@ -89,12 +85,11 @@ class HumanlikeConfig:
             v = float(getattr(self, name))
             if not math.isfinite(v) or v < 0.0:
                 raise ValueError(f"{name} 必须是非负有限数")
-        for name in ("air_time_sec", "attack_pulse_sec", "attack_interval_sec", "climb_up_after_jump_sec",
-                     "skill_d_pulse_sec", "skill_d_interval_sec"):
+        for name in ("air_time_sec", "attack_pulse_sec", "attack_interval_sec", "climb_up_after_jump_sec"):
             v = float(getattr(self, name))
             if not math.isfinite(v) or v <= 0.0:
                 raise ValueError(f"{name} 必须 >0")
-        for name in ("skill_d_turn_lead_sec", "skill_d_follow_sec"):
+        for name in ("attack_turn_lead_sec", "attack_follow_sec"):
             v = float(getattr(self, name))
             if not math.isfinite(v) or v < 0.0:
                 raise ValueError(f"{name} 必须 >=0")
@@ -304,7 +299,9 @@ class MotionComposer:
             t.add(self.cfg.key_jump, takeoff, takeoff + tap, "jump_tap")
 
         if air_attacks > 0:
-            atk = str(self.cfg.key_attack if attack_key is None else attack_key)
+            if not isinstance(attack_key, str) or not attack_key:
+                raise ValueError("air_attacks>0 时必须显式提供非空 attack_key（技能键来自绑定，不在 HumanlikeConfig）")
+            atk = str(attack_key)
             delay = self.jitter.scale(self.cfg.air_attack_delay_sec, self.rng)
             delay = min(delay, air * 0.8)                       # 第一刀保持在滞空内（最早=起跳瞬间）
             cursor = takeoff + delay
@@ -318,18 +315,18 @@ class MotionComposer:
                 cursor += self.jitter.attack_interval(self.cfg.attack_interval_sec, self.rng)
         return t
 
-    def plan_attack_burst(self, start: float, count: int, *, direction: str | None = None,
+    def plan_attack_burst(self, start: float, count: int, *, attack_key: str, direction: str | None = None,
                           first_delay_sec: float = 0.0, interval_sec: float | None = None,
-                          pulse_sec: float | None = None, attack_key: str | None = None,
+                          pulse_sec: float | None = None,
                           follow_sec: float | None = None) -> KeyTimeline:
         """连续出招：方向键（若给定）从 start 起持续按住覆盖全部攻击与收尾；攻击脉冲按抖动后间隔叠加，无停顿。
 
-        attack_key=None 用默认普通攻击键 cfg.key_attack('a')；释放 D 技能时显式传 cfg.key_skill_d('d')。
-        每个技能使用同一个 composer 的独立时序基准（后续可按技能扩展不同冷却/前摇参数）。
+        attack_key 必须由调用者显式提供（运行时来自根配置绑定）；本模块不持有默认技能键。
+        时序使用通用攻击参数，后续可按技能扩展不同冷却/前摇参数。
         """
-        atk = str(self.cfg.key_attack if attack_key is None else attack_key)
-        if not atk:
-            raise ValueError("attack_key 不能为空")
+        if not isinstance(attack_key, str) or not attack_key:
+            raise ValueError("attack_key 必须是非空字符串（显式传入绑定技能键）")
+        atk = attack_key
         s = float(start)
         if not math.isfinite(s):
             raise ValueError("start 必须是有限数")

@@ -7,10 +7,11 @@
 职责：
   * 感知（只读）：抓帧 -> mc_vision_v3s ONNX(DirectML) 仅 monster -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框；绳位姿只读地图。
   * 决策：navigator.Navigator 内部 UtilityDecider 降频打分（单列表、平台锁、UCB），执行层原频率产出 NavCommand/FightIntent。
-  * 执行：NavCommand 交 keyboard_executor 原样播放；ATTACK 用 play_attack_async 在 D 真正按下前一刻用最新帧同平台目标重新校验/覆盖方向。
-  * 学习（无命中归因/无 track_id）：D 真实按下时 HpBarSampler 绑定被选目标格子；按后窗口内目标附近首次出现新血条，
+  * 执行：NavCommand 交 keyboard_executor 原样播放；ATTACK 用 play_attack_async，在配置绑定的技能键真正按下前一刻
+    用最新帧同平台目标重新校验/覆盖方向。
+  * 学习（无命中归因/无 track_id）：当前生效技能键真实按下时 HpBarSampler 绑定被选目标格子；按后窗口内目标附近首次出现新血条，
     或按前已有清晰血条而其可见绿色填充长度缩短 = HIT；明确未出现/未缩短只加 attempts，观测丢失/模糊不可量则丢弃。
-    HitRateGrid 以 Beta-Binomial 统计每格 hits/attempts，并在每次保存 JSON 后刷新同名 .jpg 技能范围预览。
+    当前单技能阶段按根配置取首个 ratio>0 绑定；HitRateGrid 独立写 data/skills/<技能名>.json，并刷新同名 .jpg 预览。
 旧 AttackRangeLearner/P90/探针、MonsterTrackTracker、attack_feedback、HitFeedbackDetector(track_id) 全部退出生产路径。
 """
 
@@ -40,6 +41,7 @@ from debug_overlay import LiveOverlayPresenter  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
 from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from hp_bar_sampling import HpBarSampler, SampleBar, SampleBox, SamplingConfig  # noqa: E402
+from skill_bindings import active_skill_binding, format_binding, format_bindings, load_skill_bindings, skill_paths  # noqa: E402
 from hit_feedback import detect_hp_bars  # noqa: E402
 from humanlike_control import HumanlikeConfig, KeyTimeline, MotionComposer, DIR_LEFT, DIR_RIGHT  # noqa: E402
 from logger import get_logger  # noqa: E402
@@ -54,11 +56,6 @@ keys_log = get_logger("keys")
 sample_log = get_logger("sample")
 learn_log = get_logger("learn")
 nav_log = get_logger("nav")
-
-# 攻击档案：A=普通攻击（保留键位但绝不自动使用）；D=唯一允许自动释放的单体方向技能。
-BASIC_ATTACK_KEY = "a"
-ACTIVE_SKILL_NAME = "skill_d"
-ACTIVE_ATTACK_KEY = "d"
 
 # 名字牌锚点恢复（原样保留）：先静默0.8s只被动扩搜；之后低频轻推约1次/秒、6次封顶、再长静默8s。
 MOVE_PULSE_SEC = 0.16
@@ -113,8 +110,21 @@ def _print_pause() -> None:
 
 
 def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> int:
-    log.info("启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF；不发送A"
+    log.info("启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF"
           + ("；--overlay 只读叠加层随主循环运行" if overlay else ""))
+    # 绑定校验先于重模型/锚点初始化：坏配置不得加载学习档案或进入按键流程。
+    try:
+        bindings = load_skill_bindings(cfg.SKILL_KEY_BINDINGS)
+        active_binding = active_skill_binding(bindings)
+    except Exception as exc:
+        log.warn(f"技能按键绑定配置无效：{exc}")
+        return 1
+    log.info(f"技能绑定：{format_bindings(bindings)}")
+    enabled_bindings = [b for b in bindings if b.ratio > 0]
+    if len(enabled_bindings) > 1:
+        log.info(f"本期单技能模式：按绑定顺序仅使用首个生效技能 {format_binding(active_binding)}；其余正比例绑定暂不混合出招")
+    else:
+        log.info(f"当前生效技能：{format_binding(active_binding)}")
     if not vc.MODEL_PATH.is_file():
         log.info(f"启动失败：找不到 {vc.MODEL_PATH}")
         return 1
@@ -140,17 +150,15 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
 
     hcfg = HumanlikeConfig()
     composer = MotionComposer(hcfg)
-    if ACTIVE_ATTACK_KEY != hcfg.key_skill_d or BASIC_ATTACK_KEY != hcfg.key_attack:
-        log.info("配置不一致：当前自动技能应为 D，A 仅普通攻击不自动发送。")
-        return 1
     nav_cfg = NavigatorConfig(
         feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
         same_layer_y_tol_px=float(cfg.SAME_LAYER_Y_TOLERANCE),
     )
     try:
-        grid = HitRateGrid(HitRateConfig())
+        skill_json_path, skill_jpg_path = skill_paths(active_binding.skill, cfg.SKILLS_DIR)
+        grid = HitRateGrid(HitRateConfig(persist_path=skill_json_path), skill_name=active_binding.skill)
     except Exception as exc:
-        log.info(f"命中率网格初始化失败：{exc}")
+        log.info(f"技能 {active_binding.skill!r} 命中率档案初始化失败：{exc}")
         return 1
     sampler = HpBarSampler(grid, SamplingConfig())
     for warning in grid.load_warnings:
@@ -179,15 +187,15 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
     pending_nav: NavCommand | None = None
     attack_meta: dict = {}
     counters = {"attack_plans": 0, "attack_down_events": 0, "sample_hits": 0, "sample_nonhits": 0, "sample_discarded": 0}
-    # 最新完整感知帧快照：供执行器线程在 D 真正按下前一刻无锁竞争地读取（只在 lock 内整体替换不可变字段）。
+    # 最新完整感知帧快照：供执行器线程在技能键真正按下前一刻无锁竞争地读取（只在 lock 内整体替换不可变字段）。
     latest_snapshot: dict = {"anchor": None, "world": None, "monsters": (), "platform": None, "frame_at": None}
     aim_state: dict = {"target_platform_id": None, "direction": None}
     save_warn_state: dict = {"last": None}
     discard_seen = {"n": 0}
 
     def on_key_event(e: ke.ExecutedKeyEvent) -> None:
-        # 只有 D 真正按下的回调才可能产生样本；方向是执行器刚才用最新帧同平台目标校验/覆盖后的最终方向。
-        if e.key != ACTIVE_ATTACK_KEY or not e.down:
+        # 只有当前绑定技能键真正按下的回调才可能产生样本；方向是执行器刚才用最新帧同平台目标校验/覆盖后的最终方向。
+        if e.key != active_binding.key or not e.down:
             return
         now_perf = time.perf_counter()
         with lock:
@@ -208,18 +216,20 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 reject_reason = "non_map_platform_not_learnable"
             if reject_reason is None:
                 feet = (float(anchor_now[0]), float(anchor_now[1]) + float(nav_cfg.feet_offset_y_px))
-                opened = sampler.on_d_key_down(now_perf, target_platform_id=str(pid), direction=direction, player_feet=feet,
-                                               target_filter=navigator.decider.execution_attack_eligible, strict_direction=True)
+                opened = sampler.on_attack_key_down(now_perf, target_platform_id=str(pid), direction=direction, player_feet=feet,
+                                                    target_filter=navigator.decider.execution_attack_eligible, strict_direction=True)
             if opened:
-                active = sampler._active
-                baseline_txt = "按前有血条→候绿色填充缩短" if (active is not None and active.baseline_bar is not None) else "按前无血条→候新条出现"
-                sample_log.info(f"START bucket={None if active is None else active.bucket} target_platform={pid} dir={direction} ({baseline_txt})")
+                trial = sampler._active
+                baseline_txt = "按前有血条→候绿色填充缩短" if (trial is not None and trial.baseline_bar is not None) else "按前无血条→候新条出现"
+                sample_log.info(f"START bucket={None if trial is None else trial.bucket} target_platform={pid} dir={direction} "
+                                f"skill={active_binding.skill} key={active_binding.key} ({baseline_txt})")
             else:
                 if reject_reason is None:
                     reject_reason = sampler.discarded[-1].reason if sampler.discarded else "no_fresh_baseline_or_active_trial"
                     discard_seen["n"] = len(sampler.discarded)
                 counters["sample_discarded"] += 1
-                sample_log.info(f"DISCARD bucket=- target_platform={pid} dir={direction} reason={reject_reason}")
+                sample_log.info(f"DISCARD bucket=- target_platform={pid} dir={direction} reason={reject_reason} "
+                                f"skill={active_binding.skill} key={active_binding.key}")
 
     def report_grid_save(tag: str) -> None:
         err = getattr(grid, "last_save_error", None)
@@ -245,7 +255,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         except ke.PlaybackCancelledError as exc:
             reason = "cancelled"
             if kind == "attack":
-                log.info(f"ATTACK_CANCELLED platform={meta.get('target_platform_id')} reason={exc} -> D未按下")
+                log.info(f"ATTACK_CANCELLED platform={meta.get('target_platform_id')} skill={meta.get('skill')} key={meta.get('key')} reason={exc} -> 技能键未按下")
         except Exception as exc:
             raise StopRun(f"真实键盘动作异常：{type(exc).__name__}: {exc}", 1)
         if kind == "nav" and cmd is not None:
@@ -325,7 +335,9 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         log.info(f"决策：单列表 Utility（平台锁/UCB/Beta-Binomial）；决策拍={nav_cfg.decision_period_sec:g}s，执行层原频率；"
               f"格子={grid.cfg.cell_width_px:g}x{grid.cfg.cell_height_px:g}px reliable_n>={grid.cfg.reliable_min_attempts} "
               f"网格文件={grid.cfg.persist_path}")
-        log.info(f"攻击档案：唯一自动技能 D（key={ACTIVE_ATTACK_KEY!r}）；普通攻击 A 禁用不发送；新血条出现或既有清晰血条绿色填充缩短均计 HIT，不做同目标归因。")
+        log.info(f"攻击档案：当前生效技能={active_binding.skill!r} key={active_binding.key!r} ratio={active_binding.ratio}；"
+                 f"本次只使用此技能（单技能阶段），技能档案 JSON={skill_json_path} JPG={skill_jpg_path}；"
+                 f"新血条出现或既有清晰血条绿色填充缩短均计 HIT，不做同目标归因。")
         log.info("切到游戏窗口保持前台即开始；离开前台自动中止当前动作松键并暂停。")
 
         start_wall = time.perf_counter()
@@ -490,7 +502,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 else:
                     nav_log.info(line)
 
-            # 更新最新完整帧快照 + 推进采样窗口（在 lock 内与 D down 回调串行）。
+            # 更新最新完整帧快照 + 推进采样窗口（在 lock 内与技能键 down 回调串行）。
             with lock:
                 if player_center is not None and navigator.current_platform is not None:
                     cands = classify_monsters(monster_dets, anchor=player_center, world=world_pos,
@@ -539,7 +551,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 cmd_to_start, pending_nav = pending_nav, None
                 _start_nav(cmd_to_start)
 
-            # ---------------- ATTACK：执行器在 D 真正按下前一刻用最新帧同平台目标重新校验/覆盖方向 ----------------
+            # ---------------- ATTACK：执行器在技能键真正按下前一刻用最新帧同平台目标重新校验/覆盖方向 ----------------
             if (step.fight is not None and step.fight.action == "attack" and job_kind is None and pending_nav is None
                     and now >= next_attack_at and not sampler.busy):
                 fight = step.fight
@@ -572,17 +584,18 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                     return fresh
 
                 ev = threading.Event()
-                turn_lead = float(composer.jittered_wait(hcfg.skill_d_turn_lead_sec))
-                pulse = float(composer.jitter.scale(hcfg.skill_d_pulse_sec, composer.rng))
-                follow = float(composer.jitter.scale(hcfg.skill_d_follow_sec, composer.rng))
-                fut = executor.play_attack_async(attack_key=ACTIVE_ATTACK_KEY, resolve_direction=resolve_direction,
+                turn_lead = float(composer.jittered_wait(hcfg.attack_turn_lead_sec))
+                pulse = float(composer.jitter.scale(hcfg.attack_pulse_sec, composer.rng))
+                follow = float(composer.jitter.scale(hcfg.attack_follow_sec, composer.rng))
+                fut = executor.play_attack_async(attack_key=active_binding.key, resolve_direction=resolve_direction,
                                                  turn_lead_sec=turn_lead, pulse_sec=pulse, follow_sec=follow, cancel_event=ev)
                 job_kind, job_future, job_cancel, job_cmd = "attack", fut, ev, None
                 active_nav_token = None
-                attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now}
+                attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now,
+                               "skill": active_binding.skill, "key": active_binding.key}
                 counters["attack_plans"] += 1
-                next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.skill_d_interval_sec))
-                log.info(f"ACTION ATTACK(D) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
+                next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.attack_interval_sec))
+                log.info(f"ACTION ATTACK(skill={active_binding.skill},key={active_binding.key}) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
 
             # ---------------- 锚点丢失恢复：静默 -> 低频轻推（原逻辑保留）----------------
             if (player_center is None and job_kind is None and pending_nav is None
@@ -668,10 +681,11 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         except Exception:
             pass
         try:
-            log.info(f"结束摘要：实际按D次数={counters['attack_down_events']} 计划={counters['attack_plans']} "
+            log.info(f"结束摘要：实际按技能键次数={counters['attack_down_events']} 计划={counters['attack_plans']} "
+                  f"技能={active_binding.skill} key={active_binding.key} "
                   f"采样HIT={counters['sample_hits']} 有效未命中={counters['sample_nonhits']} 丢弃={counters['sample_discarded']} | "
-                  f"命中率网格 cells={len(grid.cells())} hits={grid.total_hits} attempts={grid.total_attempts} "
-                  f"reliable_min_attempts={grid.cfg.reliable_min_attempts} 保存路径={grid.cfg.persist_path}")
+                  f"技能档案 cells={len(grid.cells())} hits={grid.total_hits} attempts={grid.total_attempts} "
+                  f"reliable_min_attempts={grid.cfg.reliable_min_attempts} 保存路径={grid.cfg.persist_path} 预览={grid.preview_path}")
         except Exception:
             pass
         if getattr(grid, "last_save_error", None):
@@ -708,7 +722,13 @@ def main() -> int:
     if not args.no_elevate and not _is_elevated():
         log.info("=" * 86)
         log.info("当前非管理员，即将请求 UAC 提权并在新管理员窗口启动。")
-        log.info("只发送方向键/上/下/空格/技能键 D（不发送普通攻击 A）；不喝药、不BUFF。点“否/取消”则不会启动、不会发送任何按键。")
+        try:
+            _prompt_active = active_skill_binding(load_skill_bindings(cfg.SKILL_KEY_BINDINGS))
+            _prompt_bind = f"当前生效技能 {_prompt_active.skill!r}（key={_prompt_active.key!r}，单技能阶段只发送该绑定技能键）"
+        except Exception as exc:
+            log.warn(f"技能按键绑定配置无效：{exc}")
+            return 1
+        log.info(f"只发送方向键/上/下/空格与绑定技能键；{_prompt_bind}；不喝药、不BUFF。点“否/取消”则不会启动、不会发送任何按键。")
         ok, err = relaunch_elevated(__file__, sys.argv[1:])
         if not ok:
             log.info(f"提权启动失败：{err}")

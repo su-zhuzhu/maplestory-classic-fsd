@@ -44,6 +44,7 @@ from vision import (  # noqa: E402,F401
     NMS_IOU_THRESHOLD, MAX_DETECTIONS, Detection, YoloOnnxModel,
 )
 from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
+from skill_bindings import active_skill_binding, format_binding, load_skill_bindings, skill_paths  # noqa: E402
 from hp_bar_sampling import SampleBox  # noqa: E402
 from hit_feedback import detect_hp_bars  # noqa: E402
 from humanlike_control import HumanlikeConfig  # noqa: E402
@@ -93,7 +94,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _run_debug(args: argparse.Namespace) -> int:
     rx, ry, rw, rh = INFER_ROI
-    log.info("只读 Utility 预演（不发送任何按键/鼠标、不录制地图、不写命中率网格）；地图录制请使用 record_map.py")
+    log.info("只读 Utility 预演（不发送任何按键/鼠标、不录制地图、不写技能命中率档案）；地图录制请使用 record_map.py")
+    try:
+        bindings = load_skill_bindings(cfg.SKILL_KEY_BINDINGS)
+        active_binding = active_skill_binding(bindings)
+        skill_json_path, _skill_jpg_path = skill_paths(active_binding.skill, cfg.SKILLS_DIR)
+    except Exception as exc:
+        log.error(f"启动失败：技能按键绑定配置无效：{exc}")
+        return 1
+    log.info(f"只读预演当前生效技能：{format_binding(active_binding)}；档案只读路径={skill_json_path}")
     log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；只画无 ID 框：怪物红/玩家粉/原始血条洋红；绳只画地图数据；决策只打印终端")
     if not MODEL_PATH.is_file():
         log.error(f"启动失败：找不到合并视觉模型：{MODEL_PATH}")
@@ -120,16 +129,16 @@ def _run_debug(args: argparse.Namespace) -> int:
     hcfg = HumanlikeConfig()
     nav_cfg = NavigatorConfig(feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
                               same_layer_y_tol_px=float(cfg.SAME_LAYER_Y_TOLERANCE))
-    # 只读加载已持久化命中率网格用于预演；persist_path=None 复制到内存后不再保存/写盘。
+    # 只读加载当前生效技能的档案；persist_path=None 复制到内存后不再保存/写盘。
     try:
-        loaded_grid = HitRateGrid(HitRateConfig())
+        loaded_grid = HitRateGrid(HitRateConfig(persist_path=skill_json_path), skill_name=active_binding.skill)
         for w in loaded_grid.load_warnings:
             log.warning(w)
-        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False, skill_name=active_binding.skill)
         grid._cells = {k: list(v) for k, v in loaded_grid._cells.items()}
     except Exception as exc:
-        log.warning(f"只读命中率网格加载失败（{exc}）；预演用空网格。")
-        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        log.warning(f"只读技能命中率档案加载失败（{exc}）；预演用空档案。")
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False, skill_name=active_binding.skill)
     world_provider = MinimapYellowDotProvider()
     map_reader = MinimapNameReader()
     map_pending = True

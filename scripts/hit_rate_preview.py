@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""hit_rate_preview.py —— 把 hit_rate_grid.json 画成离线的技能范围命中率热力图（JPG）。
+"""hit_rate_preview.py —— 把一个技能的命中率档案 JSON 画成离线技能范围热力图（同名 JPG）。
 
-纯只读渲染：不抓屏、不改网格、不发键。由 HitRateGrid.save() 在 JSON 原子写盘成功后调用，也可直接对已有 JSON 重画。
+纯只读渲染：不抓屏、不改网格、不发键。由 HitRateGrid.save() 在 JSON 原子写盘成功后调用，也可对 data/skills/<技能名>.json 重画。
 图表口径：
   * 横轴 ix = floor(|dx| / cell_width)，左右对称共享；显示每格中心对应的 |dx| 像素；
   * 纵轴 iy = floor(dy / cell_height)，上下独立；dy 负 = 目标脚底在玩家脚底上方，按屏幕坐标方向排布；
@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 # 浅色静态图（参考 dataviz light 表面/墨色/蓝红发散对；中性灰为 0.5，非分类色板）。
@@ -96,6 +97,8 @@ def render_hit_rate_preview(document: dict, out_path: str | Path, *, dpi: int = 
             continue
         cells.append((ix, iy, hits, attempts))
 
+    skill_name = raw.get("skill")
+    skill_label = str(skill_name).strip() if isinstance(skill_name, str) and skill_name.strip() else ""
     obs = [(ix, iy, hits, attempts) for ix, iy, hits, attempts in cells if attempts > 0]
     max_ix_obs = max((c[0] for c in obs), default=3)
     min_iy_obs = min((c[1] for c in obs), default=-1)
@@ -185,7 +188,8 @@ def render_hit_rate_preview(document: dict, out_path: str | Path, *, dpi: int = 
         cbar.set_label("后验命中率均值（低 红 ← 灰 → 蓝 高）", color=INK_SECONDARY, fontsize=11, labelpad=12)
 
         # 标题与结论性统计放左上；注释放底部，静态图用直接标注代替悬停。
-        fig.text(0.05, 0.952, "技能命中率范围预览", color=INK, fontsize=22, fontweight="bold", ha="left", va="center")
+        title = f"{skill_label} · 技能命中率范围预览" if skill_label else "技能命中率范围预览"
+        fig.text(0.05, 0.952, title, color=INK, fontsize=22, fontweight="bold", ha="left", va="center")
         reliable_txt = f"{reliable_count} 格可靠（尝试 ≥ {reliable_min}）" if obs else f"暂无样本（有效尝试 ≥ {reliable_min} 记为可靠）"
         fig.text(0.05, 0.91,
                  f"已观测 {len(obs)} 格　·　有效尝试 {total_attempts}　·　命中 {total_hits} / 未命中 {total_attempts - total_hits}　·　{reliable_txt}",
@@ -217,18 +221,40 @@ def render_hit_rate_preview(document: dict, out_path: str | Path, *, dpi: int = 
     return out
 
 
+def _sibling_jpg(src: Path) -> Path:
+    stem = src.name[:-5] if src.name.lower().endswith(".json") else src.stem
+    return src.with_name(stem + ".jpg")
+
+
 def render_hit_rate_preview_file(json_path: str | Path, jpg_path: str | Path | None = None) -> Path:
-    """离线对已有 hit_rate_grid.json 重画 JPG（默认同目录同名 .jpg），不修改 JSON。"""
+    """离线对一个技能的已有档案 JSON 重画 JPG（默认同目录同名 .jpg），不修改/不创建 JSON。"""
     src = Path(json_path)
     doc = json.loads(src.read_text(encoding="utf-8"))
-    out = Path(jpg_path) if jpg_path is not None else src.with_suffix(".jpg")
+    out = Path(jpg_path) if jpg_path is not None else _sibling_jpg(src)
     return render_hit_rate_preview(doc, out)
+
+
+def _resolve_cli_target(target: str | None) -> Path:
+    root = Path(__file__).resolve().parent.parent
+    scripts = root / "scripts"
+    for p in (root, scripts):
+        if str(p) not in sys.path:
+            sys.path.insert(0, str(p))
+    import config as root_cfg
+    from skill_bindings import active_skill_binding, load_skill_bindings, skill_paths
+    if target is None:
+        skill = active_skill_binding(load_skill_bindings()).skill
+        return skill_paths(skill, root_cfg.SKILLS_DIR, preview=False)
+    path = Path(target)
+    if target.lower().endswith(".json") or path.is_file():
+        return path
+    return skill_paths(target, root_cfg.SKILLS_DIR, preview=False)
 
 
 if __name__ == "__main__":  # pragma: no cover - 手工离线重画入口
     import argparse
-    parser = argparse.ArgumentParser(description="把 hit_rate_grid.json 重画为同名 JPG 技能范围预览（只读 JSON）")
-    parser.add_argument("json_path", nargs="?", default=str(Path(__file__).resolve().parent.parent / "data" / "hit_rate_grid.json"))
+    parser = argparse.ArgumentParser(description="把某技能的 data/skills/<技能名>.json 重画为同名 JPG 预览（只读 JSON）")
+    parser.add_argument("target", nargs="?", default=None, help="技能名或显式 JSON 路径；省略=当前生效绑定技能")
     parser.add_argument("--out", default=None, help="JPG 输出路径（默认与 JSON 同目录同名 .jpg）")
     ns = parser.parse_args()
-    print(render_hit_rate_preview_file(ns.json_path, ns.out))
+    print(render_hit_rate_preview_file(_resolve_cli_target(ns.target), ns.out))

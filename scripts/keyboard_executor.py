@@ -277,7 +277,7 @@ class KeyboardTimelineExecutor:
 
     用法（管理员进程且游戏在前台）：
         ex = KeyboardTimelineExecutor()
-        plan = MotionComposer().plan_run_jump(time.perf_counter(), "right", air_attacks=1)
+        plan = MotionComposer().plan_run_jump(time.perf_counter(), "right", air_attacks=1, attack_key="a")
         report = ex.play(plan)          # 阻塞到最后一个松键；或 ex.play_async(plan) -> Future
         ex.close()
 
@@ -506,14 +506,14 @@ class KeyboardTimelineExecutor:
         finally:
             self._lock.release()
 
-    # ------------------------------------------------------------------ 动态方向校验的 D 出招
+    # ------------------------------------------------------------------ 动态方向校验的技能键出招
     def play_attack(self, *, attack_key: str, resolve_direction, turn_lead_sec: float, pulse_sec: float,
                     follow_sec: float, cancel_event: threading.Event | None = None, max_reaims: int = 8) -> PlaybackReport:
-        """方向键转向 + D 脉冲；在 D 真正按下前一刻调用 resolve_direction() 用最新帧重新校验/覆盖方向。
+        """方向键转向 + 技能键脉冲；在技能键真正按下前一刻调用 resolve_direction() 用最新帧重新校验/覆盖方向。
 
-        resolve_direction 为线程安全回调，返回 "left"/"right"；返回 None 表示目标已不可用 -> 不按 D 直接取消。
+        resolve_direction 为线程安全回调，返回 "left"/"right"；返回 None 表示目标已不可用 -> 不按技能键直接取消。
         若想按方向与当前已按住方向不同：先松开旧方向键，再按新方向，并重新给一个 turn_lead_sec 转向提前量，
-        然后在真正发 D-down 前再次复核；最终 D-down 只会在最新方向已确认且对应方向键按住时发出。
+        然后在真正发技能键-down 前再次复核；最终技能键-down 只会在最新方向已确认且对应方向键按住时发出。
         仍复用执行器同一把播放锁、前台/F12/取消检查、held_keys 账本与异常有限重试松键。
         """
         with self._lifecycle_lock:
@@ -575,7 +575,7 @@ class KeyboardTimelineExecutor:
                     # 1) 初始转向提示：先按方向键，给 turn_lead 提前量
                     fresh = resolve_direction()
                     if fresh not in ("left", "right"):
-                        raise PlaybackCancelledError("no live same-platform target at aim time -> D not pressed")
+                        raise PlaybackCancelledError("no live same-platform target at aim time -> attack key not pressed")
                     direction = str(fresh)
                     dir_key = direction
                     emit(dir_key, True, "attack_aim", 0.0)
@@ -583,10 +583,10 @@ class KeyboardTimelineExecutor:
                     reaims = 0
                     while True:
                         self._wait_until(aim_at, executed, cancel_event)
-                        # 2) D 真正按下前最后一刻：用最新帧重新校验/覆盖方向
+                        # 2) 技能键真正按下前最后一刻：用最新帧重新校验/覆盖方向
                         fresh = resolve_direction()
                         if fresh not in ("left", "right"):
-                            raise PlaybackCancelledError("same-platform target lost before D-down -> D not pressed")
+                            raise PlaybackCancelledError("same-platform target lost before attack-key-down -> attack key not pressed")
                         fresh = str(fresh)
                         if fresh == direction:
                             break
@@ -610,9 +610,9 @@ class KeyboardTimelineExecutor:
                             # 连续覆盖达到上限：已按最后一次最新方向重按，立即以该方向出招，避免无界重试。
                             direction = fresh
                             break
-                        # 重新给转向提前量，再在真正 D down 前复核
+                        # 重新给转向提前量，再在真正技能键 down 前复核
                         aim_at = float(self._clock()) + turn_lead
-                    # 3) 此刻方向键与最新同平台目标一致 -> 真正发 D down
+                    # 3) 此刻方向键与最新同平台目标一致 -> 真正发技能键 down
                     down_before = float(self._clock())
                     emit(attack_key, True, "attack", max(0.0, down_before - start_time))
                     down_time = float(self._clock())

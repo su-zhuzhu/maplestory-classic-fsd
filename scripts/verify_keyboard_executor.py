@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""verify_keyboard_executor.py —— 真实键盘执行器的实机冒烟验证（只发一次最短的技能键 D 点按）
+"""verify_keyboard_executor.py —— 真实键盘执行器的实机冒烟验证（只发一次当前生效绑定技能的最短键点按）
 
 用途：确认管理员进程下 SendInput 扫描码能真正送达前台游戏、按下/松开时序正确、结束后无残留按键。
-测试动作非常保守：只调用 MotionComposer.plan_attack_burst(count=1, attack_key='d') → 真实按一次技能 D 约 60ms(±15%抖动) 后松开。
-不按方向键、不跳、不移动。请在游戏内站在安全位置；角色应当只施放一次 D 技能（不会发送普通攻击 A）。
+测试动作非常保守：按根 config.SKILL_KEY_BINDINGS 的首个 ratio>0 生效绑定，调用显式 attack_key=绑定键 的单次脉冲；
+默认配置为 a/普通攻击，因此默认会按一次 A。约 60ms(±15%抖动) 后松开，不按方向键、不跳、不移动，不写学习档案。
+请在游戏内站在安全位置后运行；以下所有提示都会动态显示将发送的技能名与实际按键。
 
 启动方式（普通权限直接运行即可，会自动像 scripts/main.py 一样请求 UAC 提权）：
     .venv\\Scripts\\python.exe scripts\\verify_keyboard_executor.py
@@ -32,6 +33,7 @@ from elevation import relaunch_elevated  # noqa: E402  （与 main.py 共用 She
 import keyboard_executor as ke  # noqa: E402  （scripts/win32_input.py 提供真实 Win32 键盘后端）
 from humanlike_control import HumanlikeConfig, MotionComposer  # noqa: E402
 from logger import get_logger  # noqa: E402
+from skill_bindings import active_skill_binding, format_binding, load_skill_bindings  # noqa: E402
 
 log = get_logger("verify")
 
@@ -73,7 +75,14 @@ def _wait_for_game_foreground(timeout_sec: float = WAIT_FOR_GAME_SEC) -> tuple[b
 
 def run_verification(*, wait_timeout_sec: float = WAIT_FOR_GAME_SEC) -> int:
     log.info("=" * 86)
-    log.info("真实键盘执行器实机冒烟验证（仅一次 D 技能点按，不移动/不跳/不写文件；不发送A）")
+    try:
+        bindings = load_skill_bindings(cfg.SKILL_KEY_BINDINGS)
+        active_binding = active_skill_binding(bindings)
+    except Exception as exc:
+        log.info(f"拒绝发送：技能按键绑定配置无效：{exc}")
+        log.info("已发送真实按键数：0")
+        return 1
+    log.info(f"真实键盘执行器实机冒烟验证（仅一次技能键点按，不移动/不跳/不写文件；当前生效绑定 {format_binding(active_binding)}）")
     log.info(f"管理员权限 IsUserAnAdmin = {ke.is_process_elevated()}")
     log.info(f"目标窗口标题（必须严格等于）= {cfg.WINDOW_TITLE_KEYWORD!r}")
 
@@ -91,13 +100,14 @@ def run_verification(*, wait_timeout_sec: float = WAIT_FOR_GAME_SEC) -> int:
         log.info(f"超时：未检测到已绑定的游戏窗口位于前台，未发送任何按键。最后前台：{title!r}")
         return 3
 
-    log.info(f"检测到已绑定的游戏窗口在前台：{title!r} hwnd={game_hwnd}；准备播放单次 D 技能点按计划")
+    log.info(f"检测到已绑定的游戏窗口在前台：{title!r} hwnd={game_hwnd}；准备播放单次技能点按计划："
+             f"skill={active_binding.skill!r} key={active_binding.key!r}")
     composer = MotionComposer(HumanlikeConfig())
     # start 任意基准；执行器会把最早事件对齐到播放起点立即开始。默认抖动±15%让这次点按也带自然波动。
     plan = composer.plan_attack_burst(
         0.0, count=1, direction=None,
-        pulse_sec=composer.cfg.skill_d_pulse_sec,
-        attack_key=composer.cfg.key_skill_d,
+        pulse_sec=composer.cfg.attack_pulse_sec,
+        attack_key=active_binding.key,
     )
     expected, origin, duration = ke.timeline_to_events(plan)
     log.info(f"计划：共 {len(expected)} 个真实按键事件，预计总时长 {duration * 1000:.1f} ms")
@@ -119,7 +129,7 @@ def run_verification(*, wait_timeout_sec: float = WAIT_FOR_GAME_SEC) -> int:
         lags = [e.lag_ms for e in report.events]
         if lags:
             log.info(f"调度误差：最小 {min(lags):+.3f} ms | 最大 {max(lags):+.3f} ms（实际时刻取 SendInput 调用前 perf_counter）")
-        log.info("预期结果：游戏角色只施放一次 D 技能；终端无异常、按住中为空 = 执行器侧通过。")
+        log.info(f"预期结果：游戏角色只施放一次技能 {active_binding.skill!r}（按键 {active_binding.key!r}）；终端无异常、按住中为空 = 执行器侧通过。")
         log.info("请把以上全部输出复制给我，并告诉我：角色是否真的攻击了一次、有没有卡键/异常。")
         return 0
     except ke.KeyboardExecutionError as exc:
@@ -158,7 +168,7 @@ def main() -> int:
             rc = 2
         else:
             log.info("已请求管理员权限并在新的管理员窗口启动；本窗口可关闭。")
-            log.info("请到新管理员窗口看日志，并在 30 秒内把游戏切到前台，检测到后会自动发送一次技能 D 点按（不发送A）。")
+            log.info("请到新管理员窗口看日志，并在倒计时内把游戏切到前台；检测到后会自动发送一次配置绑定的技能键点按。")
             rc = 0
         if pause_on_exit:
             _pause_if_console()
