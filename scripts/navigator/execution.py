@@ -1117,9 +1117,13 @@ class NavigationExecutor:
                 return None, bool(release or preempt_release), None, tuple(self.events)
             self.facing = fresh
             # 计划偏移用本次实际通过资格复核的最新帧目标，而不是旧决策拍里的过期目标。
+            origin_pid = None if self.current_platform is None else str(self.current_platform.id)
             fight = FightIntent("attack", decision.target_platform_id, fresh,
                                 float(chosen.dx_px), float(chosen.dy_px),
-                                score=float(decision.score), attack_reason=decision.reason, reason=decision.reason)
+                                score=float(decision.score), attack_reason=decision.reason, reason=decision.reason,
+                                origin_platform_id=origin_pid,
+                                cross_platform=bool(origin_pid is not None and decision.target_platform_id is not None
+                                                    and origin_pid != str(decision.target_platform_id)))
             return None, bool(release or preempt_release), fight, tuple(self.events)
         if intent == INTENT_MOVE:
             if decision.direction not in (DIR_LEFT, DIR_RIGHT):

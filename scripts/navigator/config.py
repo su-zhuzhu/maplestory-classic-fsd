@@ -42,7 +42,8 @@ class NavigatorConfig:
     movement_trend_window_sec: float = 0.12    # 估计玩家自身移动趋势的短窗
     move_direction_min_hold_sec: float = 0.50  # 同平台 MOVE_TO 保持当前方向的最小时间（未标定；用户建议0.4~0.6s）
     move_direction_reverse_margin: float = 100.0  # 反方向最高分必须高出当前方向最高分此余量才准掉头（未标定；用户建议80~120）
-    attack_intent_min_mean: float = 0.5        # 同平台目标后验均值达到此值才决策 ATTACK，否则 MOVE_TO
+    attack_intent_min_mean: float = 0.5        # 目标后验均值达到此值才决策 ATTACK，否则 MOVE_TO
+    cross_platform_attack_enabled: bool = True # 近距异平台目标通过同一命中包络即可原地ATTACK，不强制换层；False完整回退旧行为
     # Attack 物理候选包络（未标定起步值；当前有效命中样本 |dx|<340、dy∈[-80,+60]px 附近，留少量余量）
     attack_max_abs_dx_px: float = 360.0        # 已有样本格的 |dx| 硬上限；超过只 MOVE_TO 靠近，不 ATTACK
     attack_unknown_max_abs_dx_px: float = 240.0  # attempts==0 未知格探索更紧的水平包络（未标定；先靠近到240px内才允许首次试探）
@@ -240,6 +241,8 @@ class NavigatorConfig:
             raise ValueError("jump_band_max_px 必须 >= jump_band_min_px")
         if not (0.0 <= float(self.attack_intent_min_mean) <= 1.0):
             raise ValueError("attack_intent_min_mean 必须在 0..1")
+        if not isinstance(self.cross_platform_attack_enabled, bool):
+            raise ValueError("cross_platform_attack_enabled 必须是 bool")
         for name in ("rope_grab_retries", "jump_retries"):
             value = getattr(self, name)
             if isinstance(value, bool) or int(value) != value or int(value) < 0:

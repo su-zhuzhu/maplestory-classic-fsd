@@ -23,6 +23,15 @@ OCCLUSION_TOLERANT_COVERAGES = (0.8, 0.6, 0.5, 0.4)
 OCCLUSION_MIN_PARTIAL_ROWS = 3
 
 
+def _gradient_u8(image_bgr: np.ndarray) -> np.ndarray:
+    """灰度Sobel梯度幅值(uint8)：文字笔画高频边缘；对半透明底色/背景换色比原始灰度/RGB更稳。"""
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3, scale=0.25)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3, scale=0.25)
+    mag = cv2.magnitude(gx, gy)
+    return np.clip(mag, 0.0, 255.0).astype(np.uint8)
+
+
 @dataclass(frozen=True)
 class NameplateCandidate:
     x1: int
@@ -77,6 +86,12 @@ class NameplateMatcher:
         self.template_gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
         if float(self.template_gray.std()) < 1e-6:
             raise ValueError("名字牌模板是纯色图，无法做归一化相关匹配；请确认截图裁剪位置正确。")
+        # 生产匹配特征统一为Sobel梯度幅值：模板只需保存原始彩色核心crop（方便人工查看/换皮肤重取），
+        # 加载时转梯度；运行帧也在搜索ROI上转梯度，不再直接比RGB或原始灰度。
+        self.match_mode = "gradient"
+        self.template_features = _gradient_u8(template)
+        if float(self.template_features.std()) < 1e-6:
+            raise ValueError("名字牌模板没有可用边缘（梯度全零），无法做梯度模板匹配；请确认裁剪包含名字文字。")
         th = int(self.template_gray.shape[0])
         # 遮挡容错部分模板：只取顶部 rows 行，按整块相同的0.80阈值做 TM_CCOEFF_NORMED。只在整块模板无候选时才启用。
         self.partial_row_counts: list[int] = []
@@ -85,7 +100,7 @@ class NameplateMatcher:
             if rows < th and rows not in self.partial_row_counts:
                 self.partial_row_counts.append(rows)
         self.partial_row_counts.sort(reverse=True)       # 先试可见行更多的（更严格），再逐步容错更多遮挡
-        self._partial_templates = [(rows, self.template_gray[:rows, :]) for rows in self.partial_row_counts]
+        self._partial_templates = [(rows, self.template_features[:rows, :]) for rows in self.partial_row_counts]
         self.threshold = float(cfg.NAMEPLATE_MATCH_THRESHOLD if threshold is None else threshold)
         self.search_roi = tuple(int(v) for v in (cfg.NAMEPLATE_SEARCH_ROI if search_roi is None else search_roi))
         self.track_gate_px = float(cfg.NAMEPLATE_TRACK_GATE_PX if track_gate_px is None else track_gate_px)
@@ -116,11 +131,11 @@ class NameplateMatcher:
         th, tw = self.template_gray.shape[:2]
         if search.shape[0] < th or search.shape[1] < tw:
             return []
-        gray = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
+        search_features = _gradient_u8(search)
 
-        def peaks(template_gray: np.ndarray, rows: int) -> list[tuple[float, int, int, int]]:
+        def peaks(template_features: np.ndarray, rows: int) -> list[tuple[float, int, int, int]]:
             """返回 (score, rows, x, y) 峰值；同一模板内用峰值抑制避免一个名字占满候选。"""
-            result = cv2.matchTemplate(gray, template_gray, cv2.TM_CCOEFF_NORMED).astype(np.float32)
+            result = cv2.matchTemplate(search_features, template_features, cv2.TM_CCOEFF_NORMED).astype(np.float32)
             result[~np.isfinite(result)] = -1.0
             work = result.copy()
             out: list[tuple[float, int, int, int]] = []
@@ -138,7 +153,7 @@ class NameplateMatcher:
             return out
 
         # 1) 正常优先：整块模板按原阈值匹配；有候选就直接返回，行为/性能与旧版完全一致。
-        full = peaks(self.template_gray, th)
+        full = peaks(self.template_features, th)
         if full:
             full.sort(key=lambda item: -item[0])
             return [NameplateCandidate(x1=rx + x, y1=ry + y, x2=rx + x + tw, y2=ry + y + th,

@@ -30,7 +30,7 @@ def cfg(**kw):
     base = dict(px_per_mm_x=1.0, px_per_mm_y=1.0, feet_offset_y_px=0.0, same_platform_y_tol_mm=3.0,
                 decision_period_sec=0.20, decision_switch_confirm_sec=0.15, decision_switch_margin=10.0,
                 attack_reward_px=1500.0, walk_cost_px_per_px=1.0, turn_penalty_px=40.0,
-                movement_trend_bonus_px=25.0, patrol_baseline_score=0.0,
+                movement_trend_bonus_px=25.0, patrol_baseline_score=0.0, cross_platform_attack_enabled=False,
                 drop_cost_px=80.0, jump_cost_px=90.0, climb_up_cost_px=120.0, climb_down_cost_px=100.0)
     base.update(kw)
     return NavigatorConfig(**base)

@@ -111,7 +111,8 @@ class NavigatorMacroExecutionTests(unittest.TestCase):
         from navigator import DROP_DOWN, JUMP_UP, TEMP_PLATFORM_ID  # noqa: F401
         p1 = Platform("p1", 100.0, 200.0, 60.0)
         md = MapData((P0, p1), (), {("p0", "p1"): ({"kind": JUMP_UP, "direction": "right", "takeoff_ranges": ((120.0, 140.0),)},)})
-        c = cfg(px_per_mm_x=1.05, px_per_mm_y=1.0, land_min_air_sec=0.20, land_stable_sec=0.08, land_stable_tol_px=3.0)
+        c = cfg(px_per_mm_x=1.05, px_per_mm_y=1.0, land_min_air_sec=0.20, land_stable_sec=0.08, land_stable_tol_px=3.0,
+              cross_platform_attack_enabled=False)  # 本测只验证原换层宏；跨台原地化另见CrossPlatformAttackTests
         nav = Navigator(md, grid=grid(), config=c, rng=random.Random(3))
 
         class B:
@@ -217,6 +218,25 @@ class FreshAimTests(unittest.TestCase):
                                                   platforms=(P0,), cfg=c, target_platform_id="p0",
                                                   hint_direction=DIR_RIGHT), (None, None))
 
+
+    def test_cross_platform_latest_frame_target_resolves_without_requiring_current_platform(self):
+        from navigator import Platform
+        c = cfg()
+        lower = Platform("p1", 0.0, 400.0, 140.0)
+        target = Box(50.0, 40.0)      # world foot=(150,140) -> p1，玩家当前仍在p0
+        allow = lambda dx, dy: abs(dx) <= 240.0 and dy <= 80.0
+        d, chosen = resolve_attack_direction((target,), anchor=ANCHOR, world=WORLD, current_platform=P0,
+                                             platforms=(P0, lower), cfg=c, target_platform_id="p1",
+                                             hint_direction=DIR_RIGHT, eligibility=allow, strict_direction=True)
+        self.assertEqual(d, DIR_RIGHT)
+        self.assertIs(chosen.box, target)
+        # 目标平台仍要匹配：同一框不能冒充当前p0目标；不在最新帧则不隔层盲打。
+        self.assertEqual(resolve_attack_direction((target,), anchor=ANCHOR, world=WORLD, current_platform=P0,
+                                                  platforms=(P0, lower), cfg=c, target_platform_id="p0",
+                                                  hint_direction=DIR_RIGHT, eligibility=allow, strict_direction=True), (None, None))
+        self.assertEqual(resolve_attack_direction((), anchor=ANCHOR, world=WORLD, current_platform=P0,
+                                                  platforms=(P0, lower), cfg=c, target_platform_id="p1",
+                                                  hint_direction=DIR_RIGHT, eligibility=allow, strict_direction=True), (None, None))
 
     def test_strict_resolver_requires_eligible_candidate_on_hint_side_and_never_falls_back(self):
         c = cfg()

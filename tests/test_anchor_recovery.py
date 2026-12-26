@@ -98,6 +98,18 @@ class AnchorRecoveryRoundPolicyTests(unittest.TestCase):
         self.assertGreater(len(sequences), 10, "不能是固定模板")
         self.assertTrue(had_repeat, "允许同一动作连续重复，不人为交替")
 
+    def test_optional_forced_bias_only_for_calibration_and_normal_calls_stay_random(self):
+        planner, _c, _h, _r = make_planner(9)
+        first = planner.next_attempt(force_bias="left")
+        self.assertEqual(first.bias, "left")
+        rest = [planner.next_attempt() for _ in range(5)]
+        self.assertTrue(all(x.bias == "left" for x in [first] + rest))
+        # 强制参数只在开新轮时生效；轮内后续调用即使不传也保持该轮同向。
+        right_round = [planner.next_attempt(force_bias="right") for _ in range(6)]
+        self.assertTrue(all(x.bias == "right" for x in right_round))
+        with self.assertRaises(ValueError):
+            planner.next_attempt(force_bias="up")
+
     def test_deterministic_with_injected_rng_and_reset_clears_round_state(self):
         a, _ca, _ha, _ra = make_planner(123)
         b, _cb, _hb, _rb = make_planner(123)

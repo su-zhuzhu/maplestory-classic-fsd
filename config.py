@@ -85,6 +85,14 @@ ATK_RANGE_ANCHOR_OFFSET_X_PX = 0.0       # 输出锚点 x 偏移（px）：输�
 ATK_RANGE_ANCHOR_OFFSET_Y_PX = -28.0     # 输出锚点 y 偏移（px）：输出 y = 名字牌匹配框上边 y1 + 此偏移（-28 即相对框顶向上 28px）
 ATK_RANGE_ANCHOR_STALE_SEC = 0.75        # 匹配丢失后的宽限秒数：不超过此值时沿用最后真实位置(source=last_pixel)，超过则退回兜底位置(estimate_fallback)
 
+# ---- 名字牌初始化（仅 scripts/init.py 独立进程使用；全部为未实机标定的保守起点）----
+# main.py/debug.py 只检查模板是否可用：缺失/损坏直接报错退出，绝不在正常游玩进程里自动识取或发校准探针。
+# 换角色/名字牌边框后旧模板仍可读但匹配不上时，运行 python scripts/init.py --force 重新识取（成功后才备份并替换）。
+NAMEPLATE_ACQUIRE_MAX_SECONDS = 180.0    # init.py 单次识取上限；超时不写模板，旧模板保持原样
+NAMEPLATE_ACQUIRE_VALIDATION_THRESHOLD = 0.86  # 学到的 crop 在独立留出帧上用生产 NCC 的每帧最低门槛（高于正式匹配0.80留余量）
+NAMEPLATE_ACQUIRE_VALIDATION_MIN_SCORE = 0.82  # 留出帧最低分下限（逐帧仍需满足 validation_threshold）
+NAMEPLATE_ACQUIRE_BACKUP = True          # 替换旧模板前保留 assets/nameplate.previous.png 一份备份
+
 # -----------------------------------------------------------------------------
 # 4. debug.py 绘制
 # -----------------------------------------------------------------------------

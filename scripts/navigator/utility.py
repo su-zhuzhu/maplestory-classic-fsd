@@ -4,8 +4,10 @@
 用户确认的口径：
   * 不再分 Attack 候选池 / Transition 候选池。每个当前帧可见怪是一个瞬态目标项，只有一个 score：
         收益(命中率后验均值 + 不确定性 UCB 折算) - 从当前帧算起的可到达距离成本 - 转身惩罚 + 移动趋势补偿。
-    同平台成本=剩余走路距离；异平台成本=路网 Dijkstra 求出的到目标平台全部换层+步行代价。
-    最高分怪决定意图：同平台且命中后验均值够 -> ATTACK，否则 MOVE_TO；异平台 -> TRANSITION。
+    同平台成本=剩余走路距离；异平台默认成本=路网 Dijkstra 求出的到目标平台全部换层+步行代价。
+    最高分怪决定意图：任意平台只要同一二维命中包络/后验均值允许即可原地 ATTACK（跨平台开关可关）；
+    同平台但不够 ATTACK -> MOVE_TO 靠近；异平台且不能原地打 -> TRANSITION 沿路线换层。
+    目标平台ID始终描述怪物站位/归因；TRANSITION(T)期间T进入可打的近距格时立即原地化ATTACK，不等滞回。
   * 废除注意力框与多帧 track 确认；所有当前帧有效检测框直接入列，没有 track_id/observed。
   * 不设硬平台锁/候选过滤：所有当前帧可见怪都进入同一列表打分；平台 ID 只是动作目标参数。
     目标/方向粘性由连续性加分、切换 margin+confirm 延迟、MOVE 方向最小保持与 ATTACK 授权即时撤销提供。
@@ -121,10 +123,10 @@ def classify_monsters(monsters, *, anchor: tuple[float, float] | None, world: Wo
 def resolve_attack_direction(monsters, *, anchor, world, current_platform, platforms, cfg,
                              target_platform_id: str | None, hint_direction: str | None,
                              eligibility=None, strict_direction: bool = False):
-    """执行/采样层在 D 真实按下前后用最新帧同平台目标做资格与方向校验。
+    """执行/采样层在 D 真实按下前后用最新帧目标做资格与方向校验。
 
     返回 (fresh_direction | None, chosen_candidate | None)。
-    - 只接受实际在目标平台上的当前帧怪框。
+    - 只接受实际在 target_platform_id 上的当前帧怪框；目标平台可以不同于玩家当前平台（近距跨平台ATTACK）。
     - eligibility(dx_px, dy_px)->bool 若提供：候选还必须通过 attack envelope / 后验均值 / 未知格限制。
     - strict_direction=True：只允许与已授权方向 hint_direction 相同的同侧候选；该侧没有合格目标就返回 (None,None)，
       禁止“提示侧没目标就退回任意同平台怪”去抓反方向/几百像素外的怪。
@@ -354,13 +356,27 @@ class UtilityDecider:
         path_cost = 0.0
         dest_walk = 0.0
         hops = 0
-        if same:
+        cost_mode = "travel"
+        cross_attack_allowed = bool(same or bool(cfg.cross_platform_attack_enabled))
+        if cross_attack_allowed:
+            # 攻击资格只看当前站位相对目标的二维偏移与技能学习后验，不看平台ID是否相同。
+            # 跨平台时target_platform_id仍表示怪物所在平台，只用于定位/复核/归因；执行仍站在原地。
+            allowed_attack, gate = self.attack_target_eligible(c.dx_px, c.dy_px, now=now)
+        else:
+            allowed_attack = False
+        if allowed_attack:
+            # 同平台/跨平台可原地出招：不再需要路网换层。沿用abs(dx)*walk_cost作为瞄准/站位成本，
+            # 不走route.cost_px/dest_walk，保证同屏距离相近的目标可比，不因跨台而虚构赶路成本。
+            walk = abs(c.dx_px) * float(cfg.walk_cost_px_per_px)
+            dest_walk = walk if same else 0.0
+            effective_dir = desired
+            intent = INTENT_ATTACK
+            cost_mode = "in_place_attack_same" if same else "in_place_attack_cross"
+        elif same:
             walk = abs(c.dx_px) * float(cfg.walk_cost_px_per_px)
             dest_walk = walk
             effective_dir = desired
-            # Attack 硬资格门控与执行/采样复核共用同一方法：物理包络 + 未知格更紧水平包络 + 后验均值 + 未知探索冷却。
-            allowed_attack, gate = self.attack_target_eligible(c.dx_px, c.dy_px, now=now)
-            intent = INTENT_ATTACK if allowed_attack else INTENT_MOVE
+            intent = INTENT_MOVE
         else:
             target_p = self.planner.by_id.get(str(c.platform_id))
             route = self.planner.plan(current_platform, float(world.x) if world is not None else 0.0, target_p, now) if world is not None else None
@@ -369,7 +385,7 @@ class UtilityDecider:
                                   dx_px=c.dx_px, dy_px=c.dy_px, p_mean=est.mean, p_ucb=est.ucb,
                                   cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts,
                                   detail=(f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} "
-                                          f"route=none gate=no_route reward={reward:.2f} walk=inf path=inf dest=inf turn=0.00 trend=0.00 continuity=0.00 net=-inf"
+                                          f"route=none gate={gate} cross=1 cost_mode=travel reward={reward:.2f} walk=inf path=inf dest=inf turn=0.00 trend=0.00 continuity=0.00 net=-inf"
                                           + (f" raw_platform={c.raw_platform_id}->{c.platform_id}" if c.raw_platform_id else "")),
                                   track_id=c.track_id),
                         INTENT_PATROL, None, None)
@@ -393,7 +409,8 @@ class UtilityDecider:
         detail = (f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} "
                   f"route={'same' if same else 'graph'} gate={gate} hops={hops} reward={reward:.2f} walk={float(walk):.2f} "
                   f"path={float(path_cost):.2f} dest={float(dest_walk):.2f} turn={turn:.2f} trend={trend:.2f} "
-                  f"continuity={continuity:.2f} group_bonus={group_bonus:.2f} group_n={int(group_count)} net={score:.2f}{raw_txt}")
+                  f"continuity={continuity:.2f} group_bonus={group_bonus:.2f} group_n={int(group_count)} net={score:.2f} "
+                  f"cross={0 if same else 1} cost_mode={cost_mode}{raw_txt}")
         return (ScoreItem(kind="monster", score=score, target_platform_id=str(c.platform_id), direction=direction_hint,
                           dx_px=c.dx_px, dy_px=c.dy_px, walk_cost=float(walk), p_mean=est.mean, p_ucb=est.ucb,
                           cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts, detail=detail,
@@ -605,6 +622,23 @@ class UtilityDecider:
             decision = replace(decision, locked_platform_id=None)
             self._committed = decision
             return decision
+
+        # 同目标从“需要换层”变为“原地已能打到”：旧承诺TRANSITION(T)只是去T的交通方式，
+        # 最新原始最高项已是同一目标平台/怪物的合法ATTACK(T)。目标没变，立即切换，不等margin/confirm，
+        # 让执行层在仍处可抢占地面阶段时撤销助跑/下跳准备，避免已经起跳后才跨台可打。
+        # 不同平台的新ATTACK属于换目标，不走此快速通道；空中/绳上由执行层继续完成安全闭环。
+        fast_prev = self._committed
+        if (fast_prev is not None and fast_prev.intent == INTENT_TRANSITION
+                and raw.intent == INTENT_ATTACK and raw.winner_kind == "monster"
+                and current_id is not None and raw.target_platform_id is not None
+                and str(raw.target_platform_id) != str(current_id)       # 仅跨平台原地化；落台后同平台ATTACK走原滞回
+                and fast_prev.target_platform_id is not None
+                and str(fast_prev.target_platform_id) == str(raw.target_platform_id)):
+            self._pending_key = None
+            self._pending_since = None
+            raw = replace(raw, reason=(f"transition_to_inplace_attack old_target={fast_prev.target_platform_id} "
+                                       f"new_intent=ATTACK | {raw.reason}"))
+            return commit(raw)
 
         # ---------------- 降频滞回：挑战者需领先 margin 且持续 confirm_sec ----------------
         committed = self._committed

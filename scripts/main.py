@@ -219,10 +219,10 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
     try:
         anchor = PlayerPixelAnchor()
     except Exception as exc:
-        log.info(f"名字牌锚点初始化失败：{exc}")
+        log.error(f"名字牌锚点初始化失败：{exc}；请先运行 python scripts/init.py 初始化名字牌。")
         return 1
     if not anchor.available:
-        log.info(f"名字牌锚点不可用（{anchor.error}），无法可靠定位角色，停止。")
+        log.error(f"名字牌锚点不可用（{anchor.error}），无法可靠定位角色，停止；请先运行 python scripts/init.py 初始化名字牌。")
         return 1
 
     hcfg = HumanlikeConfig()
@@ -764,7 +764,7 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                     next_attack_at = attack_rhythm.on_attack_started(now)
                 else:
                     next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.attack_interval_sec))
-                log.info(f"ACTION ATTACK(skill={active_binding.skill},key={active_binding.key}) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
+                log.info(f"ACTION ATTACK(skill={active_binding.skill},key={active_binding.key}) platform={pid} origin={fight.origin_platform_id or '-'} cross={1 if fight.cross_platform else 0} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
 
             # ---------------- 锚点丢失恢复：静默 -> 整轮同向的低频随机脱困动作串 ----------------
             if player_center is None and job_kind is None and pending_nav is None and now >= anchor_recovery_next_at:

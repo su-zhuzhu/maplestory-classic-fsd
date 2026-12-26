@@ -81,6 +81,8 @@ class FightIntent:
     score: float = 0.0
     attack_reason: str = ""
     reason: str = ""
+    origin_platform_id: str | None = None  # 出招时玩家所在平台（目标平台可能不同=跨平台近距攻击）
+    cross_platform: bool = False
 
 
 @dataclass(frozen=True)

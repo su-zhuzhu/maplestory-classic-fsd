@@ -51,7 +51,7 @@ def grid():
 class UtilityDeciderTests(unittest.TestCase):
     def test_single_scored_list_counts_reachable_distance_for_lower_platform_and_picks_same_layer(self):
         md = MapData((P0, P1LOW), (), {("p0", "p1"): ({"kind": DROP_DOWN, "drop_ranges": ((240.0, 260.0),)},)})
-        d = UtilityDecider(grid(), make_cfg(), md)
+        d = UtilityDecider(grid(), make_cfg(cross_platform_attack_enabled=False), md)
         same = Box(150.0, 0.0)
         lower = Box(50.0, 40.0)
         dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(same, lower), current_platform=P0, facing=DIR_RIGHT)
@@ -72,7 +72,7 @@ class UtilityDeciderTests(unittest.TestCase):
 
     def test_cheaper_reachable_route_on_other_platform_beats_farther_same_layer_and_yields_transition(self):
         md = MapData((P0, P1LOW), (), {("p0", "p1"): ({"kind": DROP_DOWN, "drop_ranges": ((90.0, 110.0),)},)})
-        d = UtilityDecider(grid(), make_cfg(), md)
+        d = UtilityDecider(grid(), make_cfg(cross_platform_attack_enabled=False), md)
         dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(150.0, 0.0), Box(50.0, 40.0)), current_platform=P0, facing=DIR_RIGHT)
         lower = next(it for it in dec.scores if it.kind == "monster" and it.target_platform_id == "p1")
         same = next(it for it in dec.scores if it.kind == "monster" and it.target_platform_id == "p0")
@@ -84,7 +84,7 @@ class UtilityDeciderTests(unittest.TestCase):
     def test_unreachable_platform_monster_is_not_a_valid_winner(self):
         md = MapData((P0, P1LOW), (), {("p0", "p1"): ({"kind": DROP_DOWN, "drop_ranges": ((300.0, 310.0),)},)})
         # 没有 p1 -> p0 反向边；从 P0 去 P1 可达，但反过来从 P1 的怪？用当前在 P1 且只有 P0 怪且无边验证不可达
-        d = UtilityDecider(grid(), make_cfg(), md)
+        d = UtilityDecider(grid(), make_cfg(cross_platform_attack_enabled=False), md)
         world_p1 = WorldPos(100.0, 140.0)
         # 在 P1 放一只 P0 上方怪：没有上行边 -> 不可达 -> 不选它
         dec = d.decide(0.0, anchor=ANCHOR, world=world_p1, monsters=(Box(150.0, -40.0),), current_platform=P1LOW, facing=DIR_RIGHT)
@@ -137,7 +137,8 @@ class UtilityDeciderTests(unittest.TestCase):
             g.record(50.0, 40.0, hit=True)
             g.record(60.0, 0.0, hit=False)
         # 关闭纯探索项干扰，专门验证旧 TRANSITION 目标消失后不是被硬锁留在 p1。
-        d = UtilityDecider(g, make_cfg(exploration_reward_px=0.0, explore_unvisited_bonus_px=0.0, explore_revisit_max_reward_px=0.0), md)
+        d = UtilityDecider(g, make_cfg(exploration_reward_px=0.0, explore_unvisited_bonus_px=0.0, explore_revisit_max_reward_px=0.0,
+                                       cross_platform_attack_enabled=False), md)
         other = Box(50.0, 40.0)
         same = Box(60.0, 0.0)
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(same, other), current_platform=P0, facing=DIR_RIGHT)
@@ -163,7 +164,8 @@ class UtilityDeciderTests(unittest.TestCase):
         for _ in range(8):
             g.record(50.0, 40.0, hit=True)     # 下方平台远怪：高命中，首拍去 p1
             g.record(60.0, 0.0, hit=True)      # 同平台贴脸怪：同样高命中但路程更短
-        d = UtilityDecider(g, make_cfg(decision_switch_confirm_sec=0.15, decision_switch_margin=10.0), md)
+        d = UtilityDecider(g, make_cfg(decision_switch_confirm_sec=0.15, decision_switch_margin=10.0,
+                                       cross_platform_attack_enabled=False), md)
         far = Box(50.0, 40.0)
         near = Box(60.0, 0.0)
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(far,), current_platform=P0, facing=DIR_RIGHT)
@@ -438,3 +440,102 @@ class MoveDirectionHysteresisTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class CrossPlatformAttackTests(unittest.TestCase):
+    """跨平台近距攻击：目标平台只表示怪物站位；资格仍只看同一(dx,dy)学习包络与后验。"""
+
+    def _md(self, *, with_upper=False):
+        ps = [Platform("p0", 0.0, 1000.0, 100.0), P1LOW] if not with_upper else [Platform("p0", 0.0, 1000.0, 100.0), P1LOW, Platform("p2", 500.0, 900.0, 142.0)]
+        edges = {("p0", "p1"): ({"kind": DROP_DOWN, "drop_ranges": ((90.0, 110.0),)},)}
+        if with_upper:
+            edges[("p0", "p2")] = ({"kind": DROP_DOWN, "drop_ranges": ((390.0, 410.0),)},)
+        return MapData(tuple(ps), (), edges)
+
+    def test_known_close_cross_platform_cell_attacks_in_place_without_route_cost(self):
+        g = grid()
+        for _ in range(8):
+            g.record(50.0, 40.0, hit=True)
+        d = UtilityDecider(g, make_cfg(), self._md())
+        dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((dec.intent, dec.target_platform_id, dec.direction), (INTENT_ATTACK, "p1", DIR_RIGHT))
+        item = next(it for it in dec.scores if it.kind == "monster")
+        self.assertAlmostEqual(item.walk_cost, 50.0, msg="原地跨台攻击沿用abs(dx)瞄准成本，不加下跳/落点路线成本")
+        self.assertIn("gate=attack_ok", item.detail)
+        self.assertIn("cross=1", item.detail)
+        self.assertIn("cost_mode=in_place_attack_cross", item.detail)
+
+    def test_outside_envelope_or_low_posterior_cross_target_keeps_transition_then_can_become_attack(self):
+        g = grid()
+        for _ in range(8):
+            g.record(50.0, 40.0, hit=True)
+        d = UtilityDecider(g, make_cfg(), self._md(with_upper=False))
+        far = Box(300.0, 40.0)
+        first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(far,), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((first.intent, first.target_platform_id), (INTENT_TRANSITION, "p1"))
+        # 走近后同一只怪落到已验证近格：目标未变，TRANSITION(T)立即切为原地ATTACK(T)，不等待margin/confirm。
+        near = Box(50.0, 40.0)
+        second = d.decide(0.20, anchor=ANCHOR, world=WORLD, monsters=(near,), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((second.intent, second.target_platform_id, second.direction), (INTENT_ATTACK, "p1", DIR_RIGHT))
+        self.assertTrue(second.reason.startswith("transition_to_inplace_attack old_target=p1 new_intent=ATTACK"), second.reason)
+
+    def test_cross_platform_switch_to_different_target_keeps_confirm_hysteresis(self):
+        g = grid()
+        for _ in range(8):
+            g.record(50.0, 40.0, hit=True)
+        d = UtilityDecider(g, make_cfg(decision_switch_confirm_sec=0.15, decision_switch_margin=10.0), self._md(with_upper=True))
+        # 先在p0规划去p1。
+        first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(300.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((first.intent, first.target_platform_id), (INTENT_TRANSITION, "p1"))
+        # 玩家走到另一位置：近处怪属于p2（不同目标），不能借用同目标快速通道；仍需确认窗。
+        world2 = WorldPos(500.0, 100.0)
+        p2near = Box(50.0, 40.0)
+        challenge = d.decide(0.20, anchor=ANCHOR, world=world2, monsters=(p2near,), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((challenge.intent, challenge.target_platform_id), (INTENT_TRANSITION, "p1"))
+        raw = max((it for it in d.last_items if it.kind == "monster"), key=lambda it: it.score)
+        self.assertEqual(raw.target_platform_id, "p2")
+        self.assertIn("in_place_attack_cross", raw.detail)
+        won = d.decide(0.36, anchor=ANCHOR, world=world2, monsters=(p2near,), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((won.intent, won.target_platform_id), (INTENT_ATTACK, "p2"))
+
+    def test_unknown_cross_uses_existing_exploration_and_shared_cell_miss_affects_same_platform(self):
+        g = grid()
+        d = UtilityDecider(g, make_cfg(), self._md())
+        first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((first.intent, first.target_platform_id), (INTENT_ATTACK, "p1"))
+        self.assertTrue(first.reason.startswith("top:monster"))
+        # 一次真实Miss共用同一格：跨台后验降到阈值下不再打；同平台同偏移格也一起受影响。
+        g.record(50.0, 40.0, hit=False)
+        d2 = UtilityDecider(g, make_cfg(), self._md())
+        cross_again = d2.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((cross_again.intent, cross_again.target_platform_id), (INTENT_TRANSITION, "p1"))
+        self.assertIn("gate=posterior_mean_low", next(it for it in cross_again.scores if it.kind == "monster").detail)
+        same_after = UtilityDecider(g, make_cfg(), self._md()).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
+        # 同平台该dx使用同一ix且dy=0是另一格；构造同平台但映射不同平台的验证由共用HitRateGrid直接给出：
+        self.assertLess(g.estimate(50.0, 40.0).mean, 0.5)
+        # 同平台命中率只需证明同一格对象确实共用（这里dy=0不是同格，仍应正常ATTACK）。
+        self.assertEqual(same_after.intent, INTENT_ATTACK)
+        same_shared = UtilityDecider(g, make_cfg(), self._md()).attack_target_eligible(50.0, 40.0, now=None)
+        self.assertEqual(same_shared, (False, "posterior_mean_low"))
+
+    def test_unknown_cross_shares_global_explore_cooldown(self):
+        g = grid()
+        d = UtilityDecider(g, make_cfg(), self._md())
+        first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT, moving_direction=DIR_RIGHT)
+        self.assertEqual((first.intent, first.target_platform_id), (INTENT_ATTACK, "p1"))
+        self.assertTrue(d._last_exploratory_attack_at == 0.0)
+        # 同一未知格探索后仍在冷却：下一拍资格门返回冷却原因，不再继续把未知跨台格当ATTACK。
+        ok, why = d.attack_target_eligible(50.0, 40.0, now=0.10)
+        self.assertEqual((ok, why), (False, "unknown_cell_explore_cooldown"))
+        second = d.decide(0.10, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT, moving_direction=DIR_RIGHT)
+        self.assertEqual((second.intent, second.target_platform_id), (INTENT_TRANSITION, "p1"))
+
+    def test_unreachable_but_in_range_cross_target_still_attackable_and_flag_disables_feature(self):
+        md = MapData((Platform("p0", 0.0, 1000.0, 100.0), P1LOW), (), None)       # 无任何可去p1的路线
+        g = grid()
+        for _ in range(8):
+            g.record(50.0, 40.0, hit=True)
+        on = UtilityDecider(g, make_cfg(), md).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((on.intent, on.target_platform_id), (INTENT_ATTACK, "p1"))
+        off = UtilityDecider(g, make_cfg(cross_platform_attack_enabled=False), md).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertNotEqual(off.intent, INTENT_ATTACK, "开关关闭必须完整回退：不可达异平台只给-inf，不选为ATTACK")

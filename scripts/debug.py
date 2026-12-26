@@ -133,14 +133,14 @@ def _run_debug(args: argparse.Namespace) -> int:
     except Exception as exc:
         log.error(f"启动失败，模型加载失败：{type(exc).__name__}: {exc}")
         return 1
-    player_anchor = None
     try:
         player_anchor = PlayerPixelAnchor()
-        if not player_anchor.available:
-            log.warning(f"玩家名字牌锚点不可用（{player_anchor.error}）；不画玩家粉框。")
-            player_anchor = None
     except Exception as exc:
-        log.warning(f"名字牌锚点初始化失败（{type(exc).__name__}: {exc}）；不画玩家框。")
+        log.error(f"启动失败：名字牌锚点初始化异常（{type(exc).__name__}: {exc}）；请先运行 python scripts/init.py 初始化名字牌。")
+        return 1
+    if not player_anchor.available:
+        log.error(f"启动失败：玩家名字牌锚点不可用（{player_anchor.error}）；请先运行 python scripts/init.py 初始化名字牌。")
+        return 1
 
     hcfg = HumanlikeConfig()
     nav_cfg = NavigatorConfig(feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),

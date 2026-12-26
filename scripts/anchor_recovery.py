@@ -127,9 +127,14 @@ class AnchorRecoveryPlanner:
             return RIGHT_MOVE, RIGHT_JUMP
         raise ValueError(f"未知横向倾向：{bias!r}")
 
-    def _start_round(self) -> None:
+    def _start_round(self, force_bias: str | None = None) -> None:
         self._round_no += 1
-        bias = self.rng.choice(BIASES)
+        if force_bias is not None:
+            if force_bias not in BIASES:
+                raise ValueError(f"force_bias 必须是 {BIASES} 之一，实际 {force_bias!r}")
+            bias = force_bias
+        else:
+            bias = self.rng.choice(BIASES)
         move, jump = self._actions_for_bias(bias)
         pool = (move, jump, DOWN_JUMP)
         # 保底：至少一次同侧移动、至少一次同侧斜跳；其余位置独立等概率随机，最后整体洗牌。
@@ -187,9 +192,10 @@ class AnchorRecoveryPlanner:
         raise ValueError(f"未知恢复动作：{action!r}")
 
     # ------------------------------------------------------------------ 下一动作
-    def next_attempt(self) -> RecoveryAttempt:
+    def next_attempt(self, *, force_bias: str | None = None) -> RecoveryAttempt:
+        """正常脱困不传 force_bias（每轮独立随机）；无模板校准可传 left/right 保证更快收集两侧响应。"""
         if not self._remaining:
-            self._start_round()
+            self._start_round(force_bias=force_bias)
         action = self._remaining.pop(0)
         self._index += 1
         bias = str(self._bias)
