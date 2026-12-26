@@ -4,7 +4,7 @@
 被两类入口共同依赖：
   * scripts/main.py  自动化控制器：只用本核心做感知，不加载任何叠加层/框选可视化代码；
   * scripts/debug.py 人工审查调试图：核心 + 透明叠加层框选/巡逻HUD。
-模型固定为 models/mc_vision_v3ss.onnx（高608×宽1152，即输入 [1,3,608,1152]；只为 monster 做输出解码，旧模型多出的 rope 类直接忽略）。
+模型固定为 models/mc_vision_v3s.onnx（高608×宽1152，即输入 [1,3,608,1152]；只为 monster 做输出解码，旧模型多出的 rope 类直接忽略）。
 """
 from __future__ import annotations
 
@@ -59,6 +59,17 @@ class Detection:
     y1: float
     x2: float
     y2: float
+
+
+@dataclass(frozen=True)
+class RawMonsterCandidate:
+    """诊断专用：阈值/NMS 之前的原始 monster 候选，只读，绝不进入正式检测/目标记忆/出招。"""
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    score: float
+    source: str            # "pre_nms"=普通导出阈值/NMS前；"model_rows"=端到端模型已输出的行（模型内可能已过滤）
 
 
 def _parse_class_names(meta_map: dict) -> dict[int, str]:
@@ -213,6 +224,16 @@ class YoloOnnxModel:
 
     # ------------------------------------------------------------------ 推理
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+        """输入完整客户区 BGR 帧；只把 INFER_ROI 送进模型，返回客户区坐标的正式 Detection 列表。"""
+        return self._detect_impl(frame_bgr, None)
+
+    def detect_with_raw(self, frame_bgr: np.ndarray) -> tuple[list[Detection], list[RawMonsterCandidate]]:
+        """与 detect 同一次推理：正式 Detection 列表完全不变，另附只供遮挡诊断的原始 monster 候选。"""
+        raw_candidates: list[RawMonsterCandidate] = []
+        detections = self._detect_impl(frame_bgr, raw_candidates)
+        return detections, raw_candidates
+
+    def _detect_impl(self, frame_bgr: np.ndarray, raw_candidates: list[RawMonsterCandidate] | None) -> list[Detection]:
         """输入完整客户区 BGR 帧；只把 INFER_ROI 送进模型，返回客户区坐标的 Detection 列表。"""
         if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.shape[2] != 3:
             raise ValueError(f"{self.display_name}: 需要 BGR 三通道画面，实际 shape={getattr(frame_bgr, 'shape', None)}")
@@ -243,10 +264,11 @@ class YoloOnnxModel:
         blob = np.ascontiguousarray(blob.transpose(2, 0, 1)[None, ...])
 
         outputs = self.session.run(self.output_names, {self.input_name: blob})
-        return self._decode(outputs[0], roi_w, roi_h, scale, pad_left, pad_top, rx, ry)
+        return self._decode(outputs[0], roi_w, roi_h, scale, pad_left, pad_top, rx, ry,
+                            raw_candidates=raw_candidates)
 
     def _decode(self, raw, roi_w: int, roi_h: int, scale: float, pad_left: int, pad_top: int,
-                roi_x: int, roi_y: int) -> list[Detection]:
+                roi_x: int, roi_y: int, *, raw_candidates: list[RawMonsterCandidate] | None = None) -> list[Detection]:
         raw_shape = np.asarray(raw).shape
         out = np.asarray(raw, dtype=np.float32)
         if out.ndim == 3:
@@ -254,12 +276,23 @@ class YoloOnnxModel:
         if out.ndim != 2 or out.shape[0] == 0 or out.shape[1] < 5:
             raise RuntimeError(f"{self.display_name}: 无法解析的模型输出形状 {raw_shape}；期望 YOLO 检测头输出。")
         rows, cols = out.shape
+        raw_boxes = raw_scores = None
+        raw_source = ""
+        diag_floor = float(cfg.TARGET_MEMORY_DIAG_MIN_CONF)
 
         if cols == 6 and rows <= int(cfg.YOLO_END2END_MAX_ROWS):
             # 端到端模型：每行 [x1, y1, x2, y2, 置信度, 类别]，已在导出图里做过 NMS
             boxes = out[:, :4].astype(np.float32)
             scores = np.asarray(out[:, 4], dtype=np.float32).reshape(-1)
             cls_ids = np.rint(out[:, 5]).astype(np.int32)
+            if raw_candidates is not None:
+                # 端到端只能看到模型已吐出的行；模型内部更低分的框/内部NMS不可见，source 明示。
+                raw_mask = np.array(
+                    [self.names.get(int(c)) in OUTPUT_CLASS_NAMES and float(s) >= diag_floor for c, s in zip(cls_ids, scores)],
+                    dtype=bool,
+                )
+                if np.any(raw_mask):
+                    raw_boxes, raw_scores, raw_source = boxes[raw_mask], scores[raw_mask], "model_rows"
             thresholds = np.array(
                 [float(self.conf_thresholds.get(self.names.get(int(c), ""), np.inf)) for c in cls_ids],
                 dtype=np.float32,
@@ -267,8 +300,10 @@ class YoloOnnxModel:
             keep_mask = np.isfinite(thresholds) & (scores >= thresholds)
             boxes, scores, cls_ids = boxes[keep_mask], scores[keep_mask], cls_ids[keep_mask]
             if len(scores) == 0:
-                return []
-            keep = _cap_per_class(scores, cls_ids, self.max_detections, self.names)
+                boxes = np.empty((0, 4), dtype=np.float32)
+                keep = np.empty(0, dtype=np.int64)
+            else:
+                keep = _cap_per_class(scores, cls_ids, self.max_detections, self.names)
             boxes, scores, cls_ids = boxes[keep], scores[keep], cls_ids[keep]
         else:
             # 普通导出：[4+类别数, 候选框数]（如 [6, 18900]）；也兼容已经转置成 [候选框数, 4+类别数] 的情况
@@ -288,12 +323,31 @@ class YoloOnnxModel:
 
             score_cols = np.argmax(class_scores, axis=1)
             scores_all = class_scores[np.arange(class_scores.shape[0]), score_cols]
+            if raw_candidates is not None:
+                # 诊断：正式阈值过滤与手写 NMS 之前的原始 monster 候选（含 0.1~0.5 低分与被 NMS 抑制的高分）。
+                # 按类别列向量化筛选（普通导出候选约1.9万列，不能每列走 Python 循环拖慢实机帧率）。
+                raw_mask = np.zeros(score_cols.shape[0], dtype=bool)
+                for col in range(num_classes):
+                    if self.names.get(col) in OUTPUT_CLASS_NAMES:
+                        raw_mask |= (score_cols == col) & (scores_all >= diag_floor)
+                if np.any(raw_mask):
+                    rxy = xywh[raw_mask]
+                    raw_boxes = np.empty_like(rxy)
+                    raw_boxes[:, 0] = rxy[:, 0] - rxy[:, 2] / 2.0
+                    raw_boxes[:, 1] = rxy[:, 1] - rxy[:, 3] / 2.0
+                    raw_boxes[:, 2] = rxy[:, 0] + rxy[:, 2] / 2.0
+                    raw_boxes[:, 3] = rxy[:, 1] + rxy[:, 3] / 2.0
+                    raw_scores, raw_source = scores_all[raw_mask], "pre_nms"
             keep_mask = np.isfinite(col_thresholds[score_cols]) & (scores_all >= col_thresholds[score_cols])
             if not np.any(keep_mask):
-                return []
-            xywh = xywh[keep_mask]
-            scores = scores_all[keep_mask].astype(np.float32)
-            cls_ids = score_cols[keep_mask].astype(np.int32)
+                boxes = np.empty((0, 4), dtype=np.float32)
+                scores = np.empty(0, dtype=np.float32)
+                cls_ids = np.empty(0, dtype=np.int32)
+                keep = np.empty(0, dtype=np.int64)
+            else:
+                xywh = xywh[keep_mask]
+                scores = scores_all[keep_mask].astype(np.float32)
+                cls_ids = score_cols[keep_mask].astype(np.int32)
 
             # 中心点 xywh -> 左上/右下 xyxy（仍是模型输入坐标）
             boxes = np.empty_like(xywh)
@@ -304,6 +358,20 @@ class YoloOnnxModel:
 
             keep = _nms_per_class(boxes, scores, cls_ids, self.nms_iou, self.max_detections, self.names)
             boxes, scores, cls_ids = boxes[keep], scores[keep], cls_ids[keep]
+
+        # 诊断原始候选反向 letterbox 到客户区；与正式 detections 分开，绝不混入正式列表。
+        if raw_candidates is not None and raw_boxes is not None and len(raw_scores):
+            rx1 = np.clip((raw_boxes[:, 0] - pad_left) / scale, 0.0, float(roi_w))
+            ry1 = np.clip((raw_boxes[:, 1] - pad_top) / scale, 0.0, float(roi_h))
+            rx2 = np.clip((raw_boxes[:, 2] - pad_left) / scale, 0.0, float(roi_w))
+            ry2 = np.clip((raw_boxes[:, 3] - pad_top) / scale, 0.0, float(roi_h))
+            for i in np.flatnonzero(((rx2 - rx1) > 1.0) & ((ry2 - ry1) > 1.0)):
+                raw_candidates.append(RawMonsterCandidate(
+                    x1=float(rx1[i] + roi_x), y1=float(ry1[i] + roi_y),
+                    x2=float(rx2[i] + roi_x), y2=float(ry2[i] + roi_y),
+                    score=float(raw_scores[i]), source=raw_source,
+                ))
+            raw_candidates.sort(key=lambda c: -c.score)
 
         if len(scores) == 0:
             return []

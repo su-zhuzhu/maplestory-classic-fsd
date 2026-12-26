@@ -10,6 +10,7 @@ UtilityDecider 每拍只读 HitRateGrid 的后验均值/UCB。本类不保留任
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import random
 
 from humanlike_control import DIR_LEFT, DIR_RIGHT, HumanlikeConfig, MotionComposer
@@ -23,7 +24,8 @@ from .execution import NavigationExecutor
 from .map_data import MapData, Platform, Rope
 from .observation import Decision, FightIntent, NavCommand, NavStep, Observation
 from .routing import TravelPlanner
-from .utility import UtilityDecider
+from .target_memory import TargetMemory
+from .utility import UtilityDecider, classify_monsters
 from .world import WorldPos
 
 
@@ -45,6 +47,8 @@ class Navigator:
         self.composer = MotionComposer(self.hcfg, self.rng)
         self.planner = TravelPlanner(md, self.cfg, self.rng)
         self.decider = UtilityDecider(self.grid, self.cfg, md, planner=self.planner)
+        # 仅本次运行内的短时目标记忆（遮挡保护 + 诊断），不持久化、不参与正常可见怪打分/出招/命中采样。
+        self.target_memory = TargetMemory(self.cfg, self.rng)
         self.executor = NavigationExecutor(md, self.cfg, planner=self.planner, hcfg=self.hcfg, rng=self.rng,
                                            composer=self.composer, rope_profile_path=rope_profile_path,
                                            jump_profile_path=jump_profile_path)
@@ -66,6 +70,7 @@ class Navigator:
         """暂停恢复/重新开始：清瞬态决策承诺、平台锁与执行动作；保留网格学习器与探索记忆。"""
         self.executor.reset()
         self.decider.reset()
+        self.target_memory.reset("navigator_reset")
         self._motion_hist = []
         self._decision = None
         self._last_decision_at = None
@@ -159,7 +164,18 @@ class Navigator:
             current_platform=self.executor.current_platform, facing=self.executor.facing,
             moving_direction=moving, on_rope=self.executor.on_rope, rope_id=self.executor.rope_id,
             in_transit_to=self.executor.in_transit_to,
+            track_ids=self.target_memory.visible_track_ids, occluded_targets=self.target_memory.occluded,
         )
+        if decision.memory_hold:
+            raw_items = getattr(self.decider, "last_items", ())
+            raw_winner = "none"
+            if raw_items:
+                try:
+                    raw_winner = max((it for it in raw_items if math.isfinite(float(it.score))), key=lambda it: float(it.score)).kind
+                except (ValueError, TypeError):
+                    raw_winner = "unknown"
+            self.target_memory.note_hold(decision.target_track_id, intent=decision.intent,
+                                         direction=decision.direction, raw_winner=raw_winner)
         self._last_decision_at = now
         self._decision = decision
         sig = (decision.intent, decision.target_platform_id, decision.direction, decision.locked_platform_id)
@@ -174,6 +190,25 @@ class Navigator:
             ))
         return decision
 
+    # ================================================================== 短时遮挡目标记忆（只读诊断出口）
+    def _update_target_memory(self, now: float, anchor: tuple[float, float], obs: Observation) -> None:
+        """每帧用确认检测更新瞬态轨道；occluded 仅进承诺保护/诊断，不混入 obs.monsters 或执行层。"""
+        if not bool(self.cfg.target_memory_enabled):
+            return
+        classified = classify_monsters(
+            obs.monsters, anchor=anchor, world=obs.world, current_platform=self.executor.current_platform,
+            platforms=self.platforms, cfg=self.cfg, raw_platforms=self.decider.raw_platforms,
+            platform_aliases=self.decider.platform_aliases,
+        )
+        self.target_memory.update(now, anchor, classified, getattr(obs, "raw_monster_candidates", ()))
+
+    def drain_target_memory_logs(self) -> list[tuple[str, str]]:
+        return self.target_memory.drain_logs()
+
+    @property
+    def target_memory_summary(self) -> str:
+        return self.target_memory.summary()
+
     def update(self, obs: Observation) -> NavStep:
         now = float(obs.now)
         self._events = []
@@ -187,6 +222,12 @@ class Navigator:
                 anchor = None
         if anchor is None:
             self._motion_hist = []
+            self.target_memory.reset("anchor_lost", now)
+            # 锚点失效不能沿用任何旧承诺（含 memory_hold 副本）；恢复后从真实观测重新决策。
+            self.decider.invalidate_commitment()
+            self._decision = None
+            self._last_decision_at = None
+            self._last_decision_announced = None
             self.decider.observe_absence()
             invalid_before = int(self.executor.transition_invalidations)
             cmd, release, fight, events = self.executor.step(obs, None, now)
@@ -208,9 +249,11 @@ class Navigator:
         if int(self.executor.transition_invalidations) != sync_invalid_before:
             # 平台重绑（含丢观测/下绳失败后的立即重同步）：旧平台上的承诺不可复用，本帧按真实平台重新决策。
             self.decider.invalidate_commitment()
+            self.target_memory.reset("platform_resync", now)
             self._decision = None
             self._last_decision_at = None
             self._last_decision_announced = None
+        self._update_target_memory(now, anchor, obs)
         grounded_pid = self.executor.grounded_real_platform_id(obs.world)
         if grounded_pid is None:
             self.decider.observe_absence()
@@ -227,6 +270,7 @@ class Navigator:
             # 换层失败/落点未知：当帧立即作废旧承诺并按真实平台/世界位置重新决策；旧 final 不再自动续跳。
             # decider.invalidate_commitment 只清瞬态承诺，不调用 reset，保留学习/visited/探索冷却。
             self.decider.invalidate_commitment()
+            self.target_memory.reset("transition_invalidated", now)
             self._decide_now(now, anchor, obs, moving)
         intent = self._decision.intent if self._decision is not None else ""
         return NavStep(decision=self._decision, command=cmd, release=release, fight=fight, events=tuple(self._events),

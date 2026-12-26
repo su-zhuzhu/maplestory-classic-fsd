@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""导航输入/输出契约（无 track_id、无注意力框、无 observed/predicted 轨迹字段）。
+"""导航输入/输出契约（无持久 track_id、无注意力框、无历史轨迹；仅短时遮挡目标记忆使用本次运行内的瞬态 id）。
 
 Observation.monsters 只需是当前帧真实检测框序列（含 x1/y1/x2/y2，可选 conf）；每帧都是全新的瞬态候选。
 Decision 是降频决策层输出：intent + target_platform_id（唯一持久目标键）+ 瞬态 direction 提示。
@@ -24,6 +24,8 @@ class Observation:
     monsters: Sequence[Any] = ()
     active_token: int | None = None
     viewport_width: float = 1366.0
+    # 仅遮挡目标记忆诊断用：vision 在阈值/NMS 前留下的原始 monster 候选；不参与正式检测/关联/出招
+    raw_monster_candidates: Sequence[Any] = ()
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class ScoreItem:
     # 目标怪脚底世界坐标(mm)：仅 debug 路线示意/诊断用；无地图世界坐标时为 None
     target_world_x: float | None = None
     target_world_y: float | None = None
+    track_id: int | None = None           # 本次运行内瞬态目标记忆 id（仅诊断/承诺保护，不持久化）
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,8 @@ class Decision:
     scores: tuple[ScoreItem, ...] = ()
     locked_platform_id: str | None = None
     winner_kind: str = ""
+    target_track_id: int | None = None    # 本次承诺赢家怪的瞬态 track_id；非怪物/无记忆时 None
+    memory_hold: bool = False             # True=目标被短时遮挡且本拍无可见怪胜出，仅保留原承诺，不对隐身目标出招
 
     @property
     def key(self) -> tuple[str, str | None]:

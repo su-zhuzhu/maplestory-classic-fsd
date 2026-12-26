@@ -51,9 +51,11 @@ ORT_PROVIDERS = ["DmlExecutionProvider"]  # ONNX Runtime 执行提供者优先�
 YOLO_INPUT_SIZE = 640                    # 模型输入为动态尺寸时回退的方形边长；mc_vision_v3s 固定 [1,3,608,1152]（高608×宽1152），正常从模型输入 shape 读取
 INFER_ROI = (0, 0, 1366, 700)            # 送模型的推理活动带 (x, y, 宽, 高)：整宽、顶部 700 行；底部约 68 行不推理
 YOLO_CONF_THRESHOLD = 0.50               # monster 类检测框置信度门槛：低于此分的候选丢弃
-YOLO_NMS_IOU_THRESHOLD = 0.30            # 同类检测框 NMS 的 IoU 阈值；只在同一类别内抑制
+YOLO_NMS_IOU_THRESHOLD = 0.50            # 同类检测框 NMS 的 IoU 阈值；只在同一类别内抑制
 YOLO_MAX_DETECTIONS = 30                 # 每帧 monster 类经阈值过滤/NMS 后最多保留的检测框数量
 YOLO_END2END_MAX_ROWS = 1000             # 输出格式判别：输出列为 6 且行数≤此值时按端到端 [N,6] 解析；否则按 [4+类别数,N] 自行过滤+NMS
+TARGET_MEMORY_DIAG_ENABLED = True        # 遮挡目标记忆诊断埋点：只额外读取阈值/NMS前的原始 monster 分数写现有日志，不改变正式检测/决策阈值
+TARGET_MEMORY_DIAG_MIN_CONF = 0.01       # 诊断原始候选最低分：只用于观察遮挡期是否还有低分框，不参与目标记忆、恢复或出招
 
 # -----------------------------------------------------------------------------
 # 3. 名字牌像素锚点 / 渐进搜索（scripts/nameplate_matcher.py、scripts/progressive_anchor.py）

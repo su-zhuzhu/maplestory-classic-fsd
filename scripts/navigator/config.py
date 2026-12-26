@@ -117,6 +117,13 @@ class NavigatorConfig:
     rope_mirror_after_failures: int = 2          # 宽侧连续失败达到此次数后允许换到绳另一侧候选
     rope_launch_explore_epsilon: float = 0.15    # 运行内学习的小概率随机探索(0=纯利用)
     jump_arm_explore_epsilon: float = 0.15       # 实测上跳边起跳位置学习的小概率随机探索(0=纯利用，1=纯探索)
+    # ---- 怪物遮挡短时目标记忆（仅确认检测；occluded 只保护旧承诺，不进入打分/出招/命中采样）----
+    target_memory_enabled: bool = True
+    target_memory_ttl_sec: float = 0.8            # 确认检测消失后的最长记忆宽限(秒)；起点未实机标定
+    target_memory_min_iou: float = 0.10           # 预测框与当前确认框关联的 IoU 门限起点
+    target_memory_max_center_dist_px: float = 48.0  # 同平台预测脚底中心与确认框脚底的最大关联距离(px)起点
+    target_memory_velocity_alpha: float = 0.50    # 相对锚点速度的指数平滑系数(新息权重)
+    target_memory_diag_confirm_conf: float = 0.50 # 诊断置信带 ge_conf 的分界，与正式 monster 确认门槛一致
     rope_inplace_offsets_mm: tuple = (0.0, -0.5, 0.5)  # 极窄边缘回退：按顺序相对地图绳心微调原地 Up+Space
     rope_catch_confirm_world_samples: int = 3  # world_y 朝绳顶推进所需的新鲜不重复小地图样本数
     # 抓上后在本次运行内反校准 rope.x（不改地图 JSON）
@@ -269,6 +276,18 @@ class NavigatorConfig:
             raise ValueError("rope_launch_explore_epsilon 必须在 0..1")
         if not (0.0 <= float(self.jump_arm_explore_epsilon) <= 1.0):
             raise ValueError("jump_arm_explore_epsilon 必须在 0..1")
+        for name in ("target_memory_ttl_sec", "target_memory_max_center_dist_px"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} 必须是 >0 的有限数，实际 {value!r}")
+        for name in ("target_memory_min_iou", "target_memory_velocity_alpha"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+                raise ValueError(f"{name} 必须在 0..1，实际 {value!r}")
+        if float(self.target_memory_velocity_alpha) <= 0.0:
+            raise ValueError("target_memory_velocity_alpha 必须 >0")
+        if not (0.0 < float(self.target_memory_diag_confirm_conf) <= 1.0):
+            raise ValueError("target_memory_diag_confirm_conf 必须在 (0,1]")
         for name, minimum in (("rope_align_max_pulses", 1), ("rope_mirror_after_failures", 1)):
             value = getattr(self, name)
             if isinstance(value, bool) or int(value) != value or int(value) < minimum:

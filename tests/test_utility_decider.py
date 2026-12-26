@@ -217,14 +217,20 @@ class UtilityDeciderTests(unittest.TestCase):
         self.assertTrue(any(it.kind == "patrol_platform" and it.target_platform_id == "p1" for it in dec.scores))
         self.assertEqual((dec.intent, dec.target_platform_id), (INTENT_TRANSITION, "p1"))
 
-    def test_no_track_id_or_attention_bubble_fields_in_contract(self):
+    def test_only_transient_target_memory_fields_added_and_old_tracking_contract_stays_removed(self):
         import dataclasses
         from navigator import Observation, Decision, ScoreItem, NavStep
-        for cls in (Box,):
-            self.assertFalse(hasattr(cls(0, 0), "track_id"))
-        for dc in (Observation, Decision, ScoreItem, NavStep):
-            names = {f.name for f in dataclasses.fields(dc)}
-            self.assertFalse(any("track" in n or "bubble" in n or n in ("observed", "hits", "first_seen") for n in names), (dc.__name__, names))
+        self.assertFalse(hasattr(Box(0, 0), "track_id"), "原始怪框仍不带 ID，ID 只由 Navigator 内的瞬态记忆挂接")
+        names = {dc.__name__: {f.name for f in dataclasses.fields(dc)} for dc in (Observation, Decision, ScoreItem, NavStep)}
+        # 2026-12-26 短时遮挡目标记忆只允许这些瞬态字段；旧注意力框/历史轨迹/血条跟踪/首次出现等仍不得回流。
+        self.assertIn("target_track_id", names["Decision"])
+        self.assertIn("memory_hold", names["Decision"])
+        self.assertIn("track_id", names["ScoreItem"])
+        self.assertIn("raw_monster_candidates", names["Observation"])
+        allowed_track = {"Decision": {"target_track_id"}, "ScoreItem": {"track_id"}}
+        for cls, fields in names.items():
+            self.assertFalse(any("bubble" in n or n in ("observed", "hits", "first_seen", "predicted_tracks", "hp_bar_tracks") for n in fields), (cls, fields))
+            self.assertFalse({n for n in fields if "track" in n} - allowed_track.get(cls, set()), (cls, fields))
 
 
 class CommitmentInvalidationTests(unittest.TestCase):

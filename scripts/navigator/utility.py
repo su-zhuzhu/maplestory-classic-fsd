@@ -52,6 +52,7 @@ class MonsterCandidate:
     dy_px: float          # 怪框底边(脚底)y - 玩家脚底y
     platform: Platform | None
     raw_platform_id: str | None = None   # 仅诊断：被规范化合并的原始碎片 id（如 p9 -> canonical p10）
+    track_id: int | None = None          # 本次运行内瞬态目标记忆 id；无记忆/旧调用为 None
 
 
 def box_xyxy(box) -> tuple[float, float, float, float] | None:
@@ -67,8 +68,12 @@ def box_xyxy(box) -> tuple[float, float, float, float] | None:
 def classify_monsters(monsters, *, anchor: tuple[float, float] | None, world: WorldPos | None,
                       current_platform: Platform | None, platforms: tuple[Platform, ...],
                       cfg: NavigatorConfig, raw_platforms: tuple[Platform, ...] | None = None,
-                      platform_aliases: dict[str, str] | None = None) -> list[MonsterCandidate]:
-    """把当前帧怪框归属到平台并算脚底相对偏移；无 map/世界坐标时全部暂属当前临时平台。"""
+                      platform_aliases: dict[str, str] | None = None,
+                      track_ids: dict[int, int] | None = None) -> list[MonsterCandidate]:
+    """把当前帧怪框归属到平台并算脚底相对偏移；无 map/世界坐标时全部暂属当前临时平台。
+
+    track_ids 仅把短时目标记忆给当前帧确认框的瞬态 id 挂到候选上作承诺关联/诊断；不参与打分公式。
+    """
     if anchor is None or current_platform is None:
         return []
     try:
@@ -87,6 +92,7 @@ def classify_monsters(monsters, *, anchor: tuple[float, float] | None, world: Wo
         x1, y1, x2, y2 = xy
         dx = (x1 + x2) / 2.0 - ax
         dy = y2 - feet_y
+        tid = None if track_ids is None else track_ids.get(id(box))
         if real_mode:
             mx = float(world.x) + dx / float(cfg.px_per_mm_x)
             my = float(world.y) + dy / float(cfg.px_per_mm_y)
@@ -106,9 +112,9 @@ def classify_monsters(monsters, *, anchor: tuple[float, float] | None, world: Wo
                         raw_id = rid
             if p is None:
                 continue
-            out.append(MonsterCandidate(box, str(p.id), dx, dy, p, raw_id))
+            out.append(MonsterCandidate(box, str(p.id), dx, dy, p, raw_id, tid))
         else:
-            out.append(MonsterCandidate(box, str(current_platform.id), dx, dy, current_platform))
+            out.append(MonsterCandidate(box, str(current_platform.id), dx, dy, current_platform, track_id=tid))
     return out
 
 
@@ -364,7 +370,8 @@ class UtilityDecider:
                                   cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts,
                                   detail=(f"platform={c.platform_id} mean={est.mean:.3f} ucb={est.ucb:.3f} n={est.attempts} "
                                           f"route=none gate=no_route reward={reward:.2f} walk=inf path=inf dest=inf turn=0.00 trend=0.00 continuity=0.00 net=-inf"
-                                          + (f" raw_platform={c.raw_platform_id}->{c.platform_id}" if c.raw_platform_id else ""))),
+                                          + (f" raw_platform={c.raw_platform_id}->{c.platform_id}" if c.raw_platform_id else "")),
+                                  track_id=c.track_id),
                         INTENT_PATROL, None, None)
             # 可到达距离 = 路网换层及落点前步行 + 落点后在目标平台走到怪脚下的剩余步行（同单位换算 px）。
             path_cost = float(route.cost_px)
@@ -390,7 +397,7 @@ class UtilityDecider:
         return (ScoreItem(kind="monster", score=score, target_platform_id=str(c.platform_id), direction=direction_hint,
                           dx_px=c.dx_px, dy_px=c.dy_px, walk_cost=float(walk), p_mean=est.mean, p_ucb=est.ucb,
                           cell=(est.ix, est.iy), reliable=est.reliable, attempts=est.attempts, detail=detail,
-                          target_world_x=target_world_x, target_world_y=target_world_y),
+                          target_world_x=target_world_x, target_world_y=target_world_y, track_id=c.track_id),
                 intent, direction_hint, route)
 
     def _explore_value(self, pid: str, now: float) -> tuple[bool, float, str, float | None]:
@@ -458,8 +465,12 @@ class UtilityDecider:
 
     def decide(self, now: float, *, anchor: tuple[float, float], world: WorldPos | None, monsters,
                current_platform: Platform | None, facing: str = DIR_RIGHT, moving_direction: str | None = None,
-               on_rope: bool = False, rope_id: str | None = None, in_transit_to: str | None = None) -> Decision:
-        """执行一次（降频后的）完整决策：所有可见怪公平入列打分，无硬平台锁过滤，带软承诺与切换滞回。"""
+               on_rope: bool = False, rope_id: str | None = None, in_transit_to: str | None = None,
+               track_ids: dict[int, int] | None = None, occluded_targets=()) -> Decision:
+        """执行一次（降频后的）完整决策：所有可见怪公平入列打分，无硬平台锁过滤，带软承诺与切换滞回。
+
+        track_ids/occluded_targets 来自短时目标记忆：只为承诺保护提供身份，occluded 永不进入正常怪物候选池。
+        """
         cfg = self.cfg
         now = float(now)
         heading = moving_direction or facing or DIR_RIGHT
@@ -468,7 +479,7 @@ class UtilityDecider:
         # 不按“锁定平台”过滤候选：当前帧所有可归属平台的怪都参与打分；靠近的贴脸怪不会被去别台的路线饿死。
         all_cands = classify_monsters(monsters, anchor=anchor, world=world, current_platform=current_platform,
                                       platforms=self.platforms, cfg=cfg, raw_platforms=self.raw_platforms,
-                                      platform_aliases=self.platform_aliases)
+                                      platform_aliases=self.platform_aliases, track_ids=track_ids)
         cands = all_cands
         group_bonuses = self._monster_group_bonuses(all_cands, current_platform=current_platform, world=world, now=now)
 
@@ -543,8 +554,33 @@ class UtilityDecider:
         raw = Decision(intent=best_intent, target_platform_id=best_item.target_platform_id, direction=best_dir,
                        score=float(best_item.score), reason=decision_reason,
                        decided_at=now, scores=tuple(it for it, _i, _d in raw_items),
-                       locked_platform_id=None, winner_kind=best_item.kind)
+                       locked_platform_id=None, winner_kind=best_item.kind,
+                       target_track_id=best_item.track_id if best_item.kind == "monster" else None)
         self.last_items = tuple(it for it, _i, _d in raw_items)
+
+        # ---------------- 短时遮挡目标记忆：只保护已承诺的怪物目标，不把 occluded 当可见候选 ----------------
+        # 仅当本拍没有任何可见怪物成为 raw winner（否则照常处理眼前可见怪），且原承诺赢家轨正被遮挡，才保持原承诺。
+        committed_now = self._committed
+        if (committed_now is not None and committed_now.winner_kind == "monster"
+                and committed_now.intent in (INTENT_ATTACK, INTENT_MOVE, INTENT_TRANSITION)
+                and committed_now.target_track_id is not None and raw.winner_kind != "monster"):
+            occ = next((t for t in occluded_targets or () if getattr(t, "track_id", None) == committed_now.target_track_id), None)
+            if occ is not None:
+                held = replace(
+                    committed_now, decided_at=now, memory_hold=True,
+                    reason=(f"memory_hold: track={committed_now.target_track_id} platform={committed_now.target_platform_id or '-'} "
+                            f"occluded_for={max(0.0, now - float(occ.last_seen_at)):.2f}s "
+                            f"raw_winner={raw.winner_kind} -> 保留原承诺，无可见检测不出招"),
+                )
+                self._committed = held
+                return held
+        if self._committed is not None and self._committed.memory_hold:
+            # 本拍不再满足记忆保持（通常已有可见怪成为 raw winner 或遮挡已到期）：先摘掉 memory_hold 标记。
+            # 之后完全走现行撤销/切换/滞回；若滞回还需短暂保留旧承诺，它也只是普通旧承诺，不再标成遮挡保持。
+            self._committed = replace(
+                self._committed, memory_hold=False,
+                reason=f"memory_released: raw_winner={raw.winner_kind} -> 结束遮挡保持，按现行规则继续",
+            )
 
         def commit(decision: Decision) -> Decision:
             kind = decision.winner_kind

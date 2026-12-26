@@ -61,6 +61,7 @@ keys_log = get_logger("keys")
 sample_log = get_logger("sample")
 learn_log = get_logger("learn")
 nav_log = get_logger("nav")
+target_log = get_logger("target")
 
 # 名字牌锚点恢复（原样保留）：先静默0.8s只被动扩搜；之后低频轻推约1次/秒、6次封顶、再长静默8s。
 MOVE_PULSE_SEC = 0.16
@@ -565,8 +566,14 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                         else:
                             continue
                 detections: list[vc.Detection] = []
+                raw_monster_candidates: list[vc.RawMonsterCandidate] = []
                 for m in models:
-                    detections.extend(m.detect(frame))
+                    if cfg.TARGET_MEMORY_DIAG_ENABLED and hasattr(m, "detect_with_raw"):
+                        model_dets, model_raw = m.detect_with_raw(frame)
+                        detections.extend(model_dets)           # 正式输出与 detect() 完全一致
+                        raw_monster_candidates.extend(model_raw)  # 仅诊断：阈值/NMS前原始 monster 分数
+                    else:
+                        detections.extend(m.detect(frame))
                 raw_now = time.perf_counter()
                 ax, ay, anchor_src = anchor.locate(frame, raw_now, tuple(cfg.PLAYER_CENTER_FALLBACK))
                 player_center = (ax, ay) if anchor_src in ANCHOR_VALID_SOURCES else None
@@ -630,8 +637,16 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                 now=now, anchor=player_center, world=world_pos,
                 monsters=tuple(monster_dets) if player_center is not None else (),
                 active_token=active_token, viewport_width=viewport_width,
+                raw_monster_candidates=tuple(raw_monster_candidates) if cfg.TARGET_MEMORY_DIAG_ENABLED else (),
             )
             step = navigator.update(obs)
+            for level, message in navigator.drain_target_memory_logs():
+                if str(level).upper() == "WARN":
+                    target_log.warn(message)
+                elif str(level).upper() == "ERROR":
+                    target_log.error(message)
+                else:
+                    target_log.info(message)
             for line in step.events:
                 if "][INFO][nav] " in line or "][DEBUG][nav] " in line or "][WARN][nav] " in line or "][ERROR][nav] " in line:
                     nav_log.write_preformatted(line)      # Navigator 事件已是统一格式([日期时间][级别][nav] 消息)
@@ -862,6 +877,19 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                     log.warn(f"跳跃学习档案最近一次写盘失败：{jump_save_error} -> 内存学习保留，旧文件仍有效。")
         except Exception as exc:
             log.warn(f"跳跃学习摘要输出失败：{type(exc).__name__}: {exc}")
+        try:
+            target_memory = getattr(navigator, "target_memory", None)
+            if target_memory is not None:
+                # 退出时先收尾未闭合的遮挡段，再把剩余诊断行和全局统计写入现有运行日志。
+                target_memory.reset("run_exit")
+                for level, message in navigator.drain_target_memory_logs():
+                    if str(level).upper() == "WARN":
+                        target_log.warn(message)
+                    else:
+                        target_log.info(message)
+                target_log.info(f"TARGET_MEMORY_STATS {navigator.target_memory_summary}")
+        except Exception as exc:
+            log.warn(f"遮挡目标记忆诊断摘要输出失败：{type(exc).__name__}: {exc}")
         held_txt = executor.held_keys if executor is not None else "n/a"
         rel_txt = getattr(executor, "last_release_errors", ()) if executor is not None else ()
         log.info(f"残留按键={held_txt}；释放失败详情={list(rel_txt)}；退出码={rc}")

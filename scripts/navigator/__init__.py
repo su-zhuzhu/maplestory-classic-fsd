@@ -78,5 +78,6 @@ from .jump_learning import (
     map_jump_fingerprint,
 )
 from .routing import EdgePlan, RoutePlan, TravelPlanner
+from .target_memory import OccludedTarget, TargetMemory
 from .utility import MonsterCandidate, UtilityDecider, classify_monsters, resolve_attack_direction
 from .world import WorldPos, WorldPositionProvider

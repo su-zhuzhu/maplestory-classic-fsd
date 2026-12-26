@@ -139,6 +139,84 @@ class V3sModelGeometryTests(unittest.TestCase):
         self.assertAlmostEqual(dets[0].y2, (365.0 - pad_top) / scale, places=3)
 
 
+class TargetMemoryDiagnosticDecodeTests(unittest.TestCase):
+    """遮挡诊断：只额外返回阈值/NMS前的原始 monster 候选；正式 Detection 列表必须与旧行为完全一致。"""
+
+    def test_ordinary_export_raw_candidates_include_low_scores_and_nms_suppressed_without_changing_detections(self):
+        raw = np.zeros((1, 5, 12), dtype=np.float32)
+        raw[0, :, 0] = [100.0, 100.0, 20.0, 20.0, 0.90]    # 正式保留
+        raw[0, :, 1] = [300.0, 300.0, 20.0, 20.0, 0.40]    # 低于0.5，只进诊断
+        raw[0, :, 2] = [105.0, 100.0, 20.0, 20.0, 0.70]    # 原始高分，与col0 IoU>.5 被正式NMS压掉
+        raw[0, :, 3] = [500.0, 400.0, 20.0, 20.0, 0.15]    # 低分带，只进诊断（须落在ROI 640x480内）
+        raw[0, :, 4] = [600.0, 600.0, 20.0, 20.0, 0.005]   # 低于诊断底线0.01，不记录
+        model = _bare_model(thresholds={"monster": 0.50}, nms_iou=0.50)
+        normal = model._decode(raw, roi_w=640, roi_h=480, scale=1.0, pad_left=0.0, pad_top=0.0, roi_x=0, roi_y=0)
+        diagnostics = []
+        with_raw = model._decode(raw, roi_w=640, roi_h=480, scale=1.0, pad_left=0.0, pad_top=0.0, roi_x=0, roi_y=0,
+                                 raw_candidates=diagnostics)
+        self.assertEqual(with_raw, normal, "附加诊断不得改变正式 Detection 的数量/分数/坐标/顺序")
+        self.assertEqual([round(d.conf, 2) for d in normal], [0.90])
+        self.assertEqual([(round(c.score, 2), round(c.x1, 1), c.source) for c in diagnostics],
+                         [(0.90, 90.0, "pre_nms"), (0.70, 95.0, "pre_nms"), (0.40, 290.0, "pre_nms"), (0.15, 490.0, "pre_nms")])
+        self.assertTrue(all(c.source == "pre_nms" for c in diagnostics))
+
+    def test_no_formal_detection_still_reports_raw_low_score(self):
+        raw = np.zeros((1, 5, 12), dtype=np.float32)
+        raw[0, :, 0] = [100.0, 100.0, 20.0, 20.0, 0.40]
+        model = _bare_model(thresholds={"monster": 0.50}, nms_iou=0.50)
+        diagnostics = []
+        dets = model._decode(raw, roi_w=640, roi_h=480, scale=1.0, pad_left=0.0, pad_top=0.0, roi_x=0, roi_y=0,
+                             raw_candidates=diagnostics)
+        self.assertEqual(dets, [])
+        self.assertEqual(len(diagnostics), 1)
+        self.assertAlmostEqual(diagnostics[0].score, 0.40, places=6)
+
+    def test_end2end_rows_are_marked_model_rows_and_rope_rows_never_enter_raw_monster_diagnostics(self):
+        raw = np.array([[
+            [10.0, 20.0, 50.0, 80.0, 0.92, 0.0],     # monster 正式保留
+            [100.0, 20.0, 108.0, 90.0, 0.80, 1.0],   # rope：正式/诊断都不要
+            [200.0, 20.0, 220.0, 40.0, 0.36, 0.0],   # monster 低分，仅模型行可见
+            [300.0, 20.0, 320.0, 40.0, 0.75, 0.0],   # monster 正式保留
+            [400.0, 20.0, 420.0, 40.0, 0.20, 0.0],   # monster 低分诊断行
+            [500.0, 20.0, 520.0, 40.0, 0.005, 0.0],  # 低于诊断底线
+        ]], dtype=np.float32)
+        model = _bare_model(names={0: "monster", 1: "rope"}, thresholds={"monster": 0.50}, nms_iou=0.50)
+        normal = model._decode(raw, roi_w=640, roi_h=480, scale=1.0, pad_left=0.0, pad_top=0.0, roi_x=0, roi_y=0)
+        diagnostics = []
+        with_raw = model._decode(raw, roi_w=640, roi_h=480, scale=1.0, pad_left=0.0, pad_top=0.0, roi_x=0, roi_y=0,
+                                 raw_candidates=diagnostics)
+        self.assertEqual(with_raw, normal)
+        self.assertEqual([round(d.conf, 2) for d in normal], [0.92, 0.75])
+        self.assertEqual([round(c.score, 2) for c in diagnostics], [0.92, 0.75, 0.36, 0.20])
+        self.assertTrue(all(c.source == "model_rows" for c in diagnostics), "端到端只能看模型已输出行，必须标明来源")
+
+    def test_detect_with_raw_shares_one_inference_and_returns_same_detections(self):
+        raw = np.zeros((1, 5, 16), dtype=np.float32)
+        raw[0, :, 0] = [550.0, 325.0, 100.0, 80.0, 0.90]
+        raw[0, :, 1] = [300.0, 300.0, 40.0, 60.0, 0.30]
+
+        class FakeSession:
+            def __init__(self):
+                self.runs = 0
+
+            def run(self, output_names, feed):
+                self.runs += 1
+                return [raw]
+
+        model = _bare_model(thresholds={"monster": 0.50}, nms_iou=0.50)
+        model.input_name, model.output_names = "images", ["output0"]
+        model.input_h, model.input_w = 608, 1152
+        model.session = FakeSession()
+        frame = np.zeros((768, 1366, 3), dtype=np.uint8)
+        dets, raw_diag = model.detect_with_raw(frame)
+        self.assertEqual(model.session.runs, 1)
+        self.assertEqual([round(d.conf, 2) for d in dets], [0.90])
+        self.assertEqual([round(c.score, 2) for c in raw_diag], [0.90, 0.30])
+        self.cfg_flags = (cfg.TARGET_MEMORY_DIAG_ENABLED, cfg.TARGET_MEMORY_DIAG_MIN_CONF)
+        self.assertTrue(self.cfg_flags[0])
+        self.assertEqual(self.cfg_flags[1], 0.01)
+
+
 class CleanupResidueTests(unittest.TestCase):
     def test_obsolete_patrol_module_removed(self):
         self.assertFalse((SCRIPTS / "visual_patrol.py").exists())
