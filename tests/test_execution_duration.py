@@ -23,14 +23,15 @@ import main  # noqa: E402
 class ExecutionDurationFormatTests(unittest.TestCase):
     def test_small_and_within_999_seconds_keep_integer_valued_seconds_with_one_decimal(self):
         cases = {0.0: "0.0 s", 0.04: "0.0 s", 1.26: "1.3 s", 5.0: "5.0 s", 232.0: "232.0 s",
-                 999.0: "999.0 s", 999.04: "999.0 s"}
+                 999.0: "999.0 s"}
         for seconds, expected in cases.items():
             with self.subTest(seconds=seconds):
                 self.assertEqual(main._format_execution_duration(seconds), expected)
 
     def test_strictly_greater_than_999_carries_to_minutes_hours_days_one_decimal(self):
         cases = {
-            999.06: "16.7 m",              # 一过999秒就进位
+            999.0001: "16.7 m",            # 严格大于999秒（哪怕一点）就进位
+            999.06: "16.7 m",
             1000.0: "16.7 m",
             3600.0: "60.0 m",              # 超过999分钟才到小时，不是满60分钟就提前换单位
             59_940.0: "999.0 m",            # 999分钟整仍保持m

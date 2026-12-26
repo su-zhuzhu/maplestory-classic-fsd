@@ -66,6 +66,17 @@ from .minimap import MinimapCalibration, MinimapYellowDotProvider, locate_minima
 from .observation import Decision, FightIntent, NavCommand, NavStep, Observation, ScoreItem
 from .route_preview import RoutePreview, RouteSegment, build_patrol_route_preview, build_route_preview, chosen_monster_item, chosen_patrol_item, highest_monster_item
 from .rope_learning import RopeLearningData, RopeLearningStore, map_rope_fingerprint, rope_profile_path
+from .jump_learning import (
+    JUMP_LEARNING_KIND,
+    JUMP_LEARNING_VERSION,
+    JumpArm,
+    JumpArmLearner,
+    JumpLearningData,
+    JumpLearningStore,
+    jump_arm_candidates,
+    jump_profile_path,
+    map_jump_fingerprint,
+)
 from .routing import EdgePlan, RoutePlan, TravelPlanner
 from .utility import MonsterCandidate, UtilityDecider, classify_monsters, resolve_attack_direction
 from .world import WorldPos, WorldPositionProvider

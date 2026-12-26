@@ -52,7 +52,7 @@ from takeover_alarm import TakeoverAlarm  # noqa: E402
 from logger import get_logger  # noqa: E402
 from navigator import (  # noqa: E402
     Navigator, NavigatorConfig, Observation, NavCommand, MinimapYellowDotProvider, MapData, load_map,
-    classify_monsters, resolve_attack_direction, TEMP_PLATFORM_ID, rope_profile_path,
+    classify_monsters, resolve_attack_direction, TEMP_PLATFORM_ID, rope_profile_path, jump_profile_path,
 )
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
 
@@ -117,6 +117,17 @@ def _log_rope_learning_profile(nav: Navigator) -> None:
     log.info(f"爬绳学习档案：{path} | {ex.rope_learning_summary}")
     for warning in ex.rope_learning_warnings:
         log.warn(f"爬绳学习档案警告：{warning}")
+
+
+def _log_jump_learning_profile(nav: Navigator) -> None:
+    """启动/换图时打印跳跃起跳位置学习档案路径、恢复摘要与忽略旧数据的警告；不写盘。"""
+    ex = getattr(nav, "executor", None)
+    path = getattr(ex, "jump_profile_path", None) if ex is not None else None
+    if path is None:
+        return
+    log.info(f"跳跃学习档案：{path} | {ex.jump_learning_summary}")
+    for warning in ex.jump_learning_warnings:
+        log.warn(f"跳跃学习档案警告：{warning}")
 
 
 def _dir_key(hcfg: HumanlikeConfig, direction: str) -> str:
@@ -251,14 +262,20 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
         log.info(f"平台地图加载失败：{type(exc).__name__}: {exc}")
         return 1
     explicit_profile_path = None
+    explicit_jump_profile_path = None
     if not auto_map and effective_map is not None:
         try:
             explicit_profile_path = rope_profile_path(effective_map.stem, cfg.ROPE_LEARNING_DIR)
         except Exception as exc:
             log.warn(f"地图名 {effective_map.stem!r} 无法生成爬绳学习档案路径：{exc} -> 本次仅内存学习")
+        try:
+            explicit_jump_profile_path = jump_profile_path(effective_map.stem, cfg.JUMP_LEARNING_DIR)
+        except Exception as exc:
+            log.warn(f"地图名 {effective_map.stem!r} 无法生成跳跃学习档案路径：{exc} -> 本次仅内存学习")
     navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng(),
-                          rope_profile_path=explicit_profile_path)
+                          rope_profile_path=explicit_profile_path, jump_profile_path=explicit_jump_profile_path)
     _log_rope_learning_profile(navigator)
+    _log_jump_learning_profile(navigator)
     world_provider = MinimapYellowDotProvider()
 
     # ---------------- 执行器作业模型：同一时刻只有一个动作在播放 ----------------
@@ -519,9 +536,16 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                         except Exception as exc:
                             detected_profile_path = None
                             log.warn(f"地图名 {_map_name!r} 无法生成爬绳学习档案路径：{exc} -> 本次仅内存学习")
+                        try:
+                            detected_jump_profile_path = jump_profile_path(str(_map_name or map_file.stem), cfg.JUMP_LEARNING_DIR)
+                        except Exception as exc:
+                            detected_jump_profile_path = None
+                            log.warn(f"地图名 {_map_name!r} 无法生成跳跃学习档案路径：{exc} -> 本次仅内存学习")
                         navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng(),
-                                              rope_profile_path=detected_profile_path)
+                                              rope_profile_path=detected_profile_path,
+                                              jump_profile_path=detected_jump_profile_path)
                         _log_rope_learning_profile(navigator)
+                        _log_jump_learning_profile(navigator)
                         map_pending = False
                         if overlay_presenter is not None:
                             overlay_presenter.reset()
@@ -827,6 +851,17 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                     log.warn(f"爬绳学习档案最近一次写盘失败：{rope_save_error} -> 内存学习保留，旧文件仍有效。")
         except Exception as exc:
             log.warn(f"爬绳学习摘要输出失败：{type(exc).__name__}: {exc}")
+        try:
+            jump_ex = getattr(navigator, "executor", None)
+            jump_store = getattr(jump_ex, "_jump_store", None) if jump_ex is not None else None
+            if jump_store is not None:
+                jump_save_error = jump_ex.jump_learning_save_error
+                log.info(f"跳跃学习摘要：{jump_ex.jump_learning_summary} | saves={jump_store.save_successes}/{jump_store.save_attempts} "
+                         f"jump_profile_save_error={jump_save_error} 路径={jump_store.path}")
+                if jump_save_error:
+                    log.warn(f"跳跃学习档案最近一次写盘失败：{jump_save_error} -> 内存学习保留，旧文件仍有效。")
+        except Exception as exc:
+            log.warn(f"跳跃学习摘要输出失败：{type(exc).__name__}: {exc}")
         held_txt = executor.held_keys if executor is not None else "n/a"
         rel_txt = getattr(executor, "last_release_errors", ()) if executor is not None else ()
         log.info(f"残留按键={held_txt}；释放失败详情={list(rel_txt)}；退出码={rc}")

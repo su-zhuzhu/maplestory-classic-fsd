@@ -20,6 +20,23 @@ from .constants import CLIMB_DOWN, CLIMB_UP, DROP_DOWN, JUMP_UP, _EPS
 from .map_data import MapData, Platform, Rope, resolve_rope_attachments
 
 
+def filter_planner_edges(raw_edges: dict[tuple[str, str], tuple[dict, ...]] | None) -> dict[tuple[str, str], tuple[dict, ...]]:
+    """规划器实际消费的边集：同一对有向平台同一种换层方式已有实测边(observed_*)时只留实测选项。
+
+    inferred 边是几何外推（p6->p4 曾因此优先选出向右起跳且更早的伪起跳点，实测记录是向左）。
+    跳跃学习候选也从这份过滤后的边集生成，避免给已被淘汰的推断边建臂。
+    """
+    filtered: dict[tuple[str, str], tuple[dict, ...]] = {}
+    for key, options in (raw_edges or {}).items():
+        opts = tuple(options)
+        observed_kinds = {str(edge.get("kind", "")) for edge in opts
+                          if str(edge.get("evidence") or "").startswith("observed")}
+        filtered[key] = tuple(edge for edge in opts
+                              if str(edge.get("kind", "")) not in observed_kinds
+                              or str(edge.get("evidence") or "").startswith("observed"))
+    return filtered
+
+
 @dataclass(frozen=True)
 class EdgePlan:
     kind: str
@@ -59,16 +76,8 @@ class TravelPlanner:
         self.ropes: dict[str, Rope] = {str(r.id): r for r in map_data.ropes}
         self.rope_ends = resolve_rope_attachments(map_data, cfg)
         raw_edges: dict[tuple[str, str], tuple[dict, ...]] = map_data.connectivity or {}
-        # 同一对有向平台、同一种换层方式若已有实测边(observed_*)，只保留实测选项。
-        # inferred 边是几何外推（p6->p4 曾因此优先选出向右起跳且更早的伪起跳点，实测记录是向左）。
-        self.edges: dict[tuple[str, str], tuple[dict, ...]] = {}
-        for key, options in raw_edges.items():
-            opts = tuple(options)
-            observed_kinds = {str(edge.get("kind", "")) for edge in opts
-                              if str(edge.get("evidence") or "").startswith("observed")}
-            self.edges[key] = tuple(edge for edge in opts
-                                    if str(edge.get("kind", "")) not in observed_kinds
-                                    or str(edge.get("evidence") or "").startswith("observed"))
+        # 同一对有向平台、同一种换层方式若已有实测边(observed_*)，只保留实测选项（候选臂同源）。
+        self.edges: dict[tuple[str, str], tuple[dict, ...]] = filter_planner_edges(raw_edges)
         self.has_graph = map_data.connectivity is not None
         self._blocked: dict[tuple[str, str, str], float] = {}
         self._rope_blocked: dict[str, float] = {}

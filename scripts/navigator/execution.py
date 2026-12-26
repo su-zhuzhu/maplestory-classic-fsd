@@ -24,6 +24,7 @@ from .constants import (
     CLIMB_DOWN, CLIMB_UP, DROP_DOWN, INTENT_ATTACK, INTENT_CLIMB_OFF, INTENT_MOVE, INTENT_PATROL,
     INTENT_TRANSITION, JUMP_UP, TEMP_PLATFORM_ID, _EPS,
 )
+from .jump_learning import JumpArm, JumpArmLearner, JumpLearningStore, jump_arm_candidates
 from .map_data import MapData, Platform, Rope, resolve_rope_attachments
 from .observation import Decision, FightIntent, NavCommand, Observation
 from .routing import EdgePlan, TravelPlanner
@@ -38,7 +39,8 @@ class NavigationExecutor:
 
     def __init__(self, map_data: MapData, cfg: NavigatorConfig, *, planner: TravelPlanner,
                  hcfg: HumanlikeConfig | None = None, rng: random.Random | None = None,
-                 composer: MotionComposer | None = None, rope_profile_path: str | Path | None = None) -> None:
+                 composer: MotionComposer | None = None, rope_profile_path: str | Path | None = None,
+                 jump_profile_path: str | Path | None = None) -> None:
         md = map_data or MapData()
         self.cfg = cfg
         self.platforms: tuple[Platform, ...] = tuple(md.platforms)
@@ -65,6 +67,19 @@ class NavigationExecutor:
             store = RopeLearningStore(rope_profile_path, Path(rope_profile_path).stem, self.ropes, self.cfg)
             store.restore_into(self._rope_launch, self._rope_pulse, self._rope_calib_bias)
             self._rope_store = store
+        # 跳跃起跳位置学习：只针对规划器保留的 evidence=observed_jump 上跳边，每段实测区间一个中点候选。
+        # jump_profile_path=None 时纯内存（测试/debug 不写真实 data）；给路径时启动恢复、每次结算原子保存。
+        self._jump_arm_learner = JumpArmLearner(self.rng)
+        self._jump_arms_by_edge: dict[tuple[str, str, str, str], tuple[JumpArm, ...]] = {}
+        for arm in jump_arm_candidates(self.planner.edges):
+            key = arm.edge_key
+            self._jump_arms_by_edge[key] = self._jump_arms_by_edge.get(key, ()) + (arm,)
+        self._jump_store: JumpLearningStore | None = None
+        self._last_jump_save_warn: str | None = None
+        if jump_profile_path is not None:
+            jump_store = JumpLearningStore(jump_profile_path, Path(jump_profile_path).stem, self.platforms, self.planner.edges)
+            jump_store.restore_into(self._jump_arm_learner)
+            self._jump_store = jump_store
         self.reset()
 
     # ================================================================== 生命周期
@@ -87,6 +102,9 @@ class NavigationExecutor:
         self._jump_takeoff_x: float | None = None
         self._jump_approach_dir: str | None = None
         self._jump_settle_until: float | None = None
+        self._jump_arm: JumpArm | None = None              # 本次 JUMP_RUN 选中的学习候选臂（仅实测上跳边）
+        self._jump_arm_source: str | None = None           # prior/exploit/explore
+        self._pending_jump_arm: JumpArm | None = None      # 已真正发出起跳指令、等待落地归因的臂
         self._drop_x: float | None = None
         self._drop_release_at: float | None = None
         self._macro_final_target_id: str | None = None
@@ -239,6 +257,69 @@ class NavigationExecutor:
             self._emit(f"ROPE_LEARNING_SAVE_FAILED reason={reason} path={store.path} error={error} -> 内存学习继续，不改地图JSON", "WARN")
         return False
 
+    # ------------------------------------------------------------------ 跳跃起跳位置学习（只读诊断 / 即时原子保存）
+    @property
+    def jump_profile_path(self) -> Path | None:
+        return None if self._jump_store is None else self._jump_store.path
+
+    @property
+    def jump_learning_summary(self) -> str | None:
+        return None if self._jump_store is None else self._jump_store.data.summary()
+
+    @property
+    def jump_learning_warnings(self) -> tuple[str, ...]:
+        return () if self._jump_store is None else tuple(self._jump_store.warnings)
+
+    @property
+    def jump_learning_save_error(self) -> str | None:
+        return None if self._jump_store is None else self._jump_store.last_save_error
+
+    def _persist_jump_learning(self, reason: str) -> bool:
+        store = self._jump_store
+        if store is None:
+            return True
+        if store.save(self._jump_arm_learner):
+            self._last_jump_save_warn = None
+            return True
+        error = store.last_save_error or "unknown"
+        if self._last_jump_save_warn != error:
+            self._last_jump_save_warn = error
+            self._emit(f"JUMP_LEARNING_SAVE_FAILED reason={reason} path={store.path} error={error} -> 内存学习继续，不改地图JSON", "WARN")
+        return False
+
+    def _jump_arms_for_edge(self, edge: EdgePlan) -> tuple[JumpArm, ...]:
+        if edge.kind != JUMP_UP or str(edge.evidence or "") != "observed_jump":
+            return ()
+        direction = str(edge.jump_direction or "")
+        return self._jump_arms_by_edge.get((str(edge.src_id), str(edge.dst_id), str(edge.kind), direction), ())
+
+    def _choose_jump_arm(self, edge: EdgePlan) -> tuple[JumpArm | None, str]:
+        arms = self._jump_arms_for_edge(edge)
+        if not arms:
+            return None, ""
+        arm, source = self._jump_arm_learner.choose(arms, epsilon=float(self.cfg.jump_arm_explore_epsilon))
+        if arm is not None:
+            success, fail = self._jump_arm_learner.stats(arm)
+            self._emit(
+                f"JUMP_ARM_SELECT {arm.label} source={source} stats=success:{success} fail:{fail} candidates={len(arms)}"
+            )
+        return arm, source
+
+    def _settle_pending_jump(self, outcome: str, reason: str) -> None:
+        """一次已发出的实测上跳尝试获得确认落点：成功/失败各记一次并立即落盘。"""
+        arm = self._pending_jump_arm
+        if arm is None or self.transition_kind != JUMP_UP:
+            return
+        self._pending_jump_arm = None
+        if outcome == "success":
+            self._jump_arm_learner.record_success(arm)
+        else:
+            self._jump_arm_learner.record_fail(arm)
+        success, fail = self._jump_arm_learner.stats(arm)
+        saved = self._persist_jump_learning(f"jump_{outcome}")
+        tail = "" if saved else " -> 写盘失败，仅保留内存计数"
+        self._emit(f"JUMP_LEARN outcome={outcome} {arm.label} reason={reason} stats=success:{success} fail:{fail}{tail}")
+
     # ------------------------------------------------------------------ 只读执行状态
     @property
     def on_rope(self) -> bool:
@@ -349,6 +430,10 @@ class NavigationExecutor:
     _PREEMPTIBLE_GROUND_PHASES = frozenset({"JUMP_RUN", "DROP_POSITION", "DROP_WAIT_RELEASE", "DROP_PAUSE", "ROPE_ALIGN", "ALIGN_PAUSE"})
 
     def _clear_transition_fields(self) -> None:
+        if self._pending_jump_arm is not None:
+            # 未结算的已起跳尝试（追踪丢失/抢占/超时/落点未知/意外挂绳等）：截断样本，不计成功也不计失败。
+            self._emit(f"JUMP_ATTEMPT_DISCARDED {self._pending_jump_arm.label} -> 未确认落地结果，不计成败")
+            self._pending_jump_arm = None
         self.phase = ""
         self._target_platform = None
         self._macro_final_target_id = None
@@ -366,6 +451,9 @@ class NavigationExecutor:
         self._jump_takeoff_x = None
         self._jump_approach_dir = None
         self._jump_settle_until = None
+        self._jump_arm = None
+        self._jump_arm_source = None
+        self._pending_jump_arm = None
         self._drop_x = None
         self._drop_release_at = None
         self._reset_align_fields()
@@ -631,6 +719,8 @@ class NavigationExecutor:
     # ------------------------------------------------------------------ 换层成功/失败收尾
     def _finish_macro(self, target: Platform, reason: str) -> tuple[None, bool]:
         kind = self.transition_kind
+        if kind == JUMP_UP and self._pending_jump_arm is not None:
+            self._settle_pending_jump("success", reason)
         self.current_platform = target
         self._platform_resync_reason = None
         self._platform_lost_since = None
@@ -646,6 +736,9 @@ class NavigationExecutor:
         kind = self.transition_kind
         src = self._transition_source
         actual = self._match_map_platform(world) if (self.has_map and world is not None) else None
+        if kind == JUMP_UP and actual is not None and self._pending_jump_arm is not None:
+            # 只有确认落到真实平台（源或落错平台）才把本次算失败；actual=None 的未决路径随后由清状态丢弃。
+            self._settle_pending_jump("fail", reason)
         if actual is not None:
             self.current_platform = actual
             self._platform_lost_since = None
@@ -1362,6 +1455,26 @@ class NavigationExecutor:
             self._jump_takeoff_x = edge.point_x
             self._jump_approach_dir = edge.direction
             self._jump_settle_until = None
+            # 实测上跳边：由跳跃学习器在实测区间中点候选里选臂，覆盖规划器临时取的区间端点/当前位置。
+            # inferred 边没有候选臂，完全保留旧路线与旧起跳点。
+            arm, source = self._choose_jump_arm(edge)
+            self._jump_arm = arm
+            self._jump_arm_source = source or None
+            self._pending_jump_arm = None
+            if arm is not None:
+                self._jump_dir = arm.direction
+                self._jump_takeoff_x = float(arm.x_mm)
+                wx = float(world.x)
+                if arm.x_mm > wx + _EPS:
+                    self._jump_approach_dir = DIR_RIGHT
+                elif arm.x_mm < wx - _EPS:
+                    self._jump_approach_dir = DIR_LEFT
+                else:
+                    self._jump_approach_dir = None
+                self._emit(
+                    f"JUMP_ARM_PLAN target={target.id} takeoff_x={arm.x_mm:.4f} approach={str(self._jump_approach_dir or 'now').upper()} "
+                    f"from_x={wx:.2f} direction={arm.direction.upper()} source={source}"
+                )
             self.phase = "JUMP_RUN"
         elif edge.kind == DROP_DOWN:
             self._drop_x = edge.point_x
@@ -1468,6 +1581,7 @@ class NavigationExecutor:
                 cmd = self._make_command(JUMP_UP, self._jump_timeline(direction), continuous=True)
                 self._phase_token = cmd.token
                 self._hold = None
+                self._pending_jump_arm = self._jump_arm      # 从这一帧起才算一次可归因的起跳尝试
                 self.phase = "JUMP_AIR"
                 self._land_started_at = now
                 self._land_samples = [(now, feet)]

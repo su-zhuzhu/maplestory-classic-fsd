@@ -116,6 +116,7 @@ class NavigatorConfig:
     rope_align_attempt_timeout_sec: float = 5.5  # 单次对准尝试总时长上限（含脉冲间gap；放慢节奏后仍够远处走到站位）
     rope_mirror_after_failures: int = 2          # 宽侧连续失败达到此次数后允许换到绳另一侧候选
     rope_launch_explore_epsilon: float = 0.15    # 运行内学习的小概率随机探索(0=纯利用)
+    jump_arm_explore_epsilon: float = 0.15       # 实测上跳边起跳位置学习的小概率随机探索(0=纯利用，1=纯探索)
     rope_inplace_offsets_mm: tuple = (0.0, -0.5, 0.5)  # 极窄边缘回退：按顺序相对地图绳心微调原地 Up+Space
     rope_catch_confirm_world_samples: int = 3  # world_y 朝绳顶推进所需的新鲜不重复小地图样本数
     # 抓上后在本次运行内反校准 rope.x（不改地图 JSON）
@@ -266,6 +267,8 @@ class NavigatorConfig:
             raise ValueError("rope_align_attempt_timeout_sec 必须 >0")
         if not (0.0 <= float(self.rope_launch_explore_epsilon) <= 1.0):
             raise ValueError("rope_launch_explore_epsilon 必须在 0..1")
+        if not (0.0 <= float(self.jump_arm_explore_epsilon) <= 1.0):
+            raise ValueError("jump_arm_explore_epsilon 必须在 0..1")
         for name, minimum in (("rope_align_max_pulses", 1), ("rope_mirror_after_failures", 1)):
             value = getattr(self, name)
             if isinstance(value, bool) or int(value) != value or int(value) < minimum:

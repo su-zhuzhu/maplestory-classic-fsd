@@ -32,7 +32,8 @@ class Navigator:
 
     def __init__(self, map_data: MapData | None = None, *, grid: HitRateGrid | None = None,
                  hcfg: HumanlikeConfig | None = None, config: NavigatorConfig | None = None,
-                 rng: random.Random | None = None, rope_profile_path: str | Path | None = None) -> None:
+                 rng: random.Random | None = None, rope_profile_path: str | Path | None = None,
+                 jump_profile_path: str | Path | None = None) -> None:
         md = map_data or MapData()
         self.platforms: tuple[Platform, ...] = tuple(md.platforms)
         self.ropes: tuple[Rope, ...] = tuple(md.ropes)
@@ -45,7 +46,8 @@ class Navigator:
         self.planner = TravelPlanner(md, self.cfg, self.rng)
         self.decider = UtilityDecider(self.grid, self.cfg, md, planner=self.planner)
         self.executor = NavigationExecutor(md, self.cfg, planner=self.planner, hcfg=self.hcfg, rng=self.rng,
-                                           composer=self.composer, rope_profile_path=rope_profile_path)
+                                           composer=self.composer, rope_profile_path=rope_profile_path,
+                                           jump_profile_path=jump_profile_path)
         # 执行层 D 前方向重校验与采样层共用决策层的 Attack 资格（包络/均值/未知格限制）。
         self.executor.attack_eligibility = self.decider.execution_attack_eligible
         self._events: list[str] = []
