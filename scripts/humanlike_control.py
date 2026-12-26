@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 import math
 import random
 
+from humanlike_timing import MotorTimingModel, TimingProfile, stagger_simultaneous_onsets
+
 
 DIR_LEFT = "left"
 DIR_RIGHT = "right"
@@ -64,6 +66,15 @@ class HumanlikeConfig:
     # ---- 通用攻击技能拟人时序（转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s；具体按哪个键由绑定/调用者显式给）----
     attack_turn_lead_sec: float = 0.07
     attack_follow_sec: float = 0.10
+    # ---- 有界拟人化短按时序（humanize_strength=0 退回旧的对称高斯抖动；1=新默认；数值未实机标定）----
+    # d/space 用有界非对称 Beta 分布；范围是“计划 Hold”，kbrec 实测还含几毫秒松键开销，故上限略留余量。
+    humanize_strength: float = 1.0
+    attack_pulse_range_sec: tuple = (0.055, 0.110)     # 计划值；实测目标约55–115ms
+    attack_pulse_shape: tuple = (4.2, 3.1)             # Beta(α,β)，主体约86ms
+    jump_tap_range_sec: tuple = (0.105, 0.180)         # 计划值；实测目标约105–185ms
+    jump_tap_shape: tuple = (3.4, 3.5)                 # 主体约140ms，向高端留尾
+    chord_stagger_sec: tuple = (0.010, 0.035)          # 组合键相邻 key_down 目标错开范围
+    chord_stagger_shape: tuple = (2.2, 3.0)            # 有界右偏
 
     def __post_init__(self) -> None:
         if not (0.0 <= float(self.jitter_fraction) <= 1.0) or not math.isfinite(float(self.jitter_fraction)):
@@ -93,6 +104,22 @@ class HumanlikeConfig:
             v = float(getattr(self, name))
             if not math.isfinite(v) or v < 0.0:
                 raise ValueError(f"{name} 必须 >=0")
+        strength = float(self.humanize_strength)
+        if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
+            raise ValueError("humanize_strength 必须在0..1")
+        for name in ("attack_pulse_range_sec", "jump_tap_range_sec", "chord_stagger_sec"):
+            rng = getattr(self, name)
+            if not isinstance(rng, (tuple, list)) or len(rng) != 2:
+                raise ValueError(f"{name} 必须是 (lo, hi)")
+            lo, hi = float(rng[0]), float(rng[1])
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0.0 or hi <= lo:
+                raise ValueError(f"{name} 必须满足 0<lo<hi 且有限")
+        for name in ("attack_pulse_shape", "jump_tap_shape", "chord_stagger_shape"):
+            shape = getattr(self, name)
+            if not isinstance(shape, (tuple, list)) or len(shape) != 2:
+                raise ValueError(f"{name} 必须是 (alpha, beta)")
+            if any(not math.isfinite(float(x)) or float(x) <= 0.0 for x in shape):
+                raise ValueError(f"{name} 的 alpha/beta 必须 >0 且有限")
 
 
 # =============================================================================
@@ -242,6 +269,48 @@ class MotionComposer:
         self.cfg = cfg or HumanlikeConfig()
         self.jitter = GaussianJitter.from_config(self.cfg)
         self.rng = rng if rng is not None else random.Random()
+        self.timing = MotorTimingModel(profile=self._timing_profile(self.cfg), rng=self.rng,
+                                       strength=float(self.cfg.humanize_strength))
+
+    @staticmethod
+    def _timing_profile(cfg: HumanlikeConfig) -> TimingProfile:
+        from humanlike_timing import BoundedBeta
+        base = TimingProfile()
+        return TimingProfile(
+            **{**{f: getattr(base, f) for f in base.__dataclass_fields__},
+               "attack_pulse": BoundedBeta(float(cfg.attack_pulse_range_sec[0]), float(cfg.attack_pulse_range_sec[1]),
+                                           float(cfg.attack_pulse_shape[0]), float(cfg.attack_pulse_shape[1])),
+               "jump_tap": BoundedBeta(float(cfg.jump_tap_range_sec[0]), float(cfg.jump_tap_range_sec[1]),
+                                       float(cfg.jump_tap_shape[0]), float(cfg.jump_tap_shape[1])),
+               "chord_stagger": BoundedBeta(float(cfg.chord_stagger_sec[0]), float(cfg.chord_stagger_sec[1]),
+                                            float(cfg.chord_stagger_shape[0]), float(cfg.chord_stagger_shape[1]))})
+
+    # ---- 有界拟人化采样入口：strength=0 时严格保留旧行为 ----
+    def sample_attack_pulse(self) -> float:
+        if float(self.cfg.humanize_strength) <= 0.0:
+            return float(self.jitter.scale(self.cfg.attack_pulse_sec, self.rng))
+        return float(self.timing.sample_attack_pulse())
+
+    def sample_jump_tap(self) -> float:
+        if float(self.cfg.humanize_strength) <= 0.0:
+            return float(self.jitter.scale(self.cfg.jump_tap_sec, self.rng))
+        return float(self.timing.sample_jump_tap())
+
+    def sample_chord_stagger(self) -> float:
+        if float(self.cfg.humanize_strength) <= 0.0:
+            return 0.0
+        return float(self.timing.sample_chord_stagger())
+
+    def stagger_timeline(self, timeline: KeyTimeline) -> KeyTimeline:
+        """只错开同一时刻首次下发的不同键；旧模式(0)原样返回。"""
+        if float(self.cfg.humanize_strength) <= 0.0:
+            return timeline
+        return stagger_simultaneous_onsets(timeline, self.sample_chord_stagger)
+
+    def sample_pause(self, kind: str, base_sec: float) -> float:
+        if float(self.cfg.humanize_strength) <= 0.0:
+            return float(base_sec)
+        return float(self.timing.sample_pause(kind, float(base_sec)))
 
     def _dir_key(self, direction: str) -> str:
         if direction == DIR_LEFT:
@@ -275,7 +344,7 @@ class MotionComposer:
 
         run_up = self.jitter.wait_sec(base_run_up, self.rng)
         air = self.jitter.scale(base_air, self.rng)
-        tap = self.jitter.scale(self.cfg.jump_tap_sec, self.rng)
+        tap = self.sample_jump_tap()
         follow = self.jitter.scale(self.cfg.post_land_follow_sec, self.rng)
         takeoff = s + run_up
         landing = takeoff + air
@@ -308,12 +377,12 @@ class MotionComposer:
             for _ in range(air_attacks):
                 if cursor >= landing:
                     break
-                pulse = min(self.jitter.scale(self.cfg.attack_pulse_sec, self.rng), landing - cursor)
+                pulse = min(self.sample_attack_pulse(), landing - cursor)
                 if pulse <= 0:
                     break
                 t.add(atk, cursor, cursor + pulse, "air_attack")
                 cursor += self.jitter.attack_interval(self.cfg.attack_interval_sec, self.rng)
-        return t
+        return self.stagger_timeline(t)
 
     def plan_attack_burst(self, start: float, count: int, *, attack_key: str, direction: str | None = None,
                           first_delay_sec: float = 0.0, interval_sec: float | None = None,
@@ -338,10 +407,12 @@ class MotionComposer:
         if base_interval <= 0 or base_pulse <= 0 or float(first_delay_sec) < 0:
             raise ValueError("interval/pulse 必须>0，first_delay 必须>=0")
         cursor = s + (self.jitter.wait_sec(float(first_delay_sec), self.rng) if first_delay_sec > 0 else 0.0)
+        if move_key is not None and float(first_delay_sec) == 0.0:
+            cursor += self.sample_chord_stagger()          # 方向先按住，再错开10–35ms出第一刀；旧模式=0
         t = KeyTimeline()
         last_end = cursor
         for i in range(count):
-            pulse = self.jitter.scale(base_pulse, self.rng)
+            pulse = float(self.sample_attack_pulse()) if pulse_sec is None else float(self.jitter.scale(base_pulse, self.rng))
             t.add(atk, cursor, cursor + pulse, "attack")
             last_end = cursor + pulse
             if i < count - 1:
@@ -364,8 +435,11 @@ class MotionComposer:
         if base_hold <= 0:
             raise ValueError("up_hold_sec 必须>0")
         hold = self.jitter.scale(base_hold, self.rng)
-        pre = self.jitter.scale(self.cfg.jump_climb_pre_up_sec, self.rng)
-        tap = self.jitter.scale(self.cfg.jump_tap_sec, self.rng)
+        if float(self.cfg.humanize_strength) > 0.0:
+            pre = self.sample_chord_stagger()          # Up 先下，space 随机错开10–35ms
+        else:
+            pre = self.jitter.scale(self.cfg.jump_climb_pre_up_sec, self.rng)
+        tap = self.sample_jump_tap()
         pre = min(pre, hold * 0.5)                     # 确保先按住Up足够时间再叠跳
         jump_start = s + pre
         jump_end = min(jump_start + tap, s + hold)
@@ -373,7 +447,7 @@ class MotionComposer:
         t.add(self.cfg.key_up, s, s + hold, "hold_up_for_climb")
         if jump_end > jump_start:
             t.add(self.cfg.key_jump, jump_start, jump_end, "jump_tap_while_up_held")
-        return t
+        return self.stagger_timeline(t)
 
     def plan_sweep_grab(self, start: float, direction: str, *, up_hold_sec: float,
                         dir_hold_min_sec: float, dir_hold_max_sec: float) -> KeyTimeline:
@@ -390,9 +464,12 @@ class MotionComposer:
             raise ValueError("up_hold_sec 必须 >0")
         if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0.0 or hi < lo:
             raise ValueError("dir_hold 范围必须是非负有限数且 max>=min")
-        pre = self.jitter.scale(self.cfg.jump_climb_pre_up_sec, self.rng)
+        if float(self.cfg.humanize_strength) > 0.0:
+            pre = self.sample_chord_stagger()          # Up -> 方向 key_down 随机错开10–35ms
+        else:
+            pre = self.jitter.scale(self.cfg.jump_climb_pre_up_sec, self.rng)
         pre = min(pre, hold * 0.5)
-        tap = self.jitter.scale(self.cfg.jump_tap_sec, self.rng)
+        tap = self.sample_jump_tap()
         dir_hold = self.rng.uniform(lo, hi) if hi > lo else lo
         dir_hold = min(dir_hold, max(0.0, hold - pre))
         takeoff = s + pre
@@ -403,7 +480,8 @@ class MotionComposer:
         jump_end = min(takeoff + tap, s + hold)
         if jump_end > takeoff:
             t.add(self.cfg.key_jump, takeoff, jump_end, "jump_tap_while_up_held")
-        return t
+        # 方向与 space 同刻起手 -> 方向先、space 后，整段 space Hold 平移10–35ms，保持其时长。
+        return self.stagger_timeline(t)
 
     def plan_rope_jump_off(self, start: float, *, jump_dir: str, roll: float | None = None) -> KeyTimeline:
         """下绳拟人计划（用户2026-12-21经验，纯时序未接实机）：先按住 down 随机0.15~0.55s滑一小段；
@@ -426,7 +504,7 @@ class MotionComposer:
         else:
             extra = float(self.rng.uniform(self.cfg.rope_slide_extra_min_sec, self.cfg.rope_slide_extra_max_sec))
             t.add("down", s + slide, s + slide + extra, "rope_slide_longer")
-        return t
+        return self.stagger_timeline(t)
 
     # 起跳提前量：供未来执行器在 step_wall 触发带内随机化实际起跳距离/时刻
     def jittered_jump_lead(self, base_px: float) -> float:

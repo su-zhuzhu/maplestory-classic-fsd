@@ -146,10 +146,17 @@ class RopeLaunchLearner:
 class RopePulsePlanner:
     """扫掠对准的有限脉冲规划：按方向记录“按住秒数 → 松键后最终位移mm”的有效增益。"""
 
-    def __init__(self, initial_gain_mm_s: float = 6.5, *, rng: random.Random | None = None) -> None:
+    def __init__(self, initial_gain_mm_s: float = 6.5, *, rng: random.Random | None = None,
+                 humanize_strength: float = 1.0) -> None:
         self.rng = rng if rng is not None else random.Random()
         g = max(0.5, float(initial_gain_mm_s))
         self._gain = {-1: g, 1: g}
+        s = float(humanize_strength)
+        if not math.isfinite(s) or not (0.0 <= s <= 1.0):
+            raise ValueError("humanize_strength 必须在0..1")
+        self.humanize_strength = s
+        from humanlike_timing import TimingProfile
+        self._timing_profile = TimingProfile()
 
     def gain(self, direction_sign: int) -> float:
         return float(self._gain.get(-1 if int(direction_sign) < 0 else 1, 6.5))
@@ -179,5 +186,16 @@ class RopePulsePlanner:
         if (last_duration_sec is not None and last_move_mm is not None and last_direction_sign is not None
                 and int(last_direction_sign) == key and float(last_move_mm) < 0.15):
             want = max(want, float(last_duration_sec) * 1.35)
-        want *= 1.0 + self.rng.uniform(-0.06, 0.06)
-        return max(lo, min(hi, float(want)))
+        if self.humanize_strength <= 0.0:
+            want *= 1.0 + self.rng.uniform(-0.06, 0.06)      # 旧行为：±6%均匀后硬夹上限，易大量顶死350ms
+            return max(lo, min(hi, float(want)))
+        # 有界偏斜乘性噪声 + 每次脉冲的软上限：大位移时不再全部精确顶到同一个 max_sec 原子值。
+        noise = self._timing_profile.align_pulse_noise
+        n = float(noise.lo) + (float(noise.hi) - float(noise.lo)) * float(
+            self.rng.betavariate(float(noise.alpha), float(noise.beta)))
+        want *= n
+        cap = self._timing_profile.align_soft_cap
+        frac = float(cap.lo) + (float(cap.hi) - float(cap.lo)) * float(
+            self.rng.betavariate(float(cap.alpha), float(cap.beta)))
+        soft_hi = max(lo, hi * frac)
+        return max(lo, min(soft_hi, float(want)))

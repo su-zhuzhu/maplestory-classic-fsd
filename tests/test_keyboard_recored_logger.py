@@ -108,6 +108,7 @@ class EventAndRepeatTests(unittest.TestCase):
                          (3, 2, 1, 1))
         self.assertEqual(left.hold_durations_ns, (240 * MS,))          # 从首次有效 down(100ms) 到 up(340ms)，不重置为连发时刻
         self.assertEqual(rep.keys["right"].hold_durations_ns, (80 * MS,))
+        self.assertEqual((rep.max_repeat_run, left.max_repeat_run, rep.keys["right"].max_repeat_run), (2, 2, 0))
 
     def test_multiple_closed_holds_report_ms_distribution(self):
         r, lines = _rec(ticks=[100 * MS, 200 * MS, 300 * MS, 450 * MS])
@@ -250,6 +251,72 @@ class ManualCallbackTests(unittest.TestCase):
         self.assertIn("down_down_n=1 down_down_ms_min=111.814 down_down_ms_p50=111.814 down_down_ms_mean=111.814 down_down_ms_p90=111.814 down_down_ms_max=111.814", total)
         self.assertIn("up_down_n=0 up_down_ms_min=- up_down_ms_p50=- up_down_ms_mean=- up_down_ms_p90=- up_down_ms_max=-", total)
         self.assertTrue(all("kps=8.943 down_down_n=0" in line and "up_down_n=0" in line for line in lines[-2:]))
+
+
+class FinalOnlyReportAndEnrichmentTests(unittest.TestCase):
+    def test_default_is_silent_per_key_and_only_prints_final_report_with_observed_clock(self):
+        lines = []
+        r = kbrec.KeyboardRecoredLogger("auto", sink=lines.append)      # echo 默认 False
+        self.assertFalse(r.echo)
+        r.record_auto_send("d", True); r.record_auto_send("d", False)
+        r.record_auto_send("left", True); r.record_auto_send("left", True); r.record_auto_send("left", False)
+        self.assertEqual(lines, [], "逐键打点只留内存，不输出EVENT日志")
+        rep = r.print_report()
+        self.assertEqual(len(lines), 1 + len(rep.key_stats))
+        self.assertTrue(all(line.startswith(("KEYBOARD_REPORT ", "KEYBOARD_REPORT_KEY ")) for line in lines))
+        self.assertFalse(any("EVENT seq=" in line for line in lines))
+        total = lines[0]
+        self.assertIsInstance(rep.started_mono_ns, int)
+        self.assertGreater(rep.started_mono_ns, 0)
+        self.assertGreater(rep.observed_span_ns, 0)
+        self.assertGreaterEqual(rep.observed_span_ns + rep.started_mono_ns, rep.last_mono_ns)
+        self.assertIn(f"started_mono_ns={rep.started_mono_ns}", total)
+        self.assertIn(f"observed_span_ns={rep.observed_span_ns}", total)
+        self.assertGreater(rep.raw_kps, rep.kps > 0.0)
+        self.assertAlmostEqual(rep.auto_repeat_ratio, 1 / 3)
+        self.assertIn("raw_kps=", total)
+        self.assertIn("auto_repeat_ratio=0.333", total)
+        self.assertIn("observed_kps=", total)
+        self.assertGreater(rep.observed_span_s, 0.0)
+        self.assertGreater(rep.observed_kps, 0.0)
+        left_line = next(line for line in lines if "key=left " in line)
+        self.assertIn("max_repeat_run=1", left_line)
+        self.assertIn("hold_ms_sd=0.000", left_line)
+
+    def test_report_adds_dispersion_quantiles_all_adjacent_transition_types_and_key_escaping(self):
+        # 事件(ms): d↓0, d↑100, d↓200, right↓250, d↑320, right↑400
+        seq = [("d", True, 0), ("d", False, 100), ("d", True, 200), ("right", True, 250),
+               ("d", False, 320), ("right", False, 400)]
+        r, lines = _rec(ticks=[t * MS for _k, _d, t in seq])
+        for key, down, _t in seq:
+            r.record_auto_send(key, down)
+        rep = r.print_report()
+        # 相邻有效事件四类转移：DU(100,70), UD(100), rollover DD(50), UU(80)
+        self.assertEqual(rep.down_up_ns, (100 * MS, 70 * MS))
+        self.assertEqual(rep.up_down_ns, (100 * MS,))
+        self.assertEqual(rep.rollover_dd_ns, (50 * MS,))
+        self.assertEqual(rep.up_up_ns, (80 * MS,))
+        # 跨键按键到按键 down→down 仍是相邻两次有效按下0→200→250。
+        self.assertEqual(rep.down_down_ns, (200 * MS, 50 * MS))
+        total = next(line for line in lines if line.startswith("KEYBOARD_REPORT "))
+        self.assertIn("rollover_dd_n=1 rollover_dd_ms_min=50.000", total)
+        self.assertIn("down_up_n=2 down_up_ms_min=70.000 down_up_ms_p50=85.000 down_up_ms_mean=85.000", total)
+        self.assertIn("up_up_n=1 up_up_ms_min=80.000", total)
+        self.assertIn("down_down_ms_sd=75.000 down_down_cv=0.600 down_down_ms_p10=65.000 down_down_ms_p25=87.500 down_down_ms_p75=162.500 down_down_ms_p95=192.500", total)
+        # 自定义假时钟不做 whole-session 观测：字段为 -，不混用真实 perf_counter。
+        self.assertIn("started_mono_ns=- observed_span_ns=- observed_span_s=- observed_kps=-", total)
+        self.assertIsNone(rep.observed_kps)
+        d_line = next(line for line in lines if line.startswith("KEYBOARD_REPORT_KEY ") and "key=d " in line)
+        self.assertIn("hold_n=2 hold_ms_min=100.000 hold_ms_p50=110.000 hold_ms_mean=110.000", d_line)
+        self.assertIn("hold_ms_sd=10.000 hold_cv=0.091 hold_ms_p10=102.000 hold_ms_p25=105.000 hold_ms_p75=115.000 hold_ms_p95=119.000", d_line)
+        self.assertEqual(rep.keys["d"].hold_durations_ns, (100 * MS, 120 * MS))
+        self.assertEqual(rep.keys["right"].hold_durations_ns, (150 * MS,))
+        # 标点键名不再打印成含混的 key==。
+        r2 = kbrec.KeyboardRecoredLogger("manual", sink=lines.append)
+        r2.record("=", kbrec.ACTION_DOWN); r2.record("=", kbrec.ACTION_UP)
+        rep2 = r2.print_report()
+        self.assertIn('key="=" down_events=1', lines[-1])
+        self.assertEqual(list(rep2.keys), ["="])
 
 
 class SendExitTapTests(unittest.TestCase):

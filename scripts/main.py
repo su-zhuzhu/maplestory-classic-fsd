@@ -45,6 +45,7 @@ from hp_bar_sampling import HpBarSampler, SampleBar, SampleBox, SamplingConfig  
 from skill_bindings import active_skill_binding, format_binding, format_bindings, load_skill_bindings, skill_paths  # noqa: E402
 from hit_feedback import detect_hp_bars  # noqa: E402
 from humanlike_control import HumanlikeConfig, KeyTimeline, MotionComposer, DIR_LEFT, DIR_RIGHT  # noqa: E402
+from humanlike_timing import AttackRhythm  # noqa: E402
 from logger import get_logger  # noqa: E402
 from navigator import (  # noqa: E402
     Navigator, NavigatorConfig, Observation, NavCommand, MinimapYellowDotProvider, MapData, load_map,
@@ -151,6 +152,8 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
 
     hcfg = HumanlikeConfig()
     composer = MotionComposer(hcfg)
+    # D 键有界节拍：只决定最早允许出招时刻；采样 busy 门控与 HpBarSampler 归因完全不变。
+    attack_rhythm = AttackRhythm(rng=composer.rng, strength=float(hcfg.humanize_strength))
     nav_cfg = NavigatorConfig(
         feet_offset_y_px=float(cfg.PLAYER_FEET_OFFSET_Y_PX),
         same_layer_y_tol_px=float(cfg.SAME_LAYER_Y_TOLERANCE),
@@ -375,6 +378,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         aim_state["direction"] = None
                         latest_snapshot.update({"anchor": None, "world": None, "monsters": (), "platform": None, "frame_at": None})
                     pending_nav = None
+                    attack_rhythm.reset()
                     if overlay_presenter is not None:
                         overlay_presenter.reset()
                         try:
@@ -393,6 +397,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             if paused:
                 paused = False
                 next_attack_at = 0.0
+                attack_rhythm.reset()
                 if overlay_presenter is not None:
                     overlay_presenter.reset()
                     try:
@@ -525,6 +530,8 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 discard_seen["n"] = len(sampler.discarded)
             if outcomes:
                 for o in outcomes:
+                    if float(hcfg.humanize_strength) > 0.0:
+                        attack_rhythm.note_trial_outcome(float(o.resolved_at), hit=bool(o.hit))
                     if o.hit:
                         counters["sample_hits"] += 1
                         kind_txt = "HIT"
@@ -558,7 +565,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
 
             # ---------------- ATTACK：执行器在技能键真正按下前一刻用最新帧同平台目标重新校验/覆盖方向 ----------------
             if (step.fight is not None and step.fight.action == "attack" and job_kind is None and pending_nav is None
-                    and now >= next_attack_at and not sampler.busy):
+                    and now >= next_attack_at and attack_rhythm.ready(now) and not sampler.busy):
                 fight = step.fight
                 pid = fight.target_platform_id
                 hint = fight.direction if fight.direction in (DIR_LEFT, DIR_RIGHT) else DIR_RIGHT
@@ -590,7 +597,7 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
 
                 ev = threading.Event()
                 turn_lead = float(composer.jittered_wait(hcfg.attack_turn_lead_sec))
-                pulse = float(composer.jitter.scale(hcfg.attack_pulse_sec, composer.rng))
+                pulse = float(composer.sample_attack_pulse())
                 follow = float(composer.jitter.scale(hcfg.attack_follow_sec, composer.rng))
                 fut = executor.play_attack_async(attack_key=active_binding.key, resolve_direction=resolve_direction,
                                                  turn_lead_sec=turn_lead, pulse_sec=pulse, follow_sec=follow, cancel_event=ev)
@@ -599,7 +606,10 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now,
                                "skill": active_binding.skill, "key": active_binding.key}
                 counters["attack_plans"] += 1
-                next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.attack_interval_sec))
+                if float(hcfg.humanize_strength) > 0.0:
+                    next_attack_at = attack_rhythm.on_attack_started(now)
+                else:
+                    next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.attack_interval_sec))
                 log.info(f"ACTION ATTACK(skill={active_binding.skill},key={active_binding.key}) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
 
             # ---------------- 锚点丢失恢复：静默 -> 低频轻推（原逻辑保留）----------------

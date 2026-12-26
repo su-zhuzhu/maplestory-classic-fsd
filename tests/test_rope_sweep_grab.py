@@ -32,7 +32,8 @@ def make_cfg(**kw) -> NavigatorConfig:
 
 def make_exec(md: MapData, cfg: NavigatorConfig, seed: int = 7):
     planner = TravelPlanner(md, cfg, random.Random(seed))
-    ex = NavigationExecutor(md, cfg, planner=planner, hcfg=HumanlikeConfig(), rng=random.Random(seed))
+    # 本文件的状态机/落点回归用 strength=0 固定旧等待时长，便于按精确时刻断言；新默认有界拟人时序见 test_humanlike_timing。
+    ex = NavigationExecutor(md, cfg, planner=planner, hcfg=HumanlikeConfig(humanize_strength=0.0), rng=random.Random(seed))
     return ex, planner
 
 
@@ -106,8 +107,9 @@ def run_miss(ex: NavigationExecutor, *, start_wx: float, land_wx: float, y_path=
 
 class SweepTimelineTests(unittest.TestCase):
     def test_sweep_holds_up_before_registered_jump_and_direction_releases_in_range(self):
+        cfg = HumanlikeConfig()
         for seed in range(40):
-            comp = MotionComposer(HumanlikeConfig(), random.Random(seed))
+            comp = MotionComposer(cfg, random.Random(seed))
             tl = comp.plan_sweep_grab(0.0, DIR_RIGHT, up_hold_sec=5.0, dir_hold_min_sec=0.10, dir_hold_max_sec=0.18)
             up = tl.spans("up")
             right = tl.spans("right")
@@ -118,16 +120,23 @@ class SweepTimelineTests(unittest.TestCase):
             self.assertEqual(up[0].start, 0.0)
             self.assertEqual(up[0].end, 5.0)
             self.assertGreater(right[0].start, up[0].start, "Up 必须已先按下")
-            self.assertEqual(right[0].start, space[0].start, "方向+Space 同时起跳")
-            self.assertEqual(tl.takeoff_time, space[0].start)
-            self.assertLessEqual(space[0].start, right[0].start + 1e-12)
+            # 新默认有界拟人：Up→方向、方向→Space 依次在10–35ms内随机错开，不再亚毫秒同时下发。
+            self.assertGreaterEqual(right[0].start - up[0].start, 0.010 - 1e-9)
+            self.assertLessEqual(right[0].start - up[0].start, 0.035 + 1e-9)
+            self.assertEqual(tl.takeoff_time, right[0].start)
+            self.assertGreaterEqual(space[0].start - right[0].start, 0.010 - 1e-9)
+            self.assertLessEqual(space[0].start - right[0].start, 0.035 + 1e-9)
             self.assertLess(right[0].end, up[0].end, "方向键到时先松，Up 继续按住")
             self.assertLessEqual(space[0].end, up[0].end)
             self.assertGreaterEqual(right[0].duration, 0.10 - 1e-9)
             self.assertLessEqual(right[0].duration, 0.18 + 1e-9)
-            self.assertLessEqual(space[0].duration, HumanlikeConfig().jump_tap_sec * 1.15 + 1e-9)
-            self.assertEqual(set(tl.keys_down_at(right[0].start + 1e-4)), {"up", "right", "space"})
-            self.assertEqual(set(tl.keys_down_at(right[0].end + 0.01)), {"up"})
+            self.assertGreaterEqual(space[0].duration, cfg.jump_tap_range_sec[0] - 1e-9)
+            self.assertLessEqual(space[0].duration, cfg.jump_tap_range_sec[1] + 1e-9)
+            self.assertEqual(set(tl.keys_down_at(right[0].start + 1e-4)), {"up", "right"})
+            self.assertEqual(set(tl.keys_down_at(space[0].start + 1e-4)), {"up", "right", "space"})
+            self.assertNotIn("right", tl.keys_down_at(right[0].end + 0.01))
+            self.assertIn("up", tl.keys_down_at(right[0].end + 0.01))
+            self.assertEqual(set(tl.keys_down_at(max(right[0].end, space[0].end) + 0.01)), {"up"})
 
     def test_inplace_vertical_plan_uses_up_first_then_jump(self):
         comp = MotionComposer(HumanlikeConfig(), random.Random(3))

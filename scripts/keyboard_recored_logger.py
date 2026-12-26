@@ -25,13 +25,19 @@
         因此各键 KPS 之和 = 全局 KPS。span 为 0（无事件或仅同一时刻）时 KPS 记 "-"。
 
 打印：
-  * echo=True（默认）时每件事一行：`EVENT seq=.. mono_ns=.. key=.. action=down|up auto_repeat=true|false source=.. injected=..`
-  * `print_report()` 打印 `KEYBOARD_REPORT ...` 总计与每个键的 `KEYBOARD_REPORT_KEY ...`：含闭合 Hold 的
-    min/p50/mean/p90/max（毫秒），以及 KPS、down→down / up→down 的 n 与 min/p50/mean/p90/max（毫秒）。
+  * 默认 echo=False：逐键事件只在内存中留作最终统计，不再每条按键写一行日志；仅显式 echo=True 用于诊断时才逐事件输出
+    `EVENT seq=.. mono_ns=.. key=.. action=down|up auto_repeat=true|false source=.. injected=..`。
+  * `print_report()` 只打印最终 `KEYBOARD_REPORT ...` 总计与每个键的 `KEYBOARD_REPORT_KEY ...`：
+      - 闭合 Hold、down→down、up→down 的 n 与 min/p50/mean/p90/max，并补充 sd/cv/p10/p25/p75/p95（毫秒）；
+      - 全局相邻事件的四类转移间隔：rollover_dd（相邻 down→down）、up_down（up→down）、down_up（down→up）、up_up（up→up）；
+      - 每个键的 max_repeat_run（最长一次按住里连续出现多少次系统自动连发 down）；
+      - 除首末事件间 span_s / kps 外，另给记录器启动到最终报告的 observed_span_s / observed_kps（含首尾空闲），
+        以及 raw_kps（未剔除连发的虚高KPS）和 auto_repeat_ratio。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 import statistics
 import threading
@@ -202,6 +208,7 @@ class KeyHoldStats:
     hold_durations_ns: tuple[int, ...] = ()   # 仅已闭合 Hold
     down_down_ns: tuple[int, ...] = ()         # 同键相邻两次有效 down 的间隔（毫秒统计用纳秒原值）
     up_down_ns: tuple[int, ...] = ()           # 同键上一次 up -> 下一次有效 down 的间隔（仅相邻 up→down）
+    max_repeat_run: int = 0                    # 该键最长一次按住中连续自动连发 down 的个数（不含首次有效 down）
 
     @property
     def hold_count(self) -> int:
@@ -227,6 +234,12 @@ class KeyboardReport:
     key_stats: tuple[KeyHoldStats, ...]
     down_down_ns: tuple[int, ...] = ()          # 全局：相邻两次有效 down（跨键）间隔
     up_down_ns: tuple[int, ...] = ()            # 全局：相邻有效事件 up 紧接 down 的间隔
+    rollover_dd_ns: tuple[int, ...] = ()        # 全局相邻有效事件恰为 down→down（未松先按的 rollover）间隔
+    down_up_ns: tuple[int, ...] = ()            # 全局相邻有效事件恰为 down→up 的间隔
+    up_up_ns: tuple[int, ...] = ()              # 全局相邻有效事件恰为 up→up 的间隔
+    started_mono_ns: int | None = None          # 记录器启动时的单调时钟（仅默认真实时钟可得）
+    observed_span_ns: int | None = None         # report() 时刻 - started_mono_ns，含会话首尾空闲
+    max_repeat_run: int = 0                     # 全部键里最长的一次连续自动连发 down 数
 
     @property
     def keys(self) -> dict[str, KeyHoldStats]:
@@ -243,6 +256,30 @@ class KeyboardReport:
             return None
         return self.effective_presses / self.span_s
 
+    @property
+    def raw_kps(self) -> float | None:
+        """未剔除 auto_repeat 的原始 down 速率；只用于量化连发会把 KPS 虚增多少，不能当有效按键频率。"""
+        if self.span_ns <= 0:
+            return None
+        return self.down_events / self.span_s
+
+    @property
+    def auto_repeat_ratio(self) -> float | None:
+        if self.down_events <= 0:
+            return None
+        return self.auto_repeat_down / self.down_events
+
+    @property
+    def observed_kps(self) -> float | None:
+        """有效按下次数 / 记录器启动到报告的 observed_span_ns；含开始前等待与末次操作后的空闲。"""
+        if self.observed_span_ns is None or self.observed_span_ns <= 0:
+            return None
+        return self.effective_presses / (self.observed_span_ns / 1e9)
+
+    @property
+    def observed_span_s(self) -> float | None:
+        return None if self.observed_span_ns is None else self.observed_span_ns / 1e9
+
     def per_key_kps(self, stats: KeyHoldStats) -> float | None:
         """逐键 KPS 同用全局跨度，保证各键 KPS 之和 = 全局 KPS。"""
         if self.span_ns <= 0:
@@ -253,15 +290,29 @@ class KeyboardReport:
         first = "-" if self.first_mono_ns is None else str(self.first_mono_ns)
         last = "-" if self.last_mono_ns is None else str(self.last_mono_ns)
         kps = _rate_txt(self.kps)
-        return (f"KEYBOARD_REPORT source={self.source} events={self.event_count} down_events={self.down_events} "
+        started = "-" if self.started_mono_ns is None else str(self.started_mono_ns)
+        observed_s = "-" if self.observed_span_ns is None else f"{self.observed_span_ns / 1e9:.6f}"
+        observed_ns = "-" if self.observed_span_ns is None else str(self.observed_span_ns)
+        line = (f"KEYBOARD_REPORT source={self.source} events={self.event_count} down_events={self.down_events} "
                 f"up_events={self.up_events} auto_repeat_down={self.auto_repeat_down} effective_presses={self.effective_presses} "
                 f"closed_holds={self.closed_holds} unclosed_down_discarded={self.unclosed_down_discarded} "
                 f"orphan_ups={self.orphan_ups} ignored_injected={self.ignored_injected} "
                 f"first_mono_ns={first} last_mono_ns={last} span_ns={self.span_ns} span_s={self.span_ns / 1e9:.6f} kps={kps} "
                 + _interval_fields("down_down", self.down_down_ns) + " " + _interval_fields("up_down", self.up_down_ns))
+        # 以下为增补字段，统一追加在旧字段之后，保持原有前缀/字段名兼容。
+        line += (f" started_mono_ns={started} observed_span_ns={observed_ns} observed_span_s={observed_s} "
+                 f"observed_kps={_rate_txt(self.observed_kps)} raw_kps={_rate_txt(self.raw_kps)} "
+                 f"auto_repeat_ratio={_rate_txt(self.auto_repeat_ratio)} max_repeat_run={self.max_repeat_run}")
+        # 分布形状补充（sd/cv/更细分位）追加在原有 min/p50/mean/p90/max 之后，旧字段保持连续。
+        line += " " + _dispersion_fields("down_down", self.down_down_ns)
+        line += " " + _dispersion_fields("up_down", self.up_down_ns)
+        line += " " + _interval_fields("rollover_dd", self.rollover_dd_ns)
+        line += " " + _interval_fields("down_up", self.down_up_ns)
+        line += " " + _interval_fields("up_up", self.up_up_ns)
+        return line
 
     def key_line(self, stats: KeyHoldStats) -> str:
-        lead = (f"KEYBOARD_REPORT_KEY source={self.source} key={stats.key} down_events={stats.down_events} "
+        lead = (f"KEYBOARD_REPORT_KEY source={self.source} key={_key_field(stats.key)} down_events={stats.down_events} "
                 f"auto_repeat_down={stats.auto_repeat_down} effective_presses={stats.effective_presses} "
                 f"up_events={stats.up_events} closed_holds={stats.closed_holds} "
                 f"unclosed_down_discarded={stats.unclosed_down_discarded} orphan_ups={stats.orphan_ups}")
@@ -269,6 +320,10 @@ class KeyboardReport:
         lead += f" kps={_rate_txt(self.per_key_kps(stats))}"
         lead += " " + _interval_fields("down_down", stats.down_down_ns)
         lead += " " + _interval_fields("up_down", stats.up_down_ns)
+        lead += f" max_repeat_run={stats.max_repeat_run}"
+        lead += " " + _dispersion_fields("hold", stats.hold_durations_ns)
+        lead += " " + _dispersion_fields("down_down", stats.down_down_ns)
+        lead += " " + _dispersion_fields("up_down", stats.up_down_ns)
         return lead
 
     def lines(self) -> list[str]:
@@ -282,6 +337,14 @@ class KeyboardReport:
 
 def _rate_txt(value: float | None) -> str:
     return "-" if value is None else f"{value:.3f}"
+
+
+def _key_field(key: str) -> str:
+    """普通小写字母/数字/下划线直接输出；标点等键名用 JSON 引号转义，避免 '=' 打印成含混的 key==。"""
+    text = str(key)
+    if text and all(ch.isalnum() or ch == "_" for ch in text) and text.isprintable():
+        return text
+    return json.dumps(text, ensure_ascii=False)
 
 
 def _median(values: list[float]) -> float:
@@ -299,27 +362,59 @@ def _percentile(values: list[float], q: float) -> float:
 
 
 def _interval_fields(prefix: str, durations_ns: tuple[int, ...]) -> str:
-    """统一输出 n + min/p50/mean/p90/max（毫秒，纳秒整数求差值后再换算）。"""
+    """兼容的旧统计段：n + min/p50/mean/p90/max（毫秒，纳秒整数求差值后再换算）。"""
     if not durations_ns:
         return (f"{prefix}_n=0 {prefix}_ms_min=- {prefix}_ms_p50=- {prefix}_ms_mean=- "
                 f"{prefix}_ms_p90=- {prefix}_ms_max=-")
     ms = [d / 1e6 for d in durations_ns]
+    mean = float(statistics.fmean(ms))
     return (f"{prefix}_n={len(ms)} {prefix}_ms_min={min(ms):.3f} {prefix}_ms_p50={_median(ms):.3f} "
-            f"{prefix}_ms_mean={statistics.fmean(ms):.3f} {prefix}_ms_p90={_percentile(ms, 0.90):.3f} "
+            f"{prefix}_ms_mean={mean:.3f} {prefix}_ms_p90={_percentile(ms, 0.90):.3f} "
             f"{prefix}_ms_max={max(ms):.3f}")
+
+
+def _dispersion_fields(prefix: str, durations_ns: tuple[int, ...]) -> str:
+    """分布形状补充：总体标准差 sd、变异系数 cv、p10/p25/p75/p95（毫秒）。"""
+    if not durations_ns:
+        return (f"{prefix}_ms_sd=- {prefix}_cv=- {prefix}_ms_p10=- {prefix}_ms_p25=- "
+                f"{prefix}_ms_p75=- {prefix}_ms_p95=-")
+    ms = [d / 1e6 for d in durations_ns]
+    mean = float(statistics.fmean(ms))
+    sd = float(statistics.pstdev(ms)) if len(ms) > 1 else 0.0
+    cv = sd / mean if mean > 0.0 else None
+    return (f"{prefix}_ms_sd={sd:.3f} {prefix}_cv={_rate_txt(cv)} {prefix}_ms_p10={_percentile(ms, 0.10):.3f} "
+            f"{prefix}_ms_p25={_percentile(ms, 0.25):.3f} {prefix}_ms_p75={_percentile(ms, 0.75):.3f} "
+            f"{prefix}_ms_p95={_percentile(ms, 0.95):.3f}")
 
 
 def _down_down_gaps(downs: list[KeyEvent]) -> tuple[int, ...]:
     return tuple(int(b.mono_ns - a.mono_ns) for a, b in zip(downs, downs[1:]))
 
 
-def _up_down_gaps(events: list[KeyEvent]) -> tuple[int, ...]:
-    """相邻有效事件恰为 up→down 的间隔；down→down / up→up 过渡不产生样本。"""
+def _adjacent_gaps(events: list[KeyEvent], first_action: str, second_action: str) -> tuple[int, ...]:
+    """相邻两个有效事件的动作类型恰为 first→second 的间隔；其他过渡不产生样本。"""
     return tuple(int(b.mono_ns - a.mono_ns) for a, b in zip(events, events[1:])
-                 if a.action == ACTION_UP and b.action == ACTION_DOWN)
+                 if a.action == first_action and b.action == second_action)
 
 
-def _build_report(source: str, events: tuple[KeyEvent, ...], ignored_injected: int) -> KeyboardReport:
+def _up_down_gaps(events: list[KeyEvent]) -> tuple[int, ...]:
+    return _adjacent_gaps(events, ACTION_UP, ACTION_DOWN)
+
+
+def _max_repeat_run(events: list[KeyEvent]) -> int:
+    """单个键一次按住里连续 auto_repeat down 的最多个数；首次有效 down 或 up 都清零。"""
+    run = best = 0
+    for e in events:
+        if e.action == ACTION_DOWN and e.auto_repeat:
+            run += 1
+            best = max(best, run)
+        else:
+            run = 0
+    return best
+
+
+def _build_report(source: str, events: tuple[KeyEvent, ...], ignored_injected: int, *,
+                  started_mono_ns: int | None = None, observed_span_ns: int | None = None) -> KeyboardReport:
     open_down: dict[str, KeyEvent] = {}
     holds: list[HoldRecord] = []
     for e in events:
@@ -338,7 +433,10 @@ def _build_report(source: str, events: tuple[KeyEvent, ...], ignored_injected: i
     # 按键间隔 / KPS 口径：只排除 auto_repeat down（假按键）；未闭合 down 是真实按下仍计入频次与间隔。
     effective_events = [e for e in events if not (e.action == ACTION_DOWN and e.auto_repeat)]
     global_down_down = _down_down_gaps([e for e in effective_events if e.action == ACTION_DOWN])
-    global_up_down = _up_down_gaps(effective_events)
+    global_up_down = _adjacent_gaps(effective_events, ACTION_UP, ACTION_DOWN)
+    global_rollover_dd = _adjacent_gaps(effective_events, ACTION_DOWN, ACTION_DOWN)
+    global_down_up = _adjacent_gaps(effective_events, ACTION_DOWN, ACTION_UP)
+    global_up_up = _adjacent_gaps(effective_events, ACTION_UP, ACTION_UP)
 
     by_key: dict[str, list[KeyEvent]] = {}
     for e in events:
@@ -358,6 +456,7 @@ def _build_report(source: str, events: tuple[KeyEvent, ...], ignored_injected: i
             up_events=ups, closed_holds=len(key_holds), unclosed_down_discarded=1 if key in open_down else 0,
             orphan_ups=ups - len(key_holds), hold_durations_ns=tuple(h.duration_ns for h in key_holds),
             down_down_ns=key_down_down, up_down_ns=key_up_down,
+            max_repeat_run=_max_repeat_run(evs),
         ))
 
     down_total = sum(s.down_events for s in per_key)
@@ -375,6 +474,9 @@ def _build_report(source: str, events: tuple[KeyEvent, ...], ignored_injected: i
         unclosed_down_discarded=unclosed_total, orphan_ups=orphan_up_total, ignored_injected=int(ignored_injected),
         first_mono_ns=first_ns, last_mono_ns=last_ns, span_ns=max(0, span_ns), holds=tuple(holds), key_stats=tuple(per_key),
         down_down_ns=global_down_down, up_down_ns=global_up_down,
+        rollover_dd_ns=global_rollover_dd, down_up_ns=global_down_up, up_up_ns=global_up_up,
+        started_mono_ns=started_mono_ns, observed_span_ns=observed_span_ns,
+        max_repeat_run=max((s.max_repeat_run for s in per_key), default=0),
     )
 
 
@@ -384,15 +486,18 @@ def _build_report(source: str, events: tuple[KeyEvent, ...], ignored_injected: i
 class KeyboardRecoredLogger:
     """键盘事件与 Hold 统计记录器。每个来源（main 自动 / debug 人工）各建一个实例。"""
 
-    def __init__(self, source: str = SOURCE_AUTO, *, echo: bool = True,
+    def __init__(self, source: str = SOURCE_AUTO, *, echo: bool = False,
                  clock_ns: Callable[[], int] | None = None,
                  sink: Callable[[str], Any] | None = None) -> None:
         src = str(source).strip().lower()
         if src not in _SOURCES:
             raise ValueError(f"source 必须是 {_SOURCES} 之一，实际 {source!r}")
         self.source = src
+        # 默认不逐键打印：事件只留内存供最终报告统计；echo=True 仅用于诊断/测试。
         self.echo = bool(echo)
+        real_clock = clock_ns is None or clock_ns is time.perf_counter_ns
         self._clock_ns = clock_ns if clock_ns is not None else time.perf_counter_ns
+        self._started_mono_ns = time.perf_counter_ns() if real_clock else None
         self._sink = sink if sink is not None else (lambda line: _LOG.info(line))
         self._lock = threading.RLock()
         self._events: list[KeyEvent] = []
@@ -405,7 +510,7 @@ class KeyboardRecoredLogger:
         """记录一件事。action="down"/"up"；auto_repeat 由本记录器按该键是否已按住自动判定。"""
         if action not in (ACTION_DOWN, ACTION_UP):
             raise ValueError(f"action 必须是 '{ACTION_DOWN}' 或 '{ACTION_UP}'，实际 {action!r}")
-        stamp = int(self._clock_ns() if mono_ns is None else mono_ns)   # 先取单调高精度时钟，再做归一化/统计/打印
+        stamp = int(self._clock_ns() if mono_ns is None else mono_ns)   # 先取单调高精度时钟，再做归一化/统计
         name = normalize_key(key)
         with self._lock:
             self._seq += 1
@@ -452,10 +557,13 @@ class KeyboardRecoredLogger:
         with self._lock:
             events = tuple(self._events)
             ignored = self._ignored_injected
-        return _build_report(self.source, events, ignored)
+        now_ns = time.perf_counter_ns() if self._started_mono_ns is not None else None
+        observed_ns = None if now_ns is None else max(0, int(now_ns - self._started_mono_ns))
+        return _build_report(self.source, events, ignored, started_mono_ns=self._started_mono_ns,
+                             observed_span_ns=observed_ns)
 
     def print_report(self) -> KeyboardReport:
-        """打印（echo 的同一 sink）总计与逐键 Hold 统计；未闭合 down 已丢弃，仅计入 unclosed_down_discarded。"""
+        """只打印最终报告（总计 + 逐键统计）；未闭合 down 丢弃、只计入 unclosed_down_discarded。"""
         rep = self.report()
         for line in rep.lines():
             self._emit(line)

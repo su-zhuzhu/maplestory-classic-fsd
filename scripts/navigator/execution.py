@@ -56,7 +56,7 @@ class NavigationExecutor:
         self._rope_calib_bias: dict[str, float] = {}
         # 扫掠站位/时长档的运行内成功率学习 + 脉冲位移增益估计（暂停/重同步保留，新进程重置；不写地图）
         self._rope_launch = RopeLaunchLearner(self.rng)
-        self._rope_pulse = RopePulsePlanner(rng=self.rng)
+        self._rope_pulse = RopePulsePlanner(rng=self.rng, humanize_strength=float(self.hcfg.humanize_strength))
         self.reset()
 
     # ================================================================== 生命周期
@@ -254,11 +254,13 @@ class NavigationExecutor:
         return tl
 
     def _tap_len(self) -> float:
-        return max(0.02, float(self.composer.jitter.scale(self.hcfg.jump_tap_sec, self.rng)))
+        return max(0.02, float(self.composer.sample_jump_tap()))
 
     def _jump_timeline(self, direction: str) -> KeyTimeline:
         tl = self._dir_timeline(direction, "run_jump_direction_hold")
-        tl.add(self.hcfg.key_jump, 0.0, self._tap_len(), "jump_tap")
+        gap = float(self.composer.sample_chord_stagger())       # 新默认：方向先下，space 错开10–35ms；旧模式=0
+        tap = self._tap_len()
+        tl.add(self.hcfg.key_jump, gap, gap + tap, "jump_tap")
         return tl
 
     # 抓取时间线统一由 MotionComposer 生成：扫掠 plan_sweep_grab / 原地 plan_jump_climb（都是 Up 先于 jump）。
@@ -271,8 +273,14 @@ class NavigationExecutor:
     def _drop_timeline(self) -> KeyTimeline:
         cfg = self.cfg
         total = max(float(cfg.drop_pre_sec) + 0.10, float(self.composer.jittered_wait(cfg.drop_total_sec)))
-        pre = min(float(self.composer.jittered_wait(cfg.drop_pre_sec)), total * 0.4)
-        tap = max(0.03, float(self.composer.jittered_wait(self.hcfg.jump_tap_sec)))
+        if float(self.hcfg.humanize_strength) > 0.0:
+            # down 先按住，space 在其后随机10–35ms 点按；space 整段仍落在 down 按住区间内。
+            pre = float(self.composer.sample_chord_stagger())
+            tap = float(self.composer.sample_jump_tap())
+        else:
+            pre = min(float(self.composer.jittered_wait(cfg.drop_pre_sec)), total * 0.4)
+            tap = max(0.03, float(self.composer.jittered_wait(self.hcfg.jump_tap_sec)))
+        pre = min(pre, max(0.0, total - tap))
         tl = KeyTimeline()
         tl.add("down", 0.0, total, "hold_down_for_drop")
         tl.add(self.hcfg.key_jump, pre, min(total, pre + tap), "jump_tap_while_down")
@@ -624,7 +632,7 @@ class NavigationExecutor:
                 self._macro_final_target_id = saved_final
                 self._jump_retry_index = saved_retry
                 self.phase = "RETRY_WAIT"
-                self._jump_retry_not_before = float(now) + float(self.cfg.jump_retry_pause_sec)
+                self._jump_retry_not_before = float(now) + self.composer.sample_pause("retry_pause", float(self.cfg.jump_retry_pause_sec))
                 return None, True
             if max_retries > 0:
                 self._emit(
@@ -1888,7 +1896,7 @@ class NavigationExecutor:
                 self._stage_phase = None
                 self._align_hold = None
                 self.phase = "ALIGN_PAUSE"
-                self._align_pause_until = float(now) + float(cfg.rope_release_pause_sec)
+                self._align_pause_until = float(now) + self.composer.sample_pause("release_pause", float(cfg.rope_release_pause_sec))
                 error_mm = float(self._align_target_x) - wx
                 self._emit(
                     f"ROPE_STAGE_ALIGNED rope={rope.id} gap={error_mm:+.2f}mm actual_gap={gap:.2f}mm tol=±{tol:.2f}mm "
@@ -1896,7 +1904,7 @@ class NavigationExecutor:
                     f"-> 已停到可达候选格，短停后扫掠"
                 )
                 return None, False
-            gap_sec = max(0.0, float(cfg.rope_align_pulse_gap_sec))
+            gap_sec = max(0.0, self.composer.sample_pause("align_gap", float(cfg.rope_align_pulse_gap_sec)))
             if gap_sec > _EPS:
                 self._stage_phase = "GAP"
                 self._stage_next_pulse_at = float(now) + gap_sec
@@ -1980,7 +1988,7 @@ class NavigationExecutor:
             lo = max(0.0, float(cfg.rope_sweep_offset_min_mm) - tol_mm)
             hi = float(cfg.rope_sweep_offset_max_mm) + tol_mm
             if side != 0 and lo - _EPS <= signed_dist <= hi + _EPS:
-                self._align_pause_until = now + float(cfg.rope_release_pause_sec)
+                self._align_pause_until = now + self.composer.sample_pause("release_pause", float(cfg.rope_release_pause_sec))
                 self.phase = "ALIGN_PAUSE"
                 self._emit(
                     f"ROPE_STAGE_ALIGNED rope={rope.id} gap_to_target={error_mm:+.2f}mm stand={side_name} dist={signed_dist:.2f}mm "
@@ -2000,7 +2008,7 @@ class NavigationExecutor:
         # C2. 中心对准（CLIMB_DOWN / 窄边原地微调）：首选带命中即接受；停稳落在首选带外但在最终带内，有界反向补按。
         final_tol = float(cfg.rope_inplace_accept_tol_mm) if mode == "INPLACE" else float(cfg.rope_align_accept_tol_mm)
         if abs(error_mm) <= tol_mm + _EPS:
-            self._align_pause_until = now + float(cfg.rope_release_pause_sec)
+            self._align_pause_until = now + self.composer.sample_pause("release_pause", float(cfg.rope_release_pause_sec))
             self.phase = "ALIGN_PAUSE"
             self._emit(f"ROPE_ALIGNED rope={rope.id} gap={error_mm:+.2f}mm<=±{tol_mm:.2f}mm -> 地图对准，短停消惯性")
             return None, False
@@ -2015,7 +2023,7 @@ class NavigationExecutor:
                     f"try={self._align_corrections}/{max_corr} -> 停稳差一格，反向轻推补一次"
                 )
             else:
-                self._align_pause_until = now + float(cfg.rope_release_pause_sec)
+                self._align_pause_until = now + self.composer.sample_pause("release_pause", float(cfg.rope_release_pause_sec))
                 self.phase = "ALIGN_PAUSE"
                 self._emit(
                     f"ROPE_ALIGNED rope={rope.id} gap={error_mm:+.2f}mm within±{final_tol:.2f}mm "
