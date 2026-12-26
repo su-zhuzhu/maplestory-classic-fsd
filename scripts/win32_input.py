@@ -4,12 +4,14 @@
 仅保留底层输入原语；不包含旧版 ActionIntent、固定动作状态机或任何自动决策。
 F12 急停轮询与调度策略统一由 scripts/keyboard_executor.py 负责。
 真正何时按/松仍由 scripts/keyboard_executor.py 按 MotionComposer 的 KeyTimeline 调度。
+Win32KeyboardBackend 可选 on_send(key, down) 发键出口观测回调：仅 SendInput 确认成功返回后调用，供 keyboard_recored_logger 自动打点。
 """
 
 from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from typing import Callable
 
 
 _NAMED_VKS = {
@@ -72,11 +74,12 @@ class Win32KeyboardBackend:
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_SCANCODE = 0x0008
 
-    def __init__(self) -> None:
+    def __init__(self, on_send: Callable[[str, bool], None] | None = None) -> None:
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
         self._scan_cache: dict[str, tuple[int, bool]] = {}
+        self._on_send = on_send                    # 可选发键出口观测回调(key, down)；仅 SendInput 确认成功后才调用
 
     def _scan(self, key: str) -> tuple[int, bool]:
         if key not in self._scan_cache:
@@ -95,6 +98,12 @@ class Win32KeyboardBackend:
         sent = int(self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
         if sent != 1:
             raise OSError(f"SendInput 发送 {key} {'按下' if down else '松开'} 失败，WinError={ctypes.get_last_error()}")
+        on_send = self._on_send
+        if on_send is not None:
+            try:
+                on_send(key, bool(down))           # 真实发键出口打点：记录的是后端确认已送入系统的 down/up
+            except Exception:
+                pass                               # 观测回调异常绝不能反向打断发键或松键
 
     def close(self) -> None:
         pass

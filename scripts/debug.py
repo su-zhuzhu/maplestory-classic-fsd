@@ -14,7 +14,10 @@
     路线同/异平台地面步行青色沿坡面曲线，JUMP_UP 橙色示意弧、DROP_DOWN 紫红映射线、CLIMB_UP/DOWN 绿色沿绳竖线；
     异平台来自与执行层同一 TravelPlanner.plan（含失败封锁），仅 debug 示意，不参与决策/执行/学习。
   * 终端在决策变化时打印 intent/target_platform_id/direction/score；不再有注意力框、旧三状态、旧学习器/命中归因；
-  * debug 只做只读预览，不监听键盘、不录制地图、不提权、不启动实时地图子进程；录制地图请使用 record_map.py。
+  * debug 只做只读预览、不发送任何按键、不录制地图、不启动实时地图子进程；人工键盘通过 keyboard_recored_logger 的
+    pynput 只读事件回调记录（不拦截/不注入，长按自动连发标 auto_repeat 不计新按键），退出时打印 KEYBOARD_REPORT；录制地图请使用 record_map.py。
+  * 默认像 main.py / record_map.py 一样：普通权限启动时先请求 UAC 提权并在新管理员窗口运行，保证只读键盘钩子与提权游戏同权限；
+    --no-elevate 仅诊断用（可能只记录到普通权限终端按键、收不到提权游戏的人工按键）；--pause-on-exit 供提权子进程退出时保留窗口。
   * --snapshot 定期存合成 PNG 到 tmp/。游戏不在前台自动隐藏暂停；Ctrl+C 结束。
 """
 from __future__ import annotations
@@ -36,6 +39,7 @@ for _p in (ROOT_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(_p))
 
 import config as cfg  # noqa: E402
+from elevation import relaunch_elevated  # noqa: E402
 from screen_capture import ScreenCapturer  # noqa: E402
 from transparent_overlay import TransparentOverlay  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor as PlayerPixelAnchor  # noqa: E402
@@ -55,6 +59,7 @@ from navigator import (  # noqa: E402
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
 from logger import enable_console_ansi, get_logger  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
+import keyboard_recored_logger as kbrec  # noqa: E402
 
 SNAPSHOT_DIR = ROOT_DIR / "tmp"
 SNAPSHOT_INTERVAL_SEC = 5.0
@@ -87,9 +92,20 @@ def _format_decision(nav_step, nav: Navigator) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="debug.py 只读审核预览（不录制地图/不监听键盘/不发键）")
+    parser = argparse.ArgumentParser(description="debug.py 只读审核预览（默认自动请求UAC提权；不录制地图/不发键；只读回调记录人工按键）")
     parser.add_argument("--snapshot", action="store_true", help=f"每 {SNAPSHOT_INTERVAL_SEC:g} 秒保存带框合成 PNG 到 {SNAPSHOT_DIR}")
+    parser.add_argument("--no-elevate", action="store_true", help="诊断用：不提权（可能只记录到普通权限终端按键，收不到提权游戏的人工按键）")
+    # relaunch_elevated 会给管理员子进程追加 --pause-on-exit，让结束/报错信息留在新窗口；必须显式接收。
+    parser.add_argument("--pause-on-exit", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
+
+
+def _pause_on_exit() -> None:
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            input("\n" + log.format("INFO", "按回车键退出..."))
+    except (EOFError, KeyboardInterrupt):
+        pass
 
 
 def _run_debug(args: argparse.Namespace) -> int:
@@ -164,6 +180,9 @@ def _run_debug(args: argparse.Namespace) -> int:
     nav_step = None
     last_nav_log = None
     window_t = time.perf_counter()
+    # 人工侧键盘记录：pynput 只读事件回调（on_press/on_release）-> KeyboardRecoredLogger；不拦截/不注入/不回放。
+    manual_key_recorder = kbrec.KeyboardRecoredLogger(source=kbrec.SOURCE_MANUAL)
+    manual_key_listener = kbrec.ManualKeyboardListener(manual_key_recorder)
     try:
         capturer = ScreenCapturer()
         game_hwnd = ke.find_visible_windows_exact_title(game_title)
@@ -175,6 +194,12 @@ def _run_debug(args: argparse.Namespace) -> int:
         overlay = TransparentOverlay(region["left"], region["top"], region["width"], region["height"])
         if not overlay.capture_excluded:
             log.warning("系统拒绝了叠加层抓屏排除设置，若出现框套框请告诉我。")
+        if manual_key_listener.start():
+            log.info("人工键盘记录已启动：只读事件回调，不拦截/不注入；长按自动连发标 auto_repeat 不计新按键，退出时打印 KEYBOARD_REPORT。")
+            if not ke.is_process_elevated():
+                log.info("提示：当前终端非管理员；若游戏以管理员运行且记录不到人工按键，请用管理员终端启动 debug.py。")
+        else:
+            log.warning(f"人工键盘监听启动失败：{manual_key_listener.error} -> 预览继续，但本次不记录人工按键。")
         log.info("只读预览已启动：透明置顶点击穿透；切出游戏自动隐藏暂停，Ctrl+C结束。")
         while True:
             if not ke.game_is_foreground(game_title, game_hwnd[0]):
@@ -345,7 +370,7 @@ def _run_debug(args: argparse.Namespace) -> int:
                     counts[det.cls_name] = counts.get(det.cls_name, 0) + 1
                 route_txt = route_label or "ROUTE -"
                 log.info(f"{frames / max(1e-6, now - window_t):4.1f} FPS | monster {counts['monster']} 个 | "
-                         f"{_format_decision(nav_step, navigator) if nav_step is not None else 'DECISION -'} | {route_txt} | bars={len(bars)} | preview only, no record, no keys sent")
+                         f"{_format_decision(nav_step, navigator) if nav_step is not None else 'DECISION -'} | {route_txt} | bars={len(bars)} | preview only, no map record, no keys sent")
                 frames = 0
                 window_t = now
     except KeyboardInterrupt:
@@ -361,13 +386,34 @@ def _run_debug(args: argparse.Namespace) -> int:
                 capturer.close()
             except Exception:
                 pass
+        try:
+            manual_key_listener.stop()
+        except Exception:
+            pass
+        try:
+            manual_key_recorder.print_report()      # 退出/Ctrl+C/异常都汇总；未闭合 down 只计数并丢弃，不进 Hold 统计
+        except Exception as exc:
+            log.warning(f"人工键盘记录汇总输出失败：{type(exc).__name__}: {exc}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     enable_console_ansi()
-    return _run_debug(args)
+    if not args.no_elevate and not ke.is_process_elevated():
+        log.info("当前非管理员：debug.py 只读预览/人工键盘钩子需与提权游戏同权限，即将请求 UAC 提权（只读监听，不发送任何按键）。")
+        ok, err = relaunch_elevated(__file__, list(sys.argv[1:] if argv is None else argv))
+        if not ok:
+            log.error(f"提权启动失败：{err}")
+            if args.pause_on_exit:
+                _pause_on_exit()
+            return 2
+        log.info("已请求管理员权限并在新管理员窗口启动；请到新管理员窗口查看只读预览与 KEYBOARD_REPORT，并切到游戏窗口。本窗口可关闭。")
+        return 0
+    rc = _run_debug(args)
+    if args.pause_on_exit:
+        _pause_on_exit()
+    return rc
 
 
 if __name__ == "__main__":

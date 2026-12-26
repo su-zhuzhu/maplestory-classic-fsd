@@ -39,6 +39,7 @@ from screen_capture import ScreenCapturer  # noqa: E402
 from transparent_overlay import TransparentOverlay  # noqa: E402
 from debug_overlay import LiveOverlayPresenter  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
+import keyboard_recored_logger as kbrec  # noqa: E402
 from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from hp_bar_sampling import HpBarSampler, SampleBar, SampleBox, SamplingConfig  # noqa: E402
 from skill_bindings import active_skill_binding, format_binding, format_bindings, load_skill_bindings, skill_paths  # noqa: E402
@@ -296,6 +297,9 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 pass
         log.warn(f"debug overlay {stage} 失败：{type(exc).__name__}: {exc} -> 仅禁用叠加层，自动流程继续。")
 
+    # 自动侧键盘事件记录：只在真实发键出口 Win32KeyboardBackend.send 成功后打点；退出时打印总计与 Hold 分布。
+    auto_key_recorder = kbrec.KeyboardRecoredLogger(source=kbrec.SOURCE_AUTO)
+
     try:
         capturer = ScreenCapturer()
         game_title = str(cfg.WINDOW_TITLE_KEYWORD)
@@ -317,7 +321,8 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 debug_overlay = None
                 _disable_overlay("初始化", exc)
         try:
-            executor = ke.KeyboardTimelineExecutor(on_event=on_key_event, target_hwnd=game_hwnd)
+            backend = ke.Win32KeyboardBackend(on_send=auto_key_recorder.record_auto_send)
+            executor = ke.KeyboardTimelineExecutor(backend=backend, on_event=on_key_event, target_hwnd=game_hwnd)
         except Exception as exc:
             log.info(f"键盘执行器初始化失败：{exc}")
             rc = 1
@@ -695,6 +700,10 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         log.info(f"残留按键={held_txt}；释放失败详情={list(rel_txt)}；退出码={rc}")
         if held_txt not in ("n/a", ()):
             log.warn("仍有按键未被后端确认松开；请勿继续自动流程，先人工确认游戏/桌面的按键状态。")
+        try:
+            auto_key_recorder.print_report()       # executor 已关闭并尽力松键后再汇总；孤立未闭合 down 只计数、不进 Hold 统计
+        except Exception as exc:
+            log.warn(f"键盘记录汇总输出失败：{type(exc).__name__}: {exc}")
     return rc
 
 

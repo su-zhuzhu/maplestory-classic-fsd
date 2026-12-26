@@ -259,15 +259,59 @@ class LauncherAndEntrypointTests(unittest.TestCase):
 
     def test_debug_has_no_map_recording_or_live_preview_hooks(self):
         import debug
-        self.assertEqual(vars(debug.parse_args([])), {"snapshot": False})
+        self.assertEqual(vars(debug.parse_args([])), {"snapshot": False, "no_elevate": False, "pause_on_exit": False})
+        self.assertTrue(debug.parse_args(["--no-elevate"]).no_elevate)
         src = (SCRIPTS / "debug.py").read_text(encoding="utf-8")
         for token in ("MapRecordingWriter", "KeyState", "record_enabled", "LiveMapPreviewHandle", "launch_live_map_preview",
-                      "relaunch_elevated", "recordings", "live_map_preview"):
+                      "recordings", "live_map_preview"):
             self.assertNotIn(token, src, f"debug.py 不应再含录制/地图预览挂接：{token}")
+        self.assertIn("relaunch_elevated", src)                  # 人工键盘只读钩子需与提权游戏同权限：debug.py 自动请求 UAC
+        self.assertIn("keyboard_recored_logger", src)
         with contextlib.redirect_stderr(io.StringIO()):
-            for old_flag in ("--no-record", "--no-live-map", "--no-elevate"):
+            for old_flag in ("--no-record", "--no-live-map"):
                 with self.assertRaises(SystemExit):
                     debug.parse_args([old_flag])
+
+    def test_debug_main_auto_requests_uac_with_args_and_skips_preview_in_parent(self):
+        import debug
+        with mock.patch.object(sys, "argv", ["debug.py", "--snapshot"]), \
+             mock.patch.object(debug.ke, "is_process_elevated", return_value=False), \
+             mock.patch.object(debug, "relaunch_elevated", return_value=(True, "")) as relaunch, \
+             mock.patch.object(debug, "_run_debug") as run_debug, \
+             contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = debug.main()
+        self.assertEqual(rc, 0)
+        relaunch.assert_called_once_with(debug.__file__, ["--snapshot"])
+        run_debug.assert_not_called()
+        self.assertIn("请求 UAC 提权", buf.getvalue())
+        self.assertIn("已请求管理员权限并在新管理员窗口启动", buf.getvalue())
+
+    def test_debug_main_uac_cancel_returns_2_without_running_preview(self):
+        import debug
+        with mock.patch.object(sys, "argv", ["debug.py"]), \
+             mock.patch.object(debug.ke, "is_process_elevated", return_value=False), \
+             mock.patch.object(debug, "relaunch_elevated", return_value=(False, "ShellExecuteW(run) 返回 5")), \
+             mock.patch.object(debug, "_run_debug") as run_debug, \
+             contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = debug.main()
+        self.assertEqual(rc, 2)
+        run_debug.assert_not_called()
+        self.assertIn("提权启动失败", buf.getvalue())
+
+    def test_debug_main_elevated_or_no_elevate_runs_preview_directly(self):
+        import debug
+        for elevated, cli in ((True, ["debug.py", "--snapshot"]), (False, ["debug.py", "--no-elevate", "--snapshot"])):
+            with self.subTest(elevated=elevated, cli=cli), \
+                 mock.patch.object(sys, "argv", cli), \
+                 mock.patch.object(debug.ke, "is_process_elevated", return_value=elevated), \
+                 mock.patch.object(debug, "relaunch_elevated") as relaunch, \
+                 mock.patch.object(debug, "_run_debug", return_value=7) as run_debug, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = debug.main()
+            self.assertEqual(rc, 7)
+            relaunch.assert_not_called()
+            run_debug.assert_called_once()
+            self.assertTrue(run_debug.call_args.args[0].snapshot)
 
 
 class RecordMapHookTests(unittest.TestCase):
