@@ -36,6 +36,7 @@ import config as cfg  # noqa: E402
 from elevation import relaunch_elevated  # noqa: E402
 from run_logging import RunLogSession  # noqa: E402
 from frame_perf import FrameProfiler, NULL_PROFILER  # noqa: E402
+from anchor_recovery import AnchorRecoveryConfig, AnchorRecoveryPlanner  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor as PlayerPixelAnchor  # noqa: E402
 from screen_capture import ScreenCapturer  # noqa: E402
 from transparent_overlay import TransparentOverlay  # noqa: E402
@@ -46,7 +47,7 @@ from hit_rate_grid import HitRateConfig, HitRateGrid  # noqa: E402
 from hp_bar_sampling import HpBarSampler, SampleBar, SampleBox, SamplingConfig  # noqa: E402
 from skill_bindings import active_skill_binding, format_binding, format_bindings, load_skill_bindings, skill_paths  # noqa: E402
 from hit_feedback import detect_hp_bars  # noqa: E402
-from humanlike_control import HumanlikeConfig, KeyTimeline, MotionComposer, DIR_LEFT, DIR_RIGHT  # noqa: E402
+from humanlike_control import HumanlikeConfig, MotionComposer, DIR_LEFT, DIR_RIGHT  # noqa: E402
 from humanlike_timing import AttackRhythm  # noqa: E402
 from lie_detector import LieDetector, LieDetectorConfig  # noqa: E402
 from takeover_alarm import TakeoverAlarm  # noqa: E402
@@ -65,15 +66,9 @@ nav_log = get_logger("nav")
 target_log = get_logger("target")
 perf_log = get_logger("perf")
 
-# 名字牌锚点恢复（原样保留）：先静默0.8s只被动扩搜；之后低频轻推约1次/秒、6次封顶、再长静默8s。
-MOVE_PULSE_SEC = 0.16
+# 名字牌锚点恢复：先静默被动扩搜；之后由 AnchorRecoveryPlanner 生成整轮同向的低频随机脱困动作串
+# （节拍/幅度配置在根 config.ANCHOR_RECOVERY_*；这里仅保留锚点来源判定）。
 ANCHOR_VALID_SOURCES = ("nameplate", "last_pixel")
-ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC = 0.8
-ANCHOR_RECOVERY_PULSE_SEC = 0.16
-ANCHOR_RECOVERY_INTERVAL_MIN_SEC = 0.8
-ANCHOR_RECOVERY_INTERVAL_MAX_SEC = 1.2
-ANCHOR_RECOVERY_MAX_CONSECUTIVE = 6
-ANCHOR_RECOVERY_COOLDOWN_SEC = 8.0
 
 
 def _find_game_window_exact(title: str) -> int:
@@ -135,14 +130,6 @@ def _log_jump_learning_profile(nav: Navigator) -> None:
 
 def _dir_key(hcfg: HumanlikeConfig, direction: str) -> str:
     return hcfg.key_left if direction == DIR_LEFT else hcfg.key_right
-
-
-def _plan_move(composer: MotionComposer, hcfg: HumanlikeConfig, direction: str, pulse_sec: float = MOVE_PULSE_SEC) -> KeyTimeline:
-    """锚点丢失恢复沿用的短方向轻推时间线（带原拟人抖动）。"""
-    dur = max(0.04, composer.jittered_wait(pulse_sec))
-    tl = KeyTimeline()
-    tl.add(_dir_key(hcfg, direction), 0.0, dur, "anchor_recovery_pulse")
-    return tl
 
 
 def _print_pause() -> None:
@@ -240,6 +227,17 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
 
     hcfg = HumanlikeConfig()
     composer = MotionComposer(hcfg)
+    # 名字牌丢失脱困：与composer共用系统熵rng；只生成时间线，实际发键仍由下方executor独占异步播放。
+    recovery_cfg = AnchorRecoveryConfig(
+        initial_passive_sec=float(cfg.ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC),
+        round_attempts=int(cfg.ANCHOR_RECOVERY_ROUND_ATTEMPTS),
+        gap_min_sec=float(cfg.ANCHOR_RECOVERY_GAP_MIN_SEC),
+        gap_max_sec=float(cfg.ANCHOR_RECOVERY_GAP_MAX_SEC),
+        cooldown_sec=float(cfg.ANCHOR_RECOVERY_COOLDOWN_SEC),
+        move_hold_min_sec=float(cfg.ANCHOR_RECOVERY_MOVE_HOLD_MIN_SEC),
+        move_hold_max_sec=float(cfg.ANCHOR_RECOVERY_MOVE_HOLD_MAX_SEC),
+    )
+    recovery_planner = AnchorRecoveryPlanner(composer, hcfg, recovery_cfg)
     # D 键有界节拍：只决定最早允许出招时刻；采样 busy 门控与 HpBarSampler 归因完全不变。
     attack_rhythm = AttackRhythm(rng=composer.rng, strength=float(hcfg.humanize_strength))
     nav_cfg = NavigatorConfig(
@@ -461,9 +459,7 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
         emergency = ke._DefaultEmergencyPoll()
         anchor_lost_since: float | None = None
         last_good_anchor: tuple[float, float] | None = None
-        anchor_recovery_dir = DIR_RIGHT
         anchor_recovery_attempts = 0
-        anchor_recovery_round_attempts = 0
         anchor_recovery_next_at = 0.0
         last_anchor_search_stage: int | None = None
 
@@ -609,16 +605,16 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                         log.info(f"ANCHOR_RECOVERED src={anchor_src} anchor=({ax:.1f},{ay:.1f}) lost_for={raw_now - anchor_lost_since:.2f}s recovery_attempts={anchor_recovery_attempts}")
                         anchor_lost_since = None
                         anchor_recovery_attempts = 0
-                        anchor_recovery_round_attempts = 0
                         anchor_recovery_next_at = 0.0
+                        recovery_planner.reset()
                 else:
                     if anchor_lost_since is None:
                         anchor_lost_since = raw_now
                         anchor_recovery_attempts = 0
-                        anchor_recovery_round_attempts = 0
-                        anchor_recovery_next_at = raw_now + float(ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC)
+                        anchor_recovery_next_at = raw_now + float(recovery_cfg.initial_passive_sec)
+                        recovery_planner.reset()
                         lg = "None" if last_good_anchor is None else f"({last_good_anchor[0]:.1f},{last_good_anchor[1]:.1f})"
-                        log.info(f"ANCHOR_LOST src={anchor_src} fallback_xy=({ax:.1f},{ay:.1f}) last_good={lg} -> 暂停决策/攻击并先静默被动搜索{ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC:g}s；仍未重锁才低频轻推恢复")
+                        log.info(f"ANCHOR_LOST src={anchor_src} fallback_xy=({ax:.1f},{ay:.1f}) last_good={lg} -> 暂停决策/攻击并先静默被动搜索{float(recovery_cfg.initial_passive_sec):g}s；仍未重锁才启动低频整轮同向随机脱困动作串")
                 monster_dets = [d for d in detections if d.cls_name == "monster"]
             except StopRun:
                 raise
@@ -770,29 +766,31 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                     next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.attack_interval_sec))
                 log.info(f"ACTION ATTACK(skill={active_binding.skill},key={active_binding.key}) platform={pid} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
 
-            # ---------------- 锚点丢失恢复：静默 -> 低频轻推（原逻辑保留）----------------
-            if (player_center is None and job_kind is None and pending_nav is None
-                    and now >= anchor_recovery_next_at and anchor_recovery_round_attempts < int(ANCHOR_RECOVERY_MAX_CONSECUTIVE)):
-                direction = anchor_recovery_dir
-                plan = _plan_move(composer, hcfg, direction, pulse_sec=ANCHOR_RECOVERY_PULSE_SEC)
-                pulse_dur = float(plan.holds[0].duration)
-                job_future = executor.play_async(plan)
+            # ---------------- 锚点丢失恢复：静默 -> 整轮同向的低频随机脱困动作串 ----------------
+            if player_center is None and job_kind is None and pending_nav is None and now >= anchor_recovery_next_at:
+                attempt = recovery_planner.next_attempt()
+                if attempt.index == 1:
+                    log.info(
+                        f"ANCHOR_RECOVER_ROUND round={attempt.round_no} bias={attempt.bias.upper()} "
+                        f"actions=[{','.join(attempt.planned_round_actions)}] -> 本轮只做该侧动作与中性下跳，下一轮重新随机"
+                    )
+                job_future = executor.play_async(attempt.timeline)
                 job_kind = "recovery"
                 job_cancel = None
                 job_cmd = None
                 active_nav_token = None
-                anchor_recovery_dir = DIR_LEFT if direction == DIR_RIGHT else DIR_RIGHT
                 anchor_recovery_attempts += 1
-                anchor_recovery_round_attempts += 1
-                if anchor_recovery_round_attempts >= int(ANCHOR_RECOVERY_MAX_CONSECUTIVE):
-                    anchor_recovery_round_attempts = 0
-                    anchor_recovery_next_at = now + pulse_dur + float(ANCHOR_RECOVERY_COOLDOWN_SEC)
-                    tail_txt = f"本轮已连续{ANCHOR_RECOVERY_MAX_CONSECUTIVE}次仍未恢复 -> 随后停发按键长静默{ANCHOR_RECOVERY_COOLDOWN_SEC:g}s，只被动搜索"
+                anchor_recovery_next_at = now + float(attempt.duration_sec) + float(attempt.quiet_after_sec)
+                if attempt.round_end:
+                    tail_txt = f"本轮完成 -> 随后停发按键长静默{float(attempt.quiet_after_sec):g}s，只被动搜索"
                 else:
-                    gap = float(composer.rng.uniform(float(ANCHOR_RECOVERY_INTERVAL_MIN_SEC), float(ANCHOR_RECOVERY_INTERVAL_MAX_SEC)))
-                    anchor_recovery_next_at = now + pulse_dur + gap
-                    tail_txt = f"后静默约{gap:.2f}s（本轮{anchor_recovery_round_attempts}/{ANCHOR_RECOVERY_MAX_CONSECUTIVE}）"
-                log.info(f"ACTION ANCHOR_RECOVER #{anchor_recovery_attempts} src={anchor_src} -> 低频轻推 {direction} ({pulse_dur * 1000:.0f}ms) {tail_txt}；等待重新匹配名字牌")
+                    tail_txt = f"后静默约{float(attempt.quiet_after_sec):.2f}s（本轮{attempt.index}/{int(recovery_cfg.round_attempts)}）"
+                log.info(
+                    f"ACTION ANCHOR_RECOVER #{anchor_recovery_attempts} src={anchor_src} round={attempt.round_no} "
+                    f"attempt={attempt.index}/{int(recovery_cfg.round_attempts)} bias={attempt.bias.upper()} "
+                    f"action={attempt.action} duration_ms={float(attempt.duration_sec) * 1000:.0f} "
+                    f"quiet_ms={float(attempt.quiet_after_sec) * 1000:.0f} -> {tail_txt}；等待重新匹配名字牌"
+                )
 
             # ---------------- 可选只读叠加层（诊断附件，放真实动作调度之后，不延迟按键） ----------------
             if overlay_presenter is not None:

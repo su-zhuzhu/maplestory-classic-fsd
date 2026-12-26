@@ -59,6 +59,18 @@ TARGET_MEMORY_DIAG_MIN_CONF = 0.01       # 诊断原始候选最低分：只用�
 FRAME_PERF_ENABLED = True                # 运行结束时输出 [perf] 分层帧率/耗时摘要（仅内存聚合，无逐帧日志/新文件；False=全部无操作旁路）
 
 # -----------------------------------------------------------------------------
+# 2b. 名字牌丢失脱困（scripts/anchor_recovery.py；仅生成时间线，由现有键盘执行器异步播放）
+# 每轮先随机横向倾向，整轮只做该侧左/右移、该侧左上/右上斜跳与中性纯下跳；下一轮重新随机倾向。
+# -----------------------------------------------------------------------------
+ANCHOR_RECOVERY_INITIAL_PASSIVE_SEC = 0.8   # 丢失后先静默只被动扩搜的秒数
+ANCHOR_RECOVERY_ROUND_ATTEMPTS = 6          # 每轮单动作次数；完成后进入下方长静默
+ANCHOR_RECOVERY_GAP_MIN_SEC = 0.8           # 轮内动作完成后静默随机下限（秒）
+ANCHOR_RECOVERY_GAP_MAX_SEC = 1.2           # 轮内动作完成后静默随机上限（秒）
+ANCHOR_RECOVERY_COOLDOWN_SEC = 8.0          # 一轮6次用完后的长静默秒数（只被动搜索）
+ANCHOR_RECOVERY_MOVE_HOLD_MIN_SEC = 0.24    # 左移/右移单次按住方向键随机时长下限（秒；未实机标定起点）
+ANCHOR_RECOVERY_MOVE_HOLD_MAX_SEC = 0.55    # 左移/右移单次按住方向键随机时长上限（秒；未实机标定起点）
+
+# -----------------------------------------------------------------------------
 # 3. 名字牌像素锚点 / 渐进搜索（scripts/nameplate_matcher.py、scripts/progressive_anchor.py）
 # -----------------------------------------------------------------------------
 PLAYER_CENTER_FALLBACK = (683.0, 434.0)  # 玩家像素锚点兜底位置 (客户区x, y)：名字牌锚点不可用、首帧未锁定或丢失超时(estimate_fallback)时返回
