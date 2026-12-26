@@ -9,6 +9,7 @@ UtilityDecider 每拍只读 HitRateGrid 的后验均值/UCB。本类不保留任
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 import math
 import random
@@ -35,8 +36,10 @@ class Navigator:
     def __init__(self, map_data: MapData | None = None, *, grid: HitRateGrid | None = None,
                  hcfg: HumanlikeConfig | None = None, config: NavigatorConfig | None = None,
                  rng: random.Random | None = None, rope_profile_path: str | Path | None = None,
-                 jump_profile_path: str | Path | None = None) -> None:
+                 jump_profile_path: str | Path | None = None, perf=None) -> None:
         md = map_data or MapData()
+        # 可选性能统计器（scripts/frame_perf.py 的 FrameProfiler/NullProfiler）；None=旧调用零计时旁路。
+        self._perf = perf
         self.platforms: tuple[Platform, ...] = tuple(md.platforms)
         self.ropes: tuple[Rope, ...] = tuple(md.ropes)
         self.has_map = bool(self.platforms)
@@ -157,15 +160,20 @@ class Navigator:
         # _record_motion 同时返回趋势；单独每帧调用保持短窗最新。
         self._record_motion(now, anchor)
 
+    def _perf_stage(self, name: str):
+        # 子层只展示，charge=False：不从主循环顶层残差重复扣除。perf=None 旧路径无计时开销。
+        return nullcontext() if self._perf is None else self._perf.stage(name, charge=False)
+
     def _decide_now(self, now: float, anchor: tuple[float, float], obs: Observation, moving: str | None) -> Decision:
         """执行一次真实（有状态）决策并写决策事件；决策节拍与换层失败后的强制重决策共用。"""
-        decision = self.decider.decide(
-            now, anchor=anchor, world=obs.world, monsters=obs.monsters,
-            current_platform=self.executor.current_platform, facing=self.executor.facing,
-            moving_direction=moving, on_rope=self.executor.on_rope, rope_id=self.executor.rope_id,
-            in_transit_to=self.executor.in_transit_to,
-            track_ids=self.target_memory.visible_track_ids, occluded_targets=self.target_memory.occluded,
-        )
+        with self._perf_stage("导航·Utility决策打分"):
+            decision = self.decider.decide(
+                now, anchor=anchor, world=obs.world, monsters=obs.monsters,
+                current_platform=self.executor.current_platform, facing=self.executor.facing,
+                moving_direction=moving, on_rope=self.executor.on_rope, rope_id=self.executor.rope_id,
+                in_transit_to=self.executor.in_transit_to,
+                track_ids=self.target_memory.visible_track_ids, occluded_targets=self.target_memory.occluded,
+            )
         if decision.memory_hold:
             raw_items = getattr(self.decider, "last_items", ())
             raw_winner = "none"
@@ -195,12 +203,13 @@ class Navigator:
         """每帧用确认检测更新瞬态轨道；occluded 仅进承诺保护/诊断，不混入 obs.monsters 或执行层。"""
         if not bool(self.cfg.target_memory_enabled):
             return
-        classified = classify_monsters(
-            obs.monsters, anchor=anchor, world=obs.world, current_platform=self.executor.current_platform,
-            platforms=self.platforms, cfg=self.cfg, raw_platforms=self.decider.raw_platforms,
-            platform_aliases=self.decider.platform_aliases,
-        )
-        self.target_memory.update(now, anchor, classified, getattr(obs, "raw_monster_candidates", ()))
+        with self._perf_stage("导航·遮挡记忆与分类"):
+            classified = classify_monsters(
+                obs.monsters, anchor=anchor, world=obs.world, current_platform=self.executor.current_platform,
+                platforms=self.platforms, cfg=self.cfg, raw_platforms=self.decider.raw_platforms,
+                platform_aliases=self.decider.platform_aliases,
+            )
+            self.target_memory.update(now, anchor, classified, getattr(obs, "raw_monster_candidates", ()))
 
     def drain_target_memory_logs(self) -> list[tuple[str, str]]:
         return self.target_memory.drain_logs()
@@ -230,7 +239,8 @@ class Navigator:
             self._last_decision_announced = None
             self.decider.observe_absence()
             invalid_before = int(self.executor.transition_invalidations)
-            cmd, release, fight, events = self.executor.step(obs, None, now)
+            with self._perf_stage("导航·执行器状态机step"):
+                cmd, release, fight, events = self.executor.step(obs, None, now)
             self._events.extend(events)
             if int(self.executor.transition_invalidations) != invalid_before:
                 # 锚点丢失导致换层中止：作废旧目标承诺，待锚点恢复立即重新决策，不能重启旧 final。
@@ -264,7 +274,8 @@ class Navigator:
         if need_decision:
             self._decide_now(now, anchor, obs, moving)
         invalid_before = int(self.executor.transition_invalidations)
-        cmd, release, fight, events = self.executor.step(obs, self._decision, now, keep_events=True)
+        with self._perf_stage("导航·执行器状态机step"):
+            cmd, release, fight, events = self.executor.step(obs, self._decision, now, keep_events=True)
         self._events.extend(events)
         if int(self.executor.transition_invalidations) != invalid_before:
             # 换层失败/落点未知：当帧立即作废旧承诺并按真实平台/世界位置重新决策；旧 final 不再自动续跳。

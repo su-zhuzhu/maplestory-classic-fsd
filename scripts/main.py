@@ -35,6 +35,7 @@ import vision as vc  # noqa: E402
 import config as cfg  # noqa: E402
 from elevation import relaunch_elevated  # noqa: E402
 from run_logging import RunLogSession  # noqa: E402
+from frame_perf import FrameProfiler, NULL_PROFILER  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor as PlayerPixelAnchor  # noqa: E402
 from screen_capture import ScreenCapturer  # noqa: E402
 from transparent_overlay import TransparentOverlay  # noqa: E402
@@ -62,6 +63,7 @@ sample_log = get_logger("sample")
 learn_log = get_logger("learn")
 nav_log = get_logger("nav")
 target_log = get_logger("target")
+perf_log = get_logger("perf")
 
 # 名字牌锚点恢复（原样保留）：先静默0.8s只被动扩搜；之后低频轻推约1次/秒、6次封顶、再长静默8s。
 MOVE_PULSE_SEC = 0.16
@@ -262,6 +264,8 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
     except Exception as exc:
         log.info(f"平台地图加载失败：{type(exc).__name__}: {exc}")
         return 1
+    # 分层性能统计只驻留内存；关闭时全部埋点走 NULL_PROFILER 无操作旁路。
+    perf = FrameProfiler() if bool(getattr(cfg, "FRAME_PERF_ENABLED", True)) else NULL_PROFILER
     explicit_profile_path = None
     explicit_jump_profile_path = None
     if not auto_map and effective_map is not None:
@@ -274,7 +278,8 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
         except Exception as exc:
             log.warn(f"地图名 {effective_map.stem!r} 无法生成跳跃学习档案路径：{exc} -> 本次仅内存学习")
     navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng(),
-                          rope_profile_path=explicit_profile_path, jump_profile_path=explicit_jump_profile_path)
+                          rope_profile_path=explicit_profile_path, jump_profile_path=explicit_jump_profile_path,
+                          perf=perf)
     _log_rope_learning_profile(navigator)
     _log_jump_learning_profile(navigator)
     world_provider = MinimapYellowDotProvider()
@@ -469,6 +474,7 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
 
             # ---------------- 前台门控 ----------------
             if not ke.game_is_foreground(game_title, game_hwnd):
+                perf.pause(now_loop)       # 前台等待只记暂停秒数，不计入活跃循环FPS
                 if not paused:
                     paused = True
                     log.info(f"t={now_loop - start_wall:5.1f}s 游戏不在前台：暂停且松键，回前台后恢复。")
@@ -510,14 +516,17 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                 log.info("游戏回到前台：恢复运行。")
 
             # ---------------- 抓帧 / 推理 / 锚点 / 世界位置 ----------------
+            perf.begin_frame()
             try:
-                frame = capturer.grab()
-                frame_at = time.perf_counter()
-                region = capturer.locate_client()
+                with perf.stage("抓帧（含等新帧）"):
+                    frame = capturer.grab()
+                    frame_at = time.perf_counter()
+                    region = capturer.locate_client()
                 # 最高优先级保护：任何 OCR/推理/导航/发键之前，先检查谎言探测仪弹窗。
                 if lie_detector is not None:
                     guard_frame_index += 1
-                    guard_hit = lie_detector.detect(frame)
+                    with perf.stage("安全保护（测谎仪）"):
+                        guard_hit = lie_detector.detect(frame)
                     if guard_hit.detected:
                         if job_cancel is not None:
                             try:
@@ -526,7 +535,8 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                                 pass
                         raise ManualTakeoverRequired(guard_hit, frame_at, guard_frame_index)
                 if map_pending:
-                    detected_name = map_ocr.read(frame)
+                    with perf.stage("地图名OCR"):
+                        detected_name = map_ocr.read(frame)
                     if detected_name:
                         _map_name, map_file = resolve_existing_map(cfg.DATA_DIR / "maps", detected_name)
                         loaded = load_map(map_file)
@@ -544,7 +554,7 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                             log.warn(f"地图名 {_map_name!r} 无法生成跳跃学习档案路径：{exc} -> 本次仅内存学习")
                         navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng(),
                                               rope_profile_path=detected_profile_path,
-                                              jump_profile_path=detected_jump_profile_path)
+                                              jump_profile_path=detected_jump_profile_path, perf=perf)
                         _log_rope_learning_profile(navigator)
                         _log_jump_learning_profile(navigator)
                         map_pending = False
@@ -567,18 +577,21 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                             continue
                 detections: list[vc.Detection] = []
                 raw_monster_candidates: list[vc.RawMonsterCandidate] = []
-                for m in models:
-                    if cfg.TARGET_MEMORY_DIAG_ENABLED and hasattr(m, "detect_with_raw"):
-                        model_dets, model_raw = m.detect_with_raw(frame)
-                        detections.extend(model_dets)           # 正式输出与 detect() 完全一致
-                        raw_monster_candidates.extend(model_raw)  # 仅诊断：阈值/NMS前原始 monster 分数
-                    else:
-                        detections.extend(m.detect(frame))
+                with perf.stage("YOLO推理（含前后处理）"):
+                    for m in models:
+                        if cfg.TARGET_MEMORY_DIAG_ENABLED and hasattr(m, "detect_with_raw"):
+                            model_dets, model_raw = m.detect_with_raw(frame)
+                            detections.extend(model_dets)           # 正式输出与 detect() 完全一致
+                            raw_monster_candidates.extend(model_raw)  # 仅诊断：阈值/NMS前原始 monster 分数
+                        else:
+                            detections.extend(m.detect(frame))
                 raw_now = time.perf_counter()
-                ax, ay, anchor_src = anchor.locate(frame, raw_now, tuple(cfg.PLAYER_CENTER_FALLBACK))
+                with perf.stage("名字牌锚点"):
+                    ax, ay, anchor_src = anchor.locate(frame, raw_now, tuple(cfg.PLAYER_CENTER_FALLBACK))
                 player_center = (ax, ay) if anchor_src in ANCHOR_VALID_SOURCES else None
-                world_pos = world_provider.get_world_pos(frame, raw_now, anchor=player_center,
-                                                         held_keys=executor.held_keys if executor is not None else ())
+                with perf.stage("小地图世界位置"):
+                    world_pos = world_provider.get_world_pos(frame, raw_now, anchor=player_center,
+                                                             held_keys=executor.held_keys if executor is not None else ())
                 if getattr(anchor, "searching", False):
                     st = int(getattr(anchor, "search_stage", -1))
                     if st != last_anchor_search_stage:
@@ -621,7 +634,8 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
             # ---------------- 感知血条（无 ID；只用于新血条出现 / 既有血条绿色填充缩短的 HIT 采样）----------------
             raw_boxes = tuple(SampleBox(float(d.x1), float(d.y1), float(d.x2), float(d.y2)) for d in monster_dets)
             try:
-                raw_bars = detect_hp_bars(frame, raw_boxes)
+                with perf.stage("血条感知"):
+                    raw_bars = detect_hp_bars(frame, raw_boxes)
             except Exception:
                 raw_bars = ()
             sample_bars = tuple(SampleBar(float(b.x), float(b.y), float(b.width), float(b.height),
@@ -639,7 +653,8 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                 active_token=active_token, viewport_width=viewport_width,
                 raw_monster_candidates=tuple(raw_monster_candidates) if cfg.TARGET_MEMORY_DIAG_ENABLED else (),
             )
-            step = navigator.update(obs)
+            with perf.stage("导航内核（总计）"):
+                step = navigator.update(obs)
             for level, message in navigator.drain_target_memory_logs():
                 if str(level).upper() == "WARN":
                     target_log.warn(message)
@@ -654,21 +669,22 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                     nav_log.info(line)
 
             # 更新最新完整帧快照 + 推进采样窗口（在 lock 内与技能键 down 回调串行）。
-            with lock:
-                if player_center is not None and navigator.current_platform is not None:
-                    cands = classify_monsters(monster_dets, anchor=player_center, world=world_pos,
-                                              current_platform=navigator.current_platform,
-                                              platforms=navigator.platforms, cfg=nav_cfg)
-                    sample_boxes = tuple(SampleBox(float(c.box.x1), float(c.box.y1), float(c.box.x2), float(c.box.y2),
-                                                   platform_id=str(c.platform_id)) for c in cands)
-                    latest_snapshot.update({"anchor": player_center, "world": world_pos, "monsters": tuple(monster_dets),
-                                            "platform": navigator.current_platform, "frame_at": raw_now})
-                else:
-                    sample_boxes = ()
-                    latest_snapshot.update({"anchor": None, "world": world_pos, "monsters": (), "platform": navigator.current_platform, "frame_at": raw_now})
-                outcomes = sampler.observe_frame(frame_at, sample_bars, sample_boxes)
-                new_discards = sampler.discarded[discard_seen["n"]:] if len(sampler.discarded) > discard_seen["n"] else []
-                discard_seen["n"] = len(sampler.discarded)
+            with perf.stage("快照与命中采样"):
+                with lock:
+                    if player_center is not None and navigator.current_platform is not None:
+                        cands = classify_monsters(monster_dets, anchor=player_center, world=world_pos,
+                                                  current_platform=navigator.current_platform,
+                                                  platforms=navigator.platforms, cfg=nav_cfg)
+                        sample_boxes = tuple(SampleBox(float(c.box.x1), float(c.box.y1), float(c.box.x2), float(c.box.y2),
+                                                       platform_id=str(c.platform_id)) for c in cands)
+                        latest_snapshot.update({"anchor": player_center, "world": world_pos, "monsters": tuple(monster_dets),
+                                                "platform": navigator.current_platform, "frame_at": raw_now})
+                    else:
+                        sample_boxes = ()
+                        latest_snapshot.update({"anchor": None, "world": world_pos, "monsters": (), "platform": navigator.current_platform, "frame_at": raw_now})
+                    outcomes = sampler.observe_frame(frame_at, sample_bars, sample_boxes)
+                    new_discards = sampler.discarded[discard_seen["n"]:] if len(sampler.discarded) > discard_seen["n"] else []
+                    discard_seen["n"] = len(sampler.discarded)
             if outcomes:
                 for o in outcomes:
                     if float(hcfg.humanize_strength) > 0.0:
@@ -682,8 +698,9 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                     e = grid.estimate_cell(o.bucket[0], o.bucket[1])
                     learn_log.info(f"{kind_txt} bucket={o.bucket} dx={o.dx_px:.1f} dy={o.dy_px:.1f} reason={o.reason} "
                           f"-> hits={e.hits}/{e.attempts} mean={e.mean:.3f} ucb={e.ucb:.3f}")
-                grid.save()
-                report_grid_save("sample")
+                with perf.stage("学习写盘"):
+                    grid.save()
+                    report_grid_save("sample")
             # on_key_event 的丢弃已即时打印；这里补打印 observe_frame 阶段新产生的丢弃。
             for d in new_discards:
                 if d.reason == "sampler_reset":
@@ -780,13 +797,14 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
             # ---------------- 可选只读叠加层（诊断附件，放真实动作调度之后，不延迟按键） ----------------
             if overlay_presenter is not None:
                 try:
-                    layer = overlay_presenter.render(
-                        width=int(region["width"]), height=int(region["height"]), detections=detections,
-                        player_center=player_center, world=world_pos, bars=raw_bars,
-                        navigator=navigator, step=step, nav_cfg=nav_cfg, now=now,
-                    )
-                    debug_overlay.x, debug_overlay.y = region["left"], region["top"]
-                    debug_overlay.update(layer)
+                    with perf.stage("叠加层绘制"):
+                        layer = overlay_presenter.render(
+                            width=int(region["width"]), height=int(region["height"]), detections=detections,
+                            player_center=player_center, world=world_pos, bars=raw_bars,
+                            navigator=navigator, step=step, nav_cfg=nav_cfg, now=now,
+                        )
+                        debug_overlay.x, debug_overlay.y = region["left"], region["top"]
+                        debug_overlay.update(layer)
                 except Exception as exc:
                     _disable_overlay("绘制/更新", exc)
 
@@ -845,6 +863,12 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
             report_grid_save("shutdown")
         except Exception:
             pass
+        try:
+            # 仅结束时一次性输出；FRAME_PERF_ENABLED=False 时 NULL_PROFILER 返回空列表。
+            for perf_line in perf.format_report():
+                perf_log.info(perf_line)
+        except Exception as exc:
+            log.warn(f"性能摘要输出失败：{type(exc).__name__}: {exc}")
         try:
             log.info(f"结束摘要：实际按技能键次数={counters['attack_down_events']} 计划={counters['attack_plans']} "
                   f"技能={active_binding.skill} key={active_binding.key} "

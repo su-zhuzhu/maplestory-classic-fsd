@@ -56,6 +56,7 @@ YOLO_MAX_DETECTIONS = 30                 # 每帧 monster 类经阈值过滤/NMS
 YOLO_END2END_MAX_ROWS = 1000             # 输出格式判别：输出列为 6 且行数≤此值时按端到端 [N,6] 解析；否则按 [4+类别数,N] 自行过滤+NMS
 TARGET_MEMORY_DIAG_ENABLED = True        # 遮挡目标记忆诊断埋点：只额外读取阈值/NMS前的原始 monster 分数写现有日志，不改变正式检测/决策阈值
 TARGET_MEMORY_DIAG_MIN_CONF = 0.01       # 诊断原始候选最低分：只用于观察遮挡期是否还有低分框，不参与目标记忆、恢复或出招
+FRAME_PERF_ENABLED = True                # 运行结束时输出 [perf] 分层帧率/耗时摘要（仅内存聚合，无逐帧日志/新文件；False=全部无操作旁路）
 
 # -----------------------------------------------------------------------------
 # 3. 名字牌像素锚点 / 渐进搜索（scripts/nameplate_matcher.py、scripts/progressive_anchor.py）
