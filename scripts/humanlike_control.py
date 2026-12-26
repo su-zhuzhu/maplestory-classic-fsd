@@ -66,13 +66,15 @@ class HumanlikeConfig:
     # ---- 通用攻击技能拟人时序（转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s；具体按哪个键由绑定/调用者显式给）----
     attack_turn_lead_sec: float = 0.07
     attack_follow_sec: float = 0.10
-    # ---- 有界拟人化短按时序（humanize_strength=0 退回旧的对称高斯抖动；1=新默认；数值未实机标定）----
-    # d/space 用有界非对称 Beta 分布；范围是“计划 Hold”，kbrec 实测还含几毫秒松键开销，故上限略留余量。
+    # ---- 有界拟人化时序（humanize_strength=0 退回旧的对称高斯抖动；1=新默认；数值未实机标定）----
+    # 用有界 Beta 分布；范围是“计划 Hold”，kbrec 实测还含几毫秒到十几毫秒松键开销，故上限略留余量。
     humanize_strength: float = 1.0
-    attack_pulse_range_sec: tuple = (0.055, 0.110)     # 计划值；实测目标约55–115ms
+    attack_pulse_range_sec: tuple = (0.055, 0.110)     # d 计划值；实测目标约55–115ms
     attack_pulse_shape: tuple = (4.2, 3.1)             # Beta(α,β)，主体约86ms
-    jump_tap_range_sec: tuple = (0.105, 0.180)         # 计划值；实测目标约105–185ms
-    jump_tap_shape: tuple = (3.4, 3.5)                 # 主体约140ms，向高端留尾
+    jump_tap_range_sec: tuple = (0.080, 0.270)         # space 放宽：不再强保105ms下限；均值约172ms、计划CV约0.24
+    jump_tap_shape: tuple = (2.0, 2.15)                # 实测目标CV≥0.20，范围/抖动向人工更宽的短按靠拢
+    down_hold_range_sec: tuple = (0.300, 0.800)        # down（下跳按住）放宽：旧实测CV0.067过窄；计划均值约0.46s、CV约0.22
+    down_hold_shape: tuple = (1.35, 2.80)              # 右偏：主体约0.43s，少量较长按住到0.8s
     chord_stagger_sec: tuple = (0.010, 0.035)          # 组合键相邻 key_down 目标错开范围
     chord_stagger_shape: tuple = (2.2, 3.0)            # 有界右偏
 
@@ -107,14 +109,14 @@ class HumanlikeConfig:
         strength = float(self.humanize_strength)
         if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
             raise ValueError("humanize_strength 必须在0..1")
-        for name in ("attack_pulse_range_sec", "jump_tap_range_sec", "chord_stagger_sec"):
+        for name in ("attack_pulse_range_sec", "jump_tap_range_sec", "down_hold_range_sec", "chord_stagger_sec"):
             rng = getattr(self, name)
             if not isinstance(rng, (tuple, list)) or len(rng) != 2:
                 raise ValueError(f"{name} 必须是 (lo, hi)")
             lo, hi = float(rng[0]), float(rng[1])
             if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0.0 or hi <= lo:
                 raise ValueError(f"{name} 必须满足 0<lo<hi 且有限")
-        for name in ("attack_pulse_shape", "jump_tap_shape", "chord_stagger_shape"):
+        for name in ("attack_pulse_shape", "jump_tap_shape", "down_hold_shape", "chord_stagger_shape"):
             shape = getattr(self, name)
             if not isinstance(shape, (tuple, list)) or len(shape) != 2:
                 raise ValueError(f"{name} 必须是 (alpha, beta)")
@@ -282,6 +284,8 @@ class MotionComposer:
                                            float(cfg.attack_pulse_shape[0]), float(cfg.attack_pulse_shape[1])),
                "jump_tap": BoundedBeta(float(cfg.jump_tap_range_sec[0]), float(cfg.jump_tap_range_sec[1]),
                                        float(cfg.jump_tap_shape[0]), float(cfg.jump_tap_shape[1])),
+               "down_hold": BoundedBeta(float(cfg.down_hold_range_sec[0]), float(cfg.down_hold_range_sec[1]),
+                                        float(cfg.down_hold_shape[0]), float(cfg.down_hold_shape[1])),
                "chord_stagger": BoundedBeta(float(cfg.chord_stagger_sec[0]), float(cfg.chord_stagger_sec[1]),
                                             float(cfg.chord_stagger_shape[0]), float(cfg.chord_stagger_shape[1]))})
 
@@ -295,6 +299,11 @@ class MotionComposer:
         if float(self.cfg.humanize_strength) <= 0.0:
             return float(self.jitter.scale(self.cfg.jump_tap_sec, self.rng))
         return float(self.timing.sample_jump_tap())
+
+    def sample_down_hold(self) -> float:
+        if float(self.cfg.humanize_strength) <= 0.0:
+            raise RuntimeError("legacy down hold 由 execution._drop_timeline 旧公式生成")
+        return float(self.timing.sample_down_hold())
 
     def sample_chord_stagger(self) -> float:
         if float(self.cfg.humanize_strength) <= 0.0:

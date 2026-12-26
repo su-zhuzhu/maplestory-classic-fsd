@@ -272,14 +272,16 @@ class NavigationExecutor:
 
     def _drop_timeline(self) -> KeyTimeline:
         cfg = self.cfg
-        total = max(float(cfg.drop_pre_sec) + 0.10, float(self.composer.jittered_wait(cfg.drop_total_sec)))
         if float(self.hcfg.humanize_strength) > 0.0:
-            # down 先按住，space 在其后随机10–35ms 点按；space 整段仍落在 down 按住区间内。
+            # down 按住时长改用放宽的有界分布（计划0.30–0.80s，CV约0.22）；down 先按住，space 随机10–35ms 后点按。
+            total = float(self.composer.sample_down_hold())
             pre = float(self.composer.sample_chord_stagger())
             tap = float(self.composer.sample_jump_tap())
         else:
+            total = max(float(cfg.drop_pre_sec) + 0.10, float(self.composer.jittered_wait(cfg.drop_total_sec)))
             pre = min(float(self.composer.jittered_wait(cfg.drop_pre_sec)), total * 0.4)
             tap = max(0.03, float(self.composer.jittered_wait(self.hcfg.jump_tap_sec)))
+        # total≥0.30s，tap≤0.27s，留出的至少30ms足够保证 pre 仍在10–35ms内；若极端边界仍保证space完全包含于down。
         pre = min(pre, max(0.0, total - tap))
         tl = KeyTimeline()
         tl.add("down", 0.0, total, "hold_down_for_drop")

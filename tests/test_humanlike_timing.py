@@ -47,12 +47,14 @@ class BoundedDistributionTests(unittest.TestCase):
         # 旧字段保留原值做兼容/strength=0 回滚。
         self.assertEqual((cfg.attack_pulse_sec, cfg.jump_tap_sec, cfg.attack_interval_sec), (0.06, 0.08, 0.42))
         self.assertEqual(cfg.attack_pulse_range_sec, (0.055, 0.110))
-        self.assertEqual(cfg.jump_tap_range_sec, (0.105, 0.180))
+        self.assertEqual(cfg.jump_tap_range_sec, (0.080, 0.270))
+        self.assertEqual(cfg.down_hold_range_sec, (0.300, 0.800))
         self.assertEqual(cfg.chord_stagger_sec, (0.010, 0.035))
         m = MotorTimingModel(rng=random.Random(12345))
         d = [m.sample_attack_pulse() for _ in range(30000)]
         sp = [m.sample_jump_tap() for _ in range(30000)]
-        for values, (lo, hi) in ((d, cfg.attack_pulse_range_sec), (sp, cfg.jump_tap_range_sec)):
+        dh = [m.sample_down_hold() for _ in range(30000)]
+        for values, (lo, hi) in ((d, cfg.attack_pulse_range_sec), (sp, cfg.jump_tap_range_sec), (dh, cfg.down_hold_range_sec)):
             self.assertGreaterEqual(min(values), lo - 1e-12)
             self.assertLessEqual(max(values), hi + 1e-12)
             self.assertLess(min(values), lo + (hi - lo) * 0.15)
@@ -62,8 +64,18 @@ class BoundedDistributionTests(unittest.TestCase):
         self.assertTrue(0.083 <= st.median(d) <= 0.091, st.median(d))
         self.assertTrue(0.082 <= st.mean(d) <= 0.092, st.mean(d))
         self.assertGreater(st.pstdev(d), 0.006, "不能再退化成±几毫秒的极窄带")
-        self.assertTrue(0.136 <= st.median(sp) <= 0.150, st.median(sp))
-        self.assertGreater(st.pstdev(sp), 0.008)
+        # space 不再强保105ms下限：计划范围80–270ms，中位约171ms、SD约42ms、计划CV约0.246（实测需≥0.20）。
+        self.assertTrue(0.165 <= st.median(sp) <= 0.180, st.median(sp))
+        self.assertTrue(0.165 <= st.mean(sp) <= 0.180, st.mean(sp))
+        self.assertGreaterEqual(st.pstdev(sp) / st.mean(sp), 0.22)
+        self.assertLess(min(sp), 0.095, "不再追原105ms下限：允许较短的自然跳点按")
+        self.assertGreater(max(sp), 0.250, "上尾放宽到与人工实测接近的250ms以上")
+        # down（下跳按住）：旧实测CV仅0.067；新计划均值约0.463s、SD约0.104s、CV约0.225（实测需≥0.20）。
+        self.assertTrue(0.450 <= st.mean(dh) <= 0.480, st.mean(dh))
+        self.assertTrue(0.430 <= st.median(dh) <= 0.470, st.median(dh))
+        self.assertGreaterEqual(st.pstdev(dh) / st.mean(dh), 0.21)
+        self.assertLess(min(dh), 0.32)
+        self.assertGreater(max(dh), 0.76)
         # 不是全区间均匀分布：靠近中位的密度明显高于两端边缘带。
         lo, hi = cfg.attack_pulse_range_sec
         central = sum(lo + (hi - lo) * 0.30 <= v <= lo + (hi - lo) * 0.70 for v in d) / len(d)
@@ -85,16 +97,18 @@ class BoundedDistributionTests(unittest.TestCase):
         for seed in range(50):
             m = MotorTimingModel(profile=profile, rng=random.Random(seed))
             for _ in range(500):
-                x = m.sample("attack_pulse"); y = m.sample("jump_tap"); z = m.sample("chord_stagger")
+                x = m.sample("attack_pulse"); y = m.sample("jump_tap"); z = m.sample("chord_stagger"); w = m.sample("down_hold")
                 self.assertTrue(profile.attack_pulse.lo <= x <= profile.attack_pulse.hi)
                 self.assertTrue(profile.jump_tap.lo <= y <= profile.jump_tap.hi)
+                self.assertTrue(profile.down_hold.lo <= w <= profile.down_hold.hi)
                 self.assertTrue(profile.chord_stagger.lo <= z <= profile.chord_stagger.hi)
                 self.assertTrue(-1.0 <= m._tempo["attack_pulse"] <= 1.0)
 
     def test_config_validation_rejects_invalid_ranges_shapes_and_strength(self):
         bad = (
             {"attack_pulse_range_sec": (0.1, 0.05)}, {"attack_pulse_range_sec": (0.0, 0.1)},
-            {"jump_tap_range_sec": (0.1,)}, {"chord_stagger_sec": (float("nan"), 0.03)},
+            {"jump_tap_range_sec": (0.1,)}, {"down_hold_range_sec": (0.8, 0.3)}, {"down_hold_shape": (1.0, 0.0)},
+            {"chord_stagger_sec": (float("nan"), 0.03)},
             {"attack_pulse_shape": (0.0, 1.0)}, {"jump_tap_shape": (1.0, -2.0)},
             {"humanize_strength": -0.1}, {"humanize_strength": 1.1}, {"humanize_strength": float("nan")},
         )
@@ -166,7 +180,7 @@ class ChordStaggerTests(unittest.TestCase):
 
     def test_execution_jump_and_drop_timelines_have_random_stagger_and_canonical_events_no_sub_10ms_down(self):
         cfg = HumanlikeConfig()
-        jump_gaps = []; drop_gaps = []; jump_holds = []; drop_holds = []
+        jump_gaps = []; drop_gaps = []; jump_holds = []; drop_holds = []; down_holds = []
         for seed in range(200):
             ex = _dummy_executor(cfg, seed)
             jump = ex._jump_timeline(DIR_RIGHT)
@@ -189,11 +203,13 @@ class ChordStaggerTests(unittest.TestCase):
             drop_gaps.append(dg)
             self.assertTrue(0.010 - 1e-9 <= dg <= 0.035 + 1e-9, (seed, dg))
             self.assertEqual(down.start, 0.0)
-            self.assertGreater(down.duration, 0.3)
+            self.assertTrue(cfg.down_hold_range_sec[0] - 1e-9 <= down.duration <= cfg.down_hold_range_sec[1] + 1e-9)
             self.assertTrue(cfg.jump_tap_range_sec[0] - 1e-9 <= sp.duration <= cfg.jump_tap_range_sec[1] + 1e-9)
+            self.assertTrue(0.010 - 1e-9 <= dg <= 0.035 + 1e-9, "space 必须完全落在 down 按住期间且保持10–35ms错开")
             self.assertGreaterEqual(sp.start, down.start)
             self.assertLessEqual(sp.end, down.end, "space 必须完全落在 down 按住期间")
             drop_holds.append(sp.duration)
+            down_holds.append(down.duration)
             events, _o, _d = timeline_to_events(drop)
             downs = [e for e in events if e.down]
             self.assertEqual([e.key for e in downs], ["down", "space"])
@@ -202,7 +218,12 @@ class ChordStaggerTests(unittest.TestCase):
             self.assertLessEqual(events[-1].offset, down.duration + 1e-9)
         self.assertGreater(max(jump_gaps) - min(jump_gaps), 0.015, "错开量应随机分布而不是固定中点")
         self.assertGreater(max(drop_gaps) - min(drop_gaps), 0.015)
-        self.assertGreater(max(jump_holds) - min(jump_holds), 0.04)
+        self.assertGreater(max(jump_holds) - min(jump_holds), 0.08)
+        self.assertGreater(max(drop_holds) - min(drop_holds), 0.08)
+        self.assertGreaterEqual(st.pstdev(jump_holds) / st.mean(jump_holds), 0.20)
+        self.assertGreaterEqual(st.pstdev(drop_holds) / st.mean(drop_holds), 0.20)
+        self.assertGreaterEqual(st.pstdev(down_holds) / st.mean(down_holds), 0.19)   # 200样本有限样本；大样本计划CV≈0.225
+        self.assertGreater(max(down_holds) - min(down_holds), 0.30)
 
     def test_strength_zero_restores_legacy_simultaneous_timeline_and_old_pulse_ranges(self):
         legacy = HumanlikeConfig(humanize_strength=0.0, jitter_fraction=0.0)

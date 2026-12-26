@@ -50,9 +50,13 @@ class TimingProfile:
     # d 技能脉冲：计划值上限留约5ms松键开销余量，真机 kbrec 实测目标约55–115ms。
     attack_pulse: BoundedBeta = BoundedBeta(0.055, 0.110, 4.2, 3.1)
     attack_pulse_tempo_gain: float = 0.06
-    # space 点按：计划值105–180ms，预留开销后实测目标约105–185ms；主体中位约140多ms、向右留尾。
-    jump_tap: BoundedBeta = BoundedBeta(0.105, 0.180, 3.4, 3.5)
+    # space 点按：不再强保105ms下限；放宽到计划80–270ms，均值约172ms、CV约0.24，给松键开销留余量。
+    # 实测目标：均值约170–180ms、SD约40ms、CV≥0.20，覆盖人手较短与较长的跳点按。
+    jump_tap: BoundedBeta = BoundedBeta(0.080, 0.270, 2.0, 2.15)
     jump_tap_tempo_gain: float = 0.05
+    # down 键（下跳）按住：旧值约0.38s±15%实测CV仅0.067；放宽到计划0.30–0.80s，均值约0.46s、CV约0.22。
+    down_hold: BoundedBeta = BoundedBeta(0.300, 0.800, 1.35, 2.80)
+    down_hold_tempo_gain: float = 0.05
     # 组合键相邻 key_down 错开：有界偏斜，约20ms附近更常见但覆盖10–35ms。
     chord_stagger: BoundedBeta = BoundedBeta(0.010, 0.035, 2.2, 3.0)
     chord_tempo_gain: float = 0.04
@@ -67,7 +71,7 @@ class TimingProfile:
     align_soft_cap: BoundedBeta = BoundedBeta(0.78, 1.00, 2.0, 1.6)
 
     def __post_init__(self) -> None:
-        for name in ("attack_pulse_tempo_gain", "jump_tap_tempo_gain", "chord_tempo_gain"):
+        for name in ("attack_pulse_tempo_gain", "jump_tap_tempo_gain", "down_hold_tempo_gain", "chord_tempo_gain"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"TimingProfile.{name} 必须是非负有限数")
@@ -140,6 +144,8 @@ class MotorTimingModel:
             return self._sample_channel(channel, self.profile.attack_pulse, self.profile.attack_pulse_tempo_gain)
         if channel == "jump_tap":
             return self._sample_channel(channel, self.profile.jump_tap, self.profile.jump_tap_tempo_gain)
+        if channel == "down_hold":
+            return self._sample_channel(channel, self.profile.down_hold, self.profile.down_hold_tempo_gain)
         if channel == "chord_stagger":
             return self._sample_channel(channel, self.profile.chord_stagger, self.profile.chord_tempo_gain)
         raise ValueError(f"未知 TimingProfile 通道 {channel!r}")
@@ -149,6 +155,9 @@ class MotorTimingModel:
 
     def sample_jump_tap(self) -> float:
         return self.sample("jump_tap")
+
+    def sample_down_hold(self) -> float:
+        return self.sample("down_hold")
 
     def sample_chord_stagger(self) -> float:
         return self.sample("chord_stagger")
