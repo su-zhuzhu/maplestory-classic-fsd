@@ -83,7 +83,7 @@ class RopeLearningRoundTripTests(unittest.TestCase):
             store = RopeLearningStore(path, "魔法密林北郊", demo_ropes(), NavigatorConfig(), now_fn=fixed_now)
             self.assertEqual(store.warnings, [])
             self.assertTrue(store.save(learner, planner, bias), store.last_save_error)
-            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["魔法密林北郊.json"])
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["魔法密林北郊.html", "魔法密林北郊.json"])
             doc = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual((doc["version"], doc["kind"], doc["map_name"]), (ROPE_LEARNING_VERSION, ROPE_LEARNING_KIND, "魔法密林北郊"))
             self.assertEqual(doc["updated_at"], "2026-12-26T12:00:00+08:00")

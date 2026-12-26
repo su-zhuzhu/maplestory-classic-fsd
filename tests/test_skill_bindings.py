@@ -127,7 +127,7 @@ class PerSkillProfileTests(unittest.TestCase):
             self.assertTrue(g1.save(), g1.last_save_error)
             self.assertTrue(g2.save(), g2.last_save_error)
             self.assertEqual(sorted(p.name for p in skills.iterdir()),
-                             ["普通攻击.jpg", "普通攻击.json", "魔法双击.jpg", "魔法双击.json"])
+                             ["普通攻击.html", "普通攻击.jpg", "普通攻击.json", "魔法双击.html", "魔法双击.jpg", "魔法双击.json"])
             d1 = json.loads(j1.read_text(encoding="utf-8"))
             d2 = json.loads(j2.read_text(encoding="utf-8"))
             self.assertEqual((d1["skill"], d2["skill"]), ("普通攻击", "魔法双击"))
@@ -153,7 +153,9 @@ class PerSkillProfileTests(unittest.TestCase):
             self.assertEqual(g.preview_path, pp)
             self.assertEqual(pp.name, "火.球.jpg")
             self.assertTrue(g.save(), g.last_save_error)
-            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["火.球.jpg", "火.球.json"])
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["火.球.html", "火.球.jpg", "火.球.json"])
+            self.assertEqual(g.report_path, Path(td) / "火.球.html")
+            self.assertIn("火.球 · 技能命中范围报告", g.report_path.read_text(encoding="utf-8"))
             # 默认配置是内存模式，不再有隐式 data/hit_rate_grid.json。
             default = HitRateConfig()
             self.assertIsNone(default.persist_path)

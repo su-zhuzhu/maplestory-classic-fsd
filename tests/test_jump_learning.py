@@ -469,7 +469,7 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual((by_key[("p10", "p8", DIR_LEFT, b.x_mm)]["success"], by_key[("p10", "p8", DIR_LEFT, b.x_mm)]["fail"]), (0, 1))
             self.assertEqual((by_key[("p10", "p9", DIR_RIGHT, c.x_mm)]["success"], by_key[("p10", "p9", DIR_RIGHT, c.x_mm)]["fail"]), (0, 1))
             self.assertEqual(store.data.summary(), "arms_tried=3 arms_proven=1 successes=2 fails=2")
-            self.assertEqual([p.name for p in Path(td).iterdir()], [path.name], "原子写不得残留临时文件")
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), sorted([path.name, path.with_suffix(".html").name]), "原子写生成JSON+HTML且不残留临时文件")
 
             # run2：新 Store/learner 从磁盘恢复；上次的 last_failed 不恢复，但历史计数直接决定首选 a。
             store2 = self._store(path, md, planner.edges)
@@ -570,7 +570,7 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual((store.save_successes, store.save_attempts), (1, 2))
             self.assertIn("disk full", store.last_save_error or "")
             self.assertEqual(path.read_text(encoding="utf-8"), old_text, "写盘失败必须保留旧档案完整")
-            self.assertEqual([p.name for p in Path(td).iterdir()], [path.name], "失败后不得残留临时文件")
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), sorted([path.name, path.with_suffix(".html").name]), "失败后保留旧JSON/旧HTML且不残留临时文件")
             self.assertEqual(learner.stats(a), (1, 0), "内存学习不受写盘失败影响")
             self.assertEqual(learner.stats(b), (0, 1))
             # 下一次成功保存把内存最新计数写入，旧档案从未被半写。

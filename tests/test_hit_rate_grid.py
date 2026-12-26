@@ -81,10 +81,19 @@ class HitRateGridTests(unittest.TestCase):
             g.record(60.0, 0.0, hit=False)
             g.record(140.0, 45.0, hit=True)
             self.assertEqual(g.preview_path, path.with_suffix(".jpg"))
+            self.assertEqual(g.report_path, path.with_suffix(".html"))
             self.assertTrue(g.save(), g.last_save_error)
-            # JSON 成功落盘的同一次 save 必须同步生成同名 JPG 技能范围预览，且不留临时文件。
+            # JSON 成功落盘的同一次 save 必须同步生成同名 JPG 预览与单文件中文 HTML 热力图，且不留临时文件。
             jpg = path.with_suffix(".jpg")
-            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["grid.jpg", "grid.json"])
+            html_path = path.with_suffix(".html")
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["grid.html", "grid.jpg", "grid.json"])
+            html = html_path.read_text(encoding="utf-8")
+            self.assertTrue(html.startswith("<!DOCTYPE html>") and html.rstrip().endswith("</html>"))
+            # 同一份快照：保存时配置阈值 6；2 次尝试的那格不够靠谱，1 次的那格也不够。
+            self.assertIn("reliable_min_attempts = 6", html)
+            self.assertIn("命中 2 次 ÷ 出手 3 次 · 共记录 2 个格子", html)  # 卡片：2 次命中共 3 次出手
+            self.assertIn(">0 格<", html)
+            self.assertIn("近期命中率：暂无法计算（无时间序列）", html)
             raw_jpg = jpg.read_bytes()
             self.assertTrue(raw_jpg.startswith(b"\xff\xd8\xff") and raw_jpg.endswith(b"\xff\xd9"))
             from PIL import Image
@@ -108,7 +117,11 @@ class HitRateGridTests(unittest.TestCase):
             g0 = HitRateGrid(HitRateConfig(persist_path=empty_json, reliable_min_attempts=3), load=False)
             self.assertTrue(g0.save(), g0.last_save_error)
             jpg0 = empty_json.with_suffix(".jpg")
-            self.assertTrue(jpg0.is_file() and empty_json.is_file())
+            html0 = empty_json.with_suffix(".html")
+            self.assertTrue(jpg0.is_file() and html0.is_file() and empty_json.is_file())
+            first_html = html0.read_text(encoding="utf-8")
+            self.assertIn("还没有任何命中范围记录", first_html)
+            self.assertIn("reliable_min_attempts = 3", first_html)
             with Image.open(jpg0) as im:
                 im.verify()
             first_bytes = jpg0.read_bytes()
@@ -122,7 +135,12 @@ class HitRateGridTests(unittest.TestCase):
             second_bytes = jpg0.read_bytes()
             self.assertNotEqual(second_bytes, first_bytes, "每次 JSON 写入都应刷新 JPG 内容")
             self.assertTrue(second_bytes.startswith(b"\xff\xd8\xff"))
-            self.assertEqual(sorted(p.name for p in jpg0.parent.iterdir()), ["hit_rate_grid.jpg", "hit_rate_grid.json"])
+            self.assertEqual(sorted(p.name for p in jpg0.parent.iterdir()), ["hit_rate_grid.html", "hit_rate_grid.jpg", "hit_rate_grid.json"])
+            second_html = html0.read_text(encoding="utf-8")
+            self.assertNotEqual(second_html, first_html, "每次 JSON 写入都应刷新 HTML 内容")
+            self.assertIn("共记录 3 个格子", second_html)
+            self.assertIn(">1 格<", second_html)  # 3/3 的那一格达到 reliable_min=3
+            self.assertIn("reliable_min_attempts = 3", second_html)
             self.assertEqual(json.loads(empty_json.read_text(encoding="utf-8"))["cells"][0]["attempts"], 3)
 
     def test_preview_failure_reports_error_but_keeps_valid_json_and_memory_only_writes_nothing(self):
@@ -138,11 +156,50 @@ class HitRateGridTests(unittest.TestCase):
             self.assertTrue(path.is_file(), "JPG 失败不应回滚已经原子写好的 JSON")
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["cells"][0]["hits"], 1)
             self.assertFalse(path.with_suffix(".jpg").exists())
+            # JPG 失败不阻断独立的 HTML 报告，也不删除已经落盘的合法 JSON。
+            self.assertTrue(path.with_suffix(".html").is_file())
+            self.assertIn("共记录 1 个格子", path.with_suffix(".html").read_text(encoding="utf-8"))
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["hit_rate_grid.html", "hit_rate_grid.json"])
             with tempfile.TemporaryDirectory() as td2:
                 mem = HitRateGrid(HitRateConfig(persist_path=None), load=False)
                 self.assertIsNone(mem.preview_path)
+                self.assertIsNone(mem.report_path)
                 self.assertTrue(mem.save())
                 self.assertEqual(list(Path(td2).iterdir()), [])
+
+    def test_html_failure_reports_error_but_keeps_json_and_jpg_and_refreshes_only_from_new_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "skills.v2.json"
+            g = HitRateGrid(HitRateConfig(persist_path=path, reliable_min_attempts=2), load=False)
+            g.record(30.0, -5.0, hit=True)
+            g.record(32.0, -3.0, hit=True)  # 同一格累计 2/2，达到 reliable_min=2
+            self.assertTrue(g.save(), g.last_save_error)
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["skills.v2.html", "skills.v2.jpg", "skills.v2.json"])
+            old_html = path.with_name("skills.v2.html").read_text(encoding="utf-8")
+            self.assertIn("共记录 1 个格子", old_html)
+            g.record(50.0, 5.0, hit=False)
+            import hit_rate_report
+            with mock.patch.object(hit_rate_report, "render_hit_report_html", side_effect=RuntimeError("html jam")):
+                self.assertFalse(g.save())
+            self.assertIn("HTML 热力图报告生成失败", g.last_save_error)
+            self.assertIn("html jam", g.last_save_error)
+            self.assertNotIn("JPG 预览生成失败", g.last_save_error)
+            # 新 JSON 与 JPG 照常更新；失败的 HTML 保留上一版，不被半成品覆盖，也不留临时文件。
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["cells"]), 2)
+            self.assertEqual(sum(c["attempts"] for c in doc["cells"]), 3)
+            self.assertTrue(path.with_name("skills.v2.jpg").is_file())
+            self.assertEqual(path.with_name("skills.v2.html").read_text(encoding="utf-8"), old_html)
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["skills.v2.html", "skills.v2.jpg", "skills.v2.json"])
+            # 下次成功保存必须刷新 HTML 为最新网格并清除旧错误。
+            with mock.patch.object(hit_rate_report, "render_hit_report_html", wraps=hit_rate_report.render_hit_report_html):
+                self.assertTrue(g.save(), g.last_save_error)
+            self.assertIsNone(g.last_save_error)
+            new_html = path.with_name("skills.v2.html").read_text(encoding="utf-8")
+            self.assertNotEqual(new_html, old_html)
+            self.assertIn("共记录 2 个格子", new_html)
+            self.assertIn(">1 格<", new_html)
+            self.assertIn("命中 2 次 · 打空 1 次", new_html)
 
     def test_config_validation(self):
         with self.assertRaises(ValueError):

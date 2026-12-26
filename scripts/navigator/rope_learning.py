@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 from .config import NavigatorConfig
 from .rope_launch import ROPE_HOLD_BUCKETS, RopeLaunchLearner, RopePulsePlanner, normalize_launch_state
+from .rope_report import render_rope_report, write_rope_report
 
 
 ROPE_LEARNING_VERSION = 1
@@ -201,8 +202,11 @@ def save_document(path: str | Path, data: RopeLearningData, *, map_name: str, ro
         now = now_fn() if now_fn is not None else datetime.now().astimezone()
         if now.tzinfo is None:
             now = now.astimezone()
-        doc = _to_document(data, map_name, ropes, now.isoformat(timespec="seconds"))
+        rope_list = tuple(ropes)
+        doc = _to_document(data, map_name, rope_list, now.isoformat(timespec="seconds"))
         payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+        # 报告与 JSON 使用同一份即将落盘的文档；先在内存渲染，失败时不写任何文件。
+        report_html = render_rope_report(doc, [str(r.id) for r in rope_list])
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False,
                                          prefix=path.name + ".", suffix=".tmp", newline="\n") as fh:
@@ -212,6 +216,8 @@ def save_document(path: str | Path, data: RopeLearningData, *, map_name: str, ro
             tmp = Path(fh.name)
         tmp.replace(path)
         tmp = None
+        # JSON 是源数据；HTML 是同一文档的派生只读报告，与 JSON 同目录同名 .html，原子替换。
+        write_rope_report(path, doc, html=report_html)
         return None
     except Exception as exc:
         return f"{type(exc).__name__}: {exc}"

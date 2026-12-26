@@ -27,6 +27,7 @@ from typing import Any, Callable
 from humanlike_control import DIR_LEFT, DIR_RIGHT
 
 from .constants import JUMP_UP
+from .jump_report import render_jump_report, write_jump_report
 
 
 JUMP_LEARNING_VERSION = 1
@@ -388,6 +389,8 @@ def save_document(path: str | Path, data: JumpLearningData, *, map_name: str, pl
         doc = _to_document(data, map_name=map_name, platforms=platforms, edges=edges,
                            updated_at=now.isoformat(timespec="seconds"))
         payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+        # 与 JSON 同源渲染单文件报告；生成失败时不落 JSON，避免两者不一致。
+        report_html = render_jump_report(doc)
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False,
                                          prefix=path.name + ".", suffix=".tmp", newline="\n") as fh:
@@ -397,6 +400,7 @@ def save_document(path: str | Path, data: JumpLearningData, *, map_name: str, pl
             tmp = Path(fh.name)
         tmp.replace(path)
         tmp = None
+        write_jump_report(path, doc, html=report_html)
         return None
     except Exception as exc:
         return f"{type(exc).__name__}: {exc}"

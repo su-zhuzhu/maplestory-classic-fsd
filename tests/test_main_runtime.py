@@ -336,7 +336,7 @@ class MainRuntimeWiringTests(unittest.TestCase):
             rc, log, ex, _loops = self._run(use_real_grid=True, skills_dir=skills, max_loops=8)
             self.assertEqual(rc, 0)
             self.assertEqual({ev.key for ev in ex.d_down_events}, {"a"})
-            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["普通攻击.jpg", "普通攻击.json"])
+            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["普通攻击.html", "普通攻击.jpg", "普通攻击.json"])
             import json
             doc = json.loads((skills / "普通攻击.json").read_text(encoding="utf-8"))
             self.assertEqual(doc["skill"], "普通攻击")
@@ -359,7 +359,7 @@ class MainRuntimeWiringTests(unittest.TestCase):
             self.assertEqual([keys for k, keys, _ in ex.started if k == "attack"], [("d",)])
             self.assertIn("当前生效技能：key='d' skill='魔法双击' ratio=100", log)
             self.assertIn("ACTION ATTACK(skill=魔法双击,key=d)", log)
-            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["魔法双击.jpg", "魔法双击.json"])
+            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["魔法双击.html", "魔法双击.jpg", "魔法双击.json"])
             self.assertEqual(json.loads((skills / "魔法双击.json").read_text(encoding="utf-8"))["skill"], "魔法双击")
             self.assertFalse((skills / "普通攻击.json").exists())
 
