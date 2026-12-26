@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 import math
+from pathlib import Path
 import random
 import statistics
 
@@ -27,6 +28,7 @@ from .map_data import MapData, Platform, Rope, resolve_rope_attachments
 from .observation import Decision, FightIntent, NavCommand, Observation
 from .routing import EdgePlan, TravelPlanner
 from .rope_launch import LaunchArm, RopeLaunchLearner, RopePulsePlanner, hold_range_for_bucket
+from .rope_learning import RopeLearningStore
 from .utility import MonsterCandidate, resolve_attack_direction
 from .world import WorldPos
 
@@ -36,7 +38,7 @@ class NavigationExecutor:
 
     def __init__(self, map_data: MapData, cfg: NavigatorConfig, *, planner: TravelPlanner,
                  hcfg: HumanlikeConfig | None = None, rng: random.Random | None = None,
-                 composer: MotionComposer | None = None) -> None:
+                 composer: MotionComposer | None = None, rope_profile_path: str | Path | None = None) -> None:
         md = map_data or MapData()
         self.cfg = cfg
         self.platforms: tuple[Platform, ...] = tuple(md.platforms)
@@ -50,13 +52,19 @@ class NavigationExecutor:
         self._token = 0
         self.events: list[str] = []
         self.attack_eligibility = None      # Navigator 注入：decider.execution_attack_eligible(dx,dy)->bool
-        # 抓上后的在线反校准样本（本次运行内保留；不改地图 JSON / 不随暂停重置）
+        # 抓上后的在线反校准原始样本只属本次运行；已通过门限的 bias 可随独立学习档案恢复。
         self._rope_calib_samples: dict[str, list[float]] = {}
         self._rope_calib_last_x: dict[str, float] = {}
         self._rope_calib_bias: dict[str, float] = {}
-        # 扫掠站位/时长档的运行内成功率学习 + 脉冲位移增益估计（暂停/重同步保留，新进程重置；不写地图）
+        # 长期学习：抓绳臂成功率、脉冲位移增益、保守绳心偏差；rope_profile_path=None 时纯内存（测试/debug）。
         self._rope_launch = RopeLaunchLearner(self.rng)
         self._rope_pulse = RopePulsePlanner(rng=self.rng, humanize_strength=float(self.hcfg.humanize_strength))
+        self._rope_store: RopeLearningStore | None = None
+        self._last_rope_save_warn: str | None = None
+        if rope_profile_path is not None:
+            store = RopeLearningStore(rope_profile_path, Path(rope_profile_path).stem, self.ropes, self.cfg)
+            store.restore_into(self._rope_launch, self._rope_pulse, self._rope_calib_bias)
+            self._rope_store = store
         self.reset()
 
     # ================================================================== 生命周期
@@ -198,8 +206,38 @@ class NavigationExecutor:
     def token(self) -> int:
         return self._token
 
-    def _emit(self, message: str) -> None:
-        self.events.append(format_log_line("nav", "INFO", message))
+    def _emit(self, message: str, level: str = "INFO") -> None:
+        self.events.append(format_log_line("nav", level, message))
+
+    # ------------------------------------------------------------------ 爬绳学习档案（只读诊断 / 即时原子保存）
+    @property
+    def rope_profile_path(self) -> Path | None:
+        return None if self._rope_store is None else self._rope_store.path
+
+    @property
+    def rope_learning_summary(self) -> str | None:
+        return None if self._rope_store is None else self._rope_store.data.summary()
+
+    @property
+    def rope_learning_warnings(self) -> tuple[str, ...]:
+        return () if self._rope_store is None else tuple(self._rope_store.warnings)
+
+    @property
+    def rope_learning_save_error(self) -> str | None:
+        return None if self._rope_store is None else self._rope_store.last_save_error
+
+    def _persist_rope_learning(self, reason: str) -> bool:
+        store = self._rope_store
+        if store is None:
+            return True
+        if store.save(self._rope_launch, self._rope_pulse, self._rope_calib_bias):
+            self._last_rope_save_warn = None
+            return True
+        error = store.last_save_error or "unknown"
+        if self._last_rope_save_warn != error:
+            self._last_rope_save_warn = error
+            self._emit(f"ROPE_LEARNING_SAVE_FAILED reason={reason} path={store.path} error={error} -> 内存学习继续，不改地图JSON", "WARN")
+        return False
 
     # ------------------------------------------------------------------ 只读执行状态
     @property
@@ -1632,9 +1670,14 @@ class NavigationExecutor:
         if abs(bias) > float(cfg.rope_calib_max_abs_mm) + _EPS:
             return
         old = float(self._rope_calib_bias.get(rid, 0.0))
-        self._rope_calib_bias[rid] = bias
         if abs(bias - old) > 1e-9:
-            self._emit(f"ROPE_CALIB_UPDATED rope={rid} bias={bias:+.3f}mm effective_x={float(rope.x) + bias:.2f} -> 仅本次运行内生效，不改地图JSON")
+            self._rope_calib_bias[rid] = bias
+            if self._rope_store is not None:
+                saved = self._persist_rope_learning("calibration_bias")
+                tail = "已保存到独立 rope_learning 学习档案，不改地图JSON" if saved else "写盘失败，仅本次运行内生效，不改地图JSON"
+            else:
+                tail = "仅本次运行内生效（未配置学习档案），不改地图JSON"
+            self._emit(f"ROPE_CALIB_UPDATED rope={rid} bias={bias:+.3f}mm effective_x={float(rope.x) + bias:.2f} -> {tail}")
 
     def _issue_align_hold(self, direction: str, now: float, wx: float) -> NavCommand:
         cmd = self._make_command("CLIMB_ALIGN", self._dir_timeline(direction, "rope_align_hold"))
@@ -1763,6 +1806,7 @@ class NavigationExecutor:
             return self._finish_grab_failure(now)
         # 对准失败也是一次抓绳尝试：记账、消耗同一重试预算；先不冷却，换站位/时长档继续。
         self._rope_launch.record_miss(str(rope.id), arm)
+        self._persist_rope_learning("launch_miss")
         self._grab_failures += 1
         retries = int(cfg.rope_grab_retries)
         max_attempts = 1 + retries
@@ -1875,7 +1919,10 @@ class NavigationExecutor:
             sign = self._stage_pulse_sign
             moved_mm = abs(wx - float(start_x)) if start_x is not None else 0.0
             if duration is not None and sign is not None and start_x is not None:
+                updates_before = self._rope_pulse.updates(int(sign))
                 self._rope_pulse.observe(int(sign), float(duration), moved_mm)
+                if self._rope_pulse.updates(int(sign)) != updates_before:
+                    self._persist_rope_learning("pulse_gain")
                 self._stage_prev_duration = float(duration)
                 self._stage_prev_move_mm = float(moved_mm)
                 self._stage_prev_direction_sign = int(sign)
@@ -2315,6 +2362,7 @@ class NavigationExecutor:
                         if self._climb_mode == "SWEEP" and self._stage_arm is not None and not self._stage_success_recorded:
                             arm = self._stage_arm
                             self._rope_launch.record_success(str(rope.id), arm)
+                            self._persist_rope_learning("launch_success")
                             self._stage_success_recorded = True
                             sc, fc = self._rope_launch.stats(str(rope.id), arm)
                             arm_txt = f" arm_success={arm.label()} stats={sc}/{sc + fc}"
@@ -2371,6 +2419,7 @@ class NavigationExecutor:
             if self._stage_arm is not None:
                 arm = self._stage_arm
                 self._rope_launch.record_miss(str(rope.id), arm)
+                self._persist_rope_learning("launch_miss")
                 sc, fc = self._rope_launch.stats(str(rope.id), arm)
                 arm_txt = f" arm={arm.label()} arm_stats={sc}/{sc + fc}"
             self._emit(

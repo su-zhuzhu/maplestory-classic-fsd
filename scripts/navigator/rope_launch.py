@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 import random
@@ -34,8 +35,89 @@ def hold_range_for_bucket(lo_sec: float, hi_sec: float, bucket: int, buckets: in
     return lo + span * b, lo + span * (b + 1)
 
 
+ROPE_HOLD_BUCKETS = 3       # 与 execution._issue_sweep / hold_range_for_bucket 的短/中/长三档一致
+
+
+def _nonneg_int(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return int(value)
+
+
+def normalize_launch_state(state, *, allowed_rope_ids=None, allowed_gaps_mm=None,
+                           bucket_count: int | None = None) -> tuple[dict, list[str]]:
+    """把持久化/导出的抓绳臂计数规整为可安全恢复的纯 JSON 状态；非法条目跳过并给可读警告。"""
+    warnings: list[str] = []
+    empty = {"arms": [], "mirror_proven": []}
+    if state is None:
+        return empty, warnings
+    if not isinstance(state, Mapping):
+        return empty, ["launch 不是对象，已忽略抓绳臂学习"]
+    raw_arms = state.get("arms", [])
+    if not isinstance(raw_arms, list):
+        warnings.append("launch.arms 不是列表，已忽略抓绳臂学习")
+        raw_arms = []
+    allowed_ids = None if allowed_rope_ids is None else {str(v) for v in allowed_rope_ids}
+    allowed_gaps = None if allowed_gaps_mm is None else tuple(round(float(v), 3) for v in allowed_gaps_mm)
+    max_buckets = int(bucket_count) if bucket_count is not None else int(ROPE_HOLD_BUCKETS)
+    merged: dict[tuple[str, int, float, int], list[int]] = {}
+    for index, item in enumerate(raw_arms):
+        if not isinstance(item, Mapping):
+            warnings.append(f"launch.arms[{index}] 不是对象，已跳过")
+            continue
+        rid = item.get("rope_id")
+        if not isinstance(rid, str) or not rid:
+            warnings.append(f"launch.arms[{index}].rope_id 非法，已跳过")
+            continue
+        if allowed_ids is not None and rid not in allowed_ids:
+            warnings.append(f"launch.arms[{index}] 的绳索 {rid!r} 不属于当前地图，已忽略")
+            continue
+        side_raw = item.get("side")
+        if isinstance(side_raw, bool) or not isinstance(side_raw, int) or side_raw not in (-1, 1):
+            warnings.append(f"launch.arms[{index}] 的 side 必须为 -1/+1，已跳过")
+            continue
+        gap_raw = item.get("gap_mm")
+        if isinstance(gap_raw, bool) or not isinstance(gap_raw, (int, float)):
+            warnings.append(f"launch.arms[{index}] 的 gap_mm 非法，已跳过")
+            continue
+        gap_f = float(gap_raw)
+        if not math.isfinite(gap_f) or gap_f <= 0.0:
+            warnings.append(f"launch.arms[{index}] 的 gap_mm 必须是有限正数，已跳过")
+            continue
+        gap = round(gap_f, 3)
+        if allowed_gaps is not None and not any(abs(gap - g) <= 1e-9 for g in allowed_gaps):
+            warnings.append(f"launch.arms[{index}] 的 gap_mm={gap} 不在当前候选格 {list(allowed_gaps)}，已忽略")
+            continue
+        bucket = _nonneg_int(item.get("hold_bucket"))
+        if bucket is None or bucket >= max_buckets:
+            warnings.append(f"launch.arms[{index}] 的 hold_bucket 必须是 0..{max_buckets - 1} 整数，已跳过")
+            continue
+        success = _nonneg_int(item.get("success"))
+        fail = _nonneg_int(item.get("fail"))
+        if success is None or fail is None:
+            warnings.append(f"launch.arms[{index}] 的 success/fail 必须是非负整数，已跳过")
+            continue
+        counts = merged.setdefault((rid, side_raw, gap, bucket), [0, 0])
+        counts[0] += success
+        counts[1] += fail
+    arms = [{"rope_id": rid, "side": side, "gap_mm": gap, "hold_bucket": bucket,
+             "success": int(counts[0]), "fail": int(counts[1])}
+            for (rid, side, gap, bucket), counts in sorted(merged.items())]
+    raw_mirror = state.get("mirror_proven", [])
+    mirror: set[str] = set()
+    if not isinstance(raw_mirror, list):
+        warnings.append("launch.mirror_proven 不是列表，已忽略")
+    else:
+        for value in raw_mirror:
+            if isinstance(value, str) and value and (allowed_ids is None or value in allowed_ids):
+                mirror.add(value)
+            else:
+                warnings.append(f"launch.mirror_proven 条目 {value!r} 非法或不属于当前地图，已忽略")
+    return {"arms": arms, "mirror_proven": sorted(mirror)}, warnings
+
+
 class RopeLaunchLearner:
-    """运行内轻量 Beta-Bernoulli 成功统计 + 宽侧优先/失败换档换侧策略。"""
+    """运行内轻量 Beta-Bernoulli 成功统计 + 宽侧优先/失败换档换侧策略（可选外部持久化状态导入导出）。"""
 
     def __init__(self, rng: random.Random | None = None) -> None:
         self.rng = rng if rng is not None else random.Random()
@@ -44,6 +126,26 @@ class RopeLaunchLearner:
         self._last_failed: dict[str, LaunchArm] = {}
         self._primary_side: dict[str, int] = {}
         self._mirror_proven: set[str] = set()      # 镜像侧曾成功过：之后不必等宽侧再次连败才允许使用
+
+    def export_state(self) -> dict:
+        """导出长期学习：统计臂计数 + mirror_proven；不含 last_failed/streak 等瞬态。"""
+        arms = [{"rope_id": rid, "side": int(side), "gap_mm": round(float(gap), 3), "hold_bucket": int(bucket),
+                 "success": int(counts[0]), "fail": int(counts[1])}
+                for (rid, side, gap, bucket), counts in sorted(self._stats.items())]
+        return {"arms": arms, "mirror_proven": sorted(self._mirror_proven)}
+
+    def restore_state(self, state, *, allowed_rope_ids=None, allowed_gaps_mm=None,
+                      bucket_count: int | None = None) -> list[str]:
+        """从导出/JSON状态恢复；覆盖旧学习并清空本次的瞬态 streak/last_failed/primary_side。返回忽略警告。"""
+        clean, warnings = normalize_launch_state(state, allowed_rope_ids=allowed_rope_ids,
+                                                 allowed_gaps_mm=allowed_gaps_mm, bucket_count=bucket_count)
+        self._stats = {(a["rope_id"], a["side"], a["gap_mm"], a["hold_bucket"]): [a["success"], a["fail"]]
+                       for a in clean["arms"]}
+        self._mirror_proven = set(clean["mirror_proven"])
+        self._last_failed = {}
+        self._primary_fail_streak = {}
+        self._primary_side = {}
+        return warnings
 
     def _key(self, rope_id: str, arm: LaunchArm) -> tuple[str, int, float, int]:
         return (str(rope_id), int(arm.side), round(float(arm.gap_mm), 3), int(arm.hold_bucket))
@@ -151,6 +253,7 @@ class RopePulsePlanner:
         self.rng = rng if rng is not None else random.Random()
         g = max(0.5, float(initial_gain_mm_s))
         self._gain = {-1: g, 1: g}
+        self._updates = {-1: 0, 1: 0}
         s = float(humanize_strength)
         if not math.isfinite(s) or not (0.0 <= s <= 1.0):
             raise ValueError("humanize_strength 必须在0..1")
@@ -161,6 +264,54 @@ class RopePulsePlanner:
     def gain(self, direction_sign: int) -> float:
         return float(self._gain.get(-1 if int(direction_sign) < 0 else 1, 6.5))
 
+    def updates(self, direction_sign: int) -> int:
+        return int(self._updates.get(-1 if int(direction_sign) < 0 else 1, 0))
+
+    def export_state(self) -> dict:
+        return {"gains_mm_s": {"-1": float(self._gain[-1]), "1": float(self._gain[1])},
+                "updates": {"-1": int(self._updates[-1]), "1": int(self._updates[1])}}
+
+    def restore_state(self, state) -> list[str]:
+        """恢复方向增益与更新次数；仅接受 [0.5,20]mm/s 的有限 gain 和非负整数次数，非法项保留初值。"""
+        warnings: list[str] = []
+        if state is None:
+            self._updates = {-1: 0, 1: 0}
+            return warnings
+        if not isinstance(state, Mapping):
+            self._updates = {-1: 0, 1: 0}
+            return ["pulse 不是对象，已保留脉冲增益初值"]
+        gains_raw = state.get("gains_mm_s", {})
+        updates_raw = state.get("updates", {})
+        if not isinstance(gains_raw, Mapping):
+            warnings.append("pulse.gains_mm_s 不是对象，已保留脉冲增益初值")
+            gains_raw = {}
+        if not isinstance(updates_raw, Mapping):
+            warnings.append("pulse.updates 不是对象，已按0次更新处理")
+            updates_raw = {}
+        gains = {-1: float(self._gain[-1]), 1: float(self._gain[1])}
+        updates = {-1: 0, 1: 0}
+        for sign, key in ((-1, "-1"), (1, "1")):
+            if key in gains_raw or sign in gains_raw:
+                raw = gains_raw.get(key, gains_raw.get(sign))
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    warnings.append(f"pulse.gain[{key}] 非数值，已保留初值")
+                else:
+                    value = float(raw)
+                    if not math.isfinite(value) or not (0.5 - 1e-12 <= value <= 20.0 + 1e-12):
+                        warnings.append(f"pulse.gain[{key}]={raw!r} 越界[0.5,20]或非有限，已保留初值")
+                    else:
+                        gains[sign] = max(0.5, min(20.0, value))
+            if key in updates_raw or sign in updates_raw:
+                raw_u = updates_raw.get(key, updates_raw.get(sign))
+                count = _nonneg_int(raw_u)
+                if count is None:
+                    warnings.append(f"pulse.updates[{key}] 必须是非负整数，已按0处理")
+                else:
+                    updates[sign] = count
+        self._gain = gains
+        self._updates = updates
+        return warnings
+
     def observe(self, direction_sign: int, duration_sec: float, moved_mm: float) -> float:
         """一次脉冲从按下前到完全停稳的实际位移；更新该方向的指数滑动增益。无位移不更新。"""
         d = float(duration_sec)
@@ -170,6 +321,7 @@ class RopePulsePlanner:
         key = -1 if int(direction_sign) < 0 else 1
         measured = max(0.5, min(20.0, m / d))
         self._gain[key] = 0.62 * self._gain[key] + 0.38 * measured
+        self._updates[key] += 1
         return self._gain[key]
 
     def plan_duration(self, remaining_mm: float, direction_sign: int, *, min_sec: float, max_sec: float,

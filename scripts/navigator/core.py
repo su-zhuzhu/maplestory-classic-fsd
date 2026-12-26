@@ -9,6 +9,7 @@ UtilityDecider 每拍只读 HitRateGrid 的后验均值/UCB。本类不保留任
 """
 from __future__ import annotations
 
+from pathlib import Path
 import random
 
 from humanlike_control import DIR_LEFT, DIR_RIGHT, HumanlikeConfig, MotionComposer
@@ -31,7 +32,7 @@ class Navigator:
 
     def __init__(self, map_data: MapData | None = None, *, grid: HitRateGrid | None = None,
                  hcfg: HumanlikeConfig | None = None, config: NavigatorConfig | None = None,
-                 rng: random.Random | None = None) -> None:
+                 rng: random.Random | None = None, rope_profile_path: str | Path | None = None) -> None:
         md = map_data or MapData()
         self.platforms: tuple[Platform, ...] = tuple(md.platforms)
         self.ropes: tuple[Rope, ...] = tuple(md.ropes)
@@ -43,7 +44,8 @@ class Navigator:
         self.composer = MotionComposer(self.hcfg, self.rng)
         self.planner = TravelPlanner(md, self.cfg, self.rng)
         self.decider = UtilityDecider(self.grid, self.cfg, md, planner=self.planner)
-        self.executor = NavigationExecutor(md, self.cfg, planner=self.planner, hcfg=self.hcfg, rng=self.rng, composer=self.composer)
+        self.executor = NavigationExecutor(md, self.cfg, planner=self.planner, hcfg=self.hcfg, rng=self.rng,
+                                           composer=self.composer, rope_profile_path=rope_profile_path)
         # 执行层 D 前方向重校验与采样层共用决策层的 Attack 资格（包络/均值/未知格限制）。
         self.executor.attack_eligibility = self.decider.execution_attack_eligible
         self._events: list[str] = []

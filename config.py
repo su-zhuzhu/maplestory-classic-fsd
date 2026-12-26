@@ -19,6 +19,7 @@ ASSETS_DIR = PROJECT_ROOT / "assets"          # 运行时静态素材目录（�
 DATA_DIR = PROJECT_ROOT / "data"              # 运行期学习/持久化数据（data/maps 地图、学习账本等）
 MODELS_DIR = PROJECT_ROOT / "models"          # ONNX 模型目录（视觉模型 models/mc_vision_v3s.onnx）
 SKILLS_DIR = DATA_DIR / "skills"             # 每个技能独立命中率档案：<技能名>.json 与同名 <技能名>.jpg
+ROPE_LEARNING_DIR = DATA_DIR / "rope_learning"  # 每张地图独立的爬绳学习档案：<地图名>.json（运行期生成，不改地图JSON）
 
 # -----------------------------------------------------------------------------
 # 0. 技能键盘绑定（scripts/skill_bindings.py 校验；main / debug / 预览共用）

@@ -49,7 +49,7 @@ from humanlike_timing import AttackRhythm  # noqa: E402
 from logger import get_logger  # noqa: E402
 from navigator import (  # noqa: E402
     Navigator, NavigatorConfig, Observation, NavCommand, MinimapYellowDotProvider, MapData, load_map,
-    classify_monsters, resolve_attack_direction, TEMP_PLATFORM_ID,
+    classify_monsters, resolve_attack_direction, TEMP_PLATFORM_ID, rope_profile_path,
 )
 from minimap_name import MinimapNameReader, resolve_existing_map  # noqa: E402
 
@@ -89,6 +89,17 @@ def _is_elevated() -> bool:
 def _new_patrol_rng():
     """导航随机源（系统熵）：绳冷却/抖动。离线测试可注入 random.Random(seed)。"""
     return random.Random()
+
+
+def _log_rope_learning_profile(nav: Navigator) -> None:
+    """启动/换图时打印爬绳学习档案路径、恢复摘要与忽略旧数据的警告；不写盘。"""
+    ex = getattr(nav, "executor", None)
+    path = getattr(ex, "rope_profile_path", None) if ex is not None else None
+    if path is None:
+        return
+    log.info(f"爬绳学习档案：{path} | {ex.rope_learning_summary}")
+    for warning in ex.rope_learning_warnings:
+        log.warn(f"爬绳学习档案警告：{warning}")
 
 
 def _dir_key(hcfg: HumanlikeConfig, direction: str) -> str:
@@ -176,7 +187,15 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
     except Exception as exc:
         log.info(f"平台地图加载失败：{type(exc).__name__}: {exc}")
         return 1
-    navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
+    explicit_profile_path = None
+    if not auto_map and effective_map is not None:
+        try:
+            explicit_profile_path = rope_profile_path(effective_map.stem, cfg.ROPE_LEARNING_DIR)
+        except Exception as exc:
+            log.warn(f"地图名 {effective_map.stem!r} 无法生成爬绳学习档案路径：{exc} -> 本次仅内存学习")
+    navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng(),
+                          rope_profile_path=explicit_profile_path)
+    _log_rope_learning_profile(navigator)
     world_provider = MinimapYellowDotProvider()
 
     # ---------------- 执行器作业模型：同一时刻只有一个动作在播放 ----------------
@@ -419,7 +438,14 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                         loaded = load_map(map_file)
                         map_data = loaded
                         effective_map = map_file
-                        navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng())
+                        try:
+                            detected_profile_path = rope_profile_path(str(_map_name or map_file.stem), cfg.ROPE_LEARNING_DIR)
+                        except Exception as exc:
+                            detected_profile_path = None
+                            log.warn(f"地图名 {_map_name!r} 无法生成爬绳学习档案路径：{exc} -> 本次仅内存学习")
+                        navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=_new_patrol_rng(),
+                                              rope_profile_path=detected_profile_path)
+                        _log_rope_learning_profile(navigator)
                         map_pending = False
                         if overlay_presenter is not None:
                             overlay_presenter.reset()
@@ -705,6 +731,17 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             pass
         if getattr(grid, "last_save_error", None):
             log.warn(f"结束时尚有学习进度未能写盘：{grid.last_save_error} -> 内存摘要可能比磁盘新；旧文件保持有效。")
+        try:
+            rope_ex = getattr(navigator, "executor", None)
+            rope_store = getattr(rope_ex, "_rope_store", None) if rope_ex is not None else None
+            if rope_store is not None:
+                rope_save_error = rope_ex.rope_learning_save_error
+                log.info(f"爬绳学习摘要：{rope_ex.rope_learning_summary} | saves={rope_store.save_successes}/{rope_store.save_attempts} "
+                         f"rope_profile_save_error={rope_save_error} 路径={rope_store.path}")
+                if rope_save_error:
+                    log.warn(f"爬绳学习档案最近一次写盘失败：{rope_save_error} -> 内存学习保留，旧文件仍有效。")
+        except Exception as exc:
+            log.warn(f"爬绳学习摘要输出失败：{type(exc).__name__}: {exc}")
         held_txt = executor.held_keys if executor is not None else "n/a"
         rel_txt = getattr(executor, "last_release_errors", ()) if executor is not None else ()
         log.info(f"残留按键={held_txt}；释放失败详情={list(rel_txt)}；退出码={rc}")
