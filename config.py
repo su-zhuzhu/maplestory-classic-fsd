@@ -140,3 +140,17 @@ TARGET_SWITCH_MIN_IMPROVEMENT_PX = 30.0   # 换怪防抖最小改进量（px）�
 PLATFORM_MAP_PATH = DATA_DIR / "platforms.json"   # 旧版固定路径（main 现默认按小地图地图名加载 data/maps/<地图名>.json；仅保留兼容）
 # 全局位置提供器默认 MinimapYellowDotProvider（只读小地图黄点）；其 ROI/HSV/世界标定在 navigator.MinimapCalibration。
 # 动作阈值集中在 navigator.NavigatorConfig；本节只放 main 注入的少量接线值。
+
+# -----------------------------------------------------------------------------
+# 8. 谎言探测仪停机保护 / 人工接管鸣笛（scripts/lie_detector.py、takeover_alarm.py、main.py）
+# -----------------------------------------------------------------------------
+# 实机录像离线标定：客户端1366x768；弹窗标题栏模板位于(461,190)，91个可见帧最低相关0.984，全录像非事件帧最高0.433。
+LIE_DETECTOR_ENABLED = True               # True=main 抓帧后最先运行保护检测；命中立即锁存停机、松键、循环鸣笛待人工确认
+LIE_DETECTOR_TEMPLATE_PATHS = (ASSETS_DIR / "lie_detector" / "title_full_med.png",)
+LIE_DETECTOR_SEARCH_ROI = (381, 110, 604, 184)  # 在客户端帧里的搜索窗 (x,y,w,h)：允许标题栏在标定位置附近±80px
+LIE_DETECTOR_THRESHOLD = 0.80             # 灰度归一化相关阈值；实测阴性最高0.433/阳性最低0.984，取0.80留足双侧安全余量
+LIE_DETECTOR_TEMPLATE_GRAY = True         # True=模板与搜索窗转灰度做 TM_CCOEFF_NORMED，抗亮度/对比度变化
+TAKEOVER_ALARM_AUDIO = ASSETS_DIR / "sound1.mp3"  # 用户提供的鸣笛音频，已复制进项目assets（不依赖Downloads）
+FFPLAY_PATH = r"C:\Program Files\ffmpeg\bin\ffplay.exe"  # MP3循环播放器；main 启动时预检
+TAKEOVER_ALARM_VOLUME = 100               # ffplay 音量0..100
+TAKEOVER_ACK_POLL_SEC = 0.03              # 等待人工按F12/控制台回车时的轮询间隔

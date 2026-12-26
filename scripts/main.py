@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 import random
 import sys
@@ -46,6 +47,8 @@ from skill_bindings import active_skill_binding, format_binding, format_bindings
 from hit_feedback import detect_hp_bars  # noqa: E402
 from humanlike_control import HumanlikeConfig, KeyTimeline, MotionComposer, DIR_LEFT, DIR_RIGHT  # noqa: E402
 from humanlike_timing import AttackRhythm  # noqa: E402
+from lie_detector import LieDetector, LieDetectorConfig  # noqa: E402
+from takeover_alarm import TakeoverAlarm  # noqa: E402
 from logger import get_logger  # noqa: E402
 from navigator import (  # noqa: E402
     Navigator, NavigatorConfig, Observation, NavCommand, MinimapYellowDotProvider, MapData, load_map,
@@ -80,6 +83,20 @@ class StopRun(Exception):
         super().__init__(reason)
         self.reason = reason
         self.code = code
+
+
+TAKEOVER_EXIT_CODE = 3                     # 谎言探测仪命中：锁存停机、鸣笛、人工确认后的专用退出码
+
+
+class ManualTakeoverRequired(StopRun):
+    """检测到谎言探测仪弹窗：立即跳出自动流程，锁存停机并交给人工接管；绝不自动恢复发键。"""
+    def __init__(self, detection, frame_at: float, frame_index: int) -> None:
+        score = float(getattr(detection, "score", 0.0))
+        bbox = getattr(detection, "bbox", None)
+        super().__init__(f"检测到谎言探测仪弹窗 score={score:.4f} bbox={bbox} frame={frame_index} -> 锁存停机", code=TAKEOVER_EXIT_CODE)
+        self.detection = detection
+        self.frame_at = float(frame_at)
+        self.frame_index = int(frame_index)
 
 
 def _is_elevated() -> bool:
@@ -122,7 +139,34 @@ def _print_pause() -> None:
         pass
 
 
+def _format_execution_duration(elapsed_sec: float) -> str:
+    """执行时长人性化：s→m→h→d，当前单位数值 >999 才进位到下一单位，最终保留一位小数。"""
+    try:
+        value = float(elapsed_sec)
+    except (TypeError, ValueError):
+        value = 0.0
+    if not math.isfinite(value) or value < 0.0:
+        value = 0.0
+    unit = "s"
+    for next_unit, factor in (("m", 60.0), ("h", 60.0), ("d", 24.0)):
+        if value <= 999.0:
+            break
+        value /= factor
+        unit = next_unit
+    return f"{value:.1f} {unit}"
+
+
 def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> int:
+    """统一出口计时：正常停止/F12/手动Ctrl+C/谎言探测仪接管退出/初始化失败/异常都打印实际执行时长。"""
+    started_at = time.perf_counter()
+    try:
+        return _run_live_impl(map_path, overlay=overlay)
+    finally:
+        elapsed_sec = max(0.0, time.perf_counter() - started_at)
+        log.info(f"已执行 {_format_execution_duration(elapsed_sec)}")
+
+
+def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False) -> int:
     log.info("启动 Utility 决策 + 原频率执行内核；持续运行不限时；只读画面+真实键盘；F12/Ctrl+C急停；不喝药/BUFF"
           + ("；--overlay 只读叠加层随主循环运行" if overlay else ""))
     # 绑定校验先于重模型/锚点初始化：坏配置不得加载学习档案或进入按键流程。
@@ -133,6 +177,25 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
         log.warn(f"技能按键绑定配置无效：{exc}")
         return 1
     log.info(f"技能绑定：{format_bindings(bindings)}")
+    # 谎言探测仪停机保护：启动前预检模板/音频/ffplay；保护资源缺失时拒绝进入发键流程。
+    lie_detector = None
+    takeover_alarm = None
+    if bool(cfg.LIE_DETECTOR_ENABLED):
+        try:
+            lie_detector = LieDetector(LieDetectorConfig(
+                template_paths=tuple(cfg.LIE_DETECTOR_TEMPLATE_PATHS),
+                search_roi=tuple(cfg.LIE_DETECTOR_SEARCH_ROI),
+                threshold=float(cfg.LIE_DETECTOR_THRESHOLD), grayscale=bool(cfg.LIE_DETECTOR_TEMPLATE_GRAY),
+            ))
+            takeover_alarm = TakeoverAlarm(cfg.TAKEOVER_ALARM_AUDIO, cfg.FFPLAY_PATH,
+                                           volume=int(cfg.TAKEOVER_ALARM_VOLUME), ack_poll_sec=float(cfg.TAKEOVER_ACK_POLL_SEC))
+        except Exception as exc:
+            log.error(f"启动失败：谎言探测仪停机保护/接管鸣笛初始化失败：{type(exc).__name__}: {exc} -> 不进入自动发键")
+            return 1
+        log.info(f"谎言探测仪停机保护已启用：{lie_detector.describe()}；抓帧后最先检测，命中立即取消动作、松键并循环鸣笛待人工F12/回车确认")
+        log.info(f"接管鸣笛：{takeover_alarm.audio_path} | ffplay={takeover_alarm.ffplay_path} | 循环播放直到人工确认")
+    else:
+        log.warn("谎言探测仪停机保护已被配置关闭（LIE_DETECTOR_ENABLED=False）")
     enabled_bindings = [b for b in bindings if b.ratio > 0]
     if len(enabled_bindings) > 1:
         log.info(f"本期单技能模式：按绑定顺序仅使用首个生效技能 {format_binding(active_binding)}；其余正比例绑定暂不混合出招")
@@ -321,6 +384,8 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
 
     # 自动侧键盘事件记录：只在真实发键出口 Win32KeyboardBackend.send 成功后打点；退出时打印总计与 Hold 分布。
     auto_key_recorder = kbrec.KeyboardRecoredLogger(source=kbrec.SOURCE_AUTO)
+    takeover_triggered = False
+    guard_frame_index = 0
 
     try:
         capturer = ScreenCapturer()
@@ -431,6 +496,17 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 frame = capturer.grab()
                 frame_at = time.perf_counter()
                 region = capturer.locate_client()
+                # 最高优先级保护：任何 OCR/推理/导航/发键之前，先检查谎言探测仪弹窗。
+                if lie_detector is not None:
+                    guard_frame_index += 1
+                    guard_hit = lie_detector.detect(frame)
+                    if guard_hit.detected:
+                        if job_cancel is not None:
+                            try:
+                                job_cancel.set()          # 先取消执行器线程/释放已按键；随后抛出锁存停机
+                            except Exception:
+                                pass
+                        raise ManualTakeoverRequired(guard_hit, frame_at, guard_frame_index)
                 if map_pending:
                     detected_name = map_ocr.read(frame)
                     if detected_name:
@@ -675,6 +751,15 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
                 except Exception as exc:
                     _disable_overlay("绘制/更新", exc)
 
+    except ManualTakeoverRequired as exc:
+        takeover_triggered = True
+        rc = exc.code
+        log.warn(f"人工接管保护触发：{exc.reason} | mono_frame_at={exc.frame_at:.6f} -> 立即停止自动行为、取消当前动作并释放所有按键；不自动恢复")
+        if takeover_alarm is not None:
+            try:
+                takeover_alarm.start()
+            except Exception as alarm_exc:
+                log.error(f"接管鸣笛启动失败：{alarm_exc} -> 仍保持锁存停机，请人工立即接管")
     except StopRun as exc:
         log.info(f"停止：{exc.reason}")
         rc = exc.code
@@ -751,6 +836,25 @@ def run_live(map_path: str | Path | None = None, *, overlay: bool = False) -> in
             auto_key_recorder.print_report()       # executor 已关闭并尽力松键后再汇总；孤立未闭合 down 只计数、不进 Hold 统计
         except Exception as exc:
             log.warn(f"键盘记录汇总输出失败：{type(exc).__name__}: {exc}")
+        if takeover_triggered:
+            log.warn(f"人工接管：自动行为已锁存停止，按键释放完成（残留={held_txt}）；循环鸣笛中，请按 F12 或在此控制台按回车确认接管…")
+    if takeover_triggered:
+        # 锁存后不再回到主循环；清理已完成，阻塞等待人工确认，随后停笛并退出，绝不自动恢复。
+        try:
+            if takeover_alarm is not None:
+                ack = takeover_alarm.wait_for_acknowledgement()
+                log.info(f"人工已确认接管（{ack}）：停止鸣笛并退出（退出码={rc}）；请人工处理测谎小游戏，完成后重新启动 main.py。")
+        except KeyboardInterrupt:
+            log.info("鸣笛等待期间 Ctrl+C：立即停止鸣笛并退出。")
+            rc = 130
+        except Exception as exc:
+            log.error(f"等待人工接管确认异常：{type(exc).__name__}: {exc} -> 停止鸣笛并退出。")
+        finally:
+            if takeover_alarm is not None:
+                try:
+                    takeover_alarm.stop()
+                except Exception:
+                    pass
     return rc
 
 
@@ -794,7 +898,7 @@ def main() -> int:
             _print_pause()
         return 0
     rc = _run_logged(args.map_path, overlay=bool(args.overlay))
-    if args.pause_on_exit:
+    if args.pause_on_exit and rc != TAKEOVER_EXIT_CODE:
         _print_pause()
     return rc
 
