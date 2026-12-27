@@ -6,6 +6,8 @@
   * [baseline_bytes, EOF)：本次追加记录 -> 只拿新增帧推断，平台/绳画虚线（洋红）；本次普通原始黄点画小灰圆点，
     最新当前点画大黄点+粗白外环。同来源平台与绳同色，绳线宽额外 +1px 单独强调。
 推断直接复用 build_map.parse_recording_lines + infer_map，与离线自学习地图同一算法；本模块不写任何地图/学习文件。
+性能：新行增量 parse；本次补录几何只对最近 geometry_window_frames 帧(默认1500)滑动窗口推断，轨迹/当前点仍全量实时累计，
+避免长录时每次刷新全量重算导致预览滞后数秒；最终完整地图仍由离线 build_map 全量生成。
 父进程只调用 launch_live_map_preview(...)，导入时不创建 Tk；绘图只在子进程 main() 中进行。
 """
 from __future__ import annotations
@@ -28,6 +30,7 @@ from logger import get_logger
 log = get_logger("live_map")
 
 DEFAULT_INTERVAL_SEC = 0.5
+DEFAULT_GEOMETRY_WINDOW_FRAMES = 1500   # 本次补录几何推断的最近滑动窗口(约60s@25Hz)；避免累计帧越多 infer_map 越慢导致预览滞后
 WINDOW_GEOMETRY = "480x320"
 MIN_WINDOW_SIZE = (480, 320)
 # 画布配色：颜色只分新旧来源（蓝=已有几何、洋红=本次补录几何）；同来源平台与绳同色，绳用更粗线宽单独强调。
@@ -86,6 +89,7 @@ class LiveMapPreviewHandle:
 
 def launch_live_map_preview(recording_path: str | Path, baseline_bytes: int, map_name: str, *,
                             parent_pid: int | None = None, interval_sec: float = DEFAULT_INTERVAL_SEC,
+                            geometry_window_frames: int = DEFAULT_GEOMETRY_WINDOW_FRAMES,
                             python_executable: str | None = None) -> LiveMapPreviewHandle:
     """由录制父进程启动独立只读预览子进程；失败不抛异常，返回 error 供调用方告警。"""
     try:
@@ -104,6 +108,7 @@ def launch_live_map_preview(recording_path: str | Path, baseline_bytes: int, map
             "--name", str(map_name),
             "--parent-pid", str(pid),
             "--interval", str(interval),
+            "--geometry-window", str(int(geometry_window_frames)),
         ]
         kwargs: dict = {"cwd": str(PROJECT_ROOT), "stdin": subprocess.DEVNULL}
         if os.name == "nt":
@@ -156,19 +161,38 @@ class PreviewSnapshot:
     new_lines: int = 0
     new_frames: int = 0
     new_t_range: tuple[float, float] | None = None
+    geometry_frames: int = 0          # 本次几何推断实际使用的最近窗口帧数
 
 
 class LiveMapModel:
-    """只读跟踪一个录制文件；基线固定，本次新帧单独推断。"""
+    """只读跟踪一个录制文件；基线固定，本次新帧增量解析+最近窗口推断几何。
 
-    def __init__(self, path: str | Path, baseline_bytes: int, map_name: str, *, build_config=None) -> None:
+    性能修复（2026-12-27）：旧实现每次 poll 都把本次追加的全部帧重新 parse+infer_map，累计数分钟/上万帧后单次推断可达数秒，
+    Tk 主线程被阻塞导致预览越来越滞后。现在：
+      * 尾文件只增量 parse 新到完整行并累计 raw_points/计数，O(新增)；
+      * 几何推断只取最近 `geometry_window_frames` 帧滑动窗口(默认1500帧, 实测约27ms)，单次刷新耗时与录制时长基本无关；
+      * 灰点轨迹/当前黄点仍是本次会话全量实时更新；洋红补录几何是最近窗口的局部推断，最终整图仍由离线 build_map 对全量录制生成。
+    """
+
+    def __init__(self, path: str | Path, baseline_bytes: int, map_name: str, *, build_config=None,
+                 geometry_window_frames: int = DEFAULT_GEOMETRY_WINDOW_FRAMES) -> None:
         self.path = Path(path)
         self.baseline_bytes = int(baseline_bytes)
         self.map_name = str(map_name)
         self.build_config = build_config
+        self.geometry_window_frames = max(1, int(geometry_window_frames))
         self.tail: RecordingTail | None = None
         self._snapshot = PreviewSnapshot(map_name=self.map_name)
         self.new_lines: list[str] = []
+        self._new_line_count = 0
+        self._new_points: list[tuple[float, float]] = []
+        self._frame_buffer: list = []
+        self._last_phys_line: str | None = None
+        self._new_frames_total = 0
+        self._first_t: float | None = None
+        self._last_t: float | None = None
+        self.last_infer_ms: float = 0.0
+        self.last_poll_ms: float = 0.0
 
     def _infer(self, frames):
         import build_map as bm
@@ -183,9 +207,12 @@ class LiveMapModel:
                 data = fh.read(self.baseline_bytes)
             if len(data) != self.baseline_bytes:
                 raise ValueError(f"基线字节不足：需要 {self.baseline_bytes}，实际 {len(data)} ({self.path})")
-        frames, _stats, raw_points = bm.parse_recording_lines(data.decode("utf-8", errors="replace").splitlines())
+        text = data.decode("utf-8", errors="replace")
+        frames, _stats, raw_points = bm.parse_recording_lines(text.splitlines())
         platforms, ropes, _info = self._infer(frames)
         self.tail = RecordingTail(self.path, self.baseline_bytes)
+        phys_lines = [ln for ln in text.splitlines() if ln.strip()]
+        self._last_phys_line = phys_lines[-1] if phys_lines else None
         self._snapshot = PreviewSnapshot(
             map_name=self.map_name, baseline_platforms=tuple(platforms), baseline_ropes=tuple(ropes),
             baseline_points=tuple(raw_points),
@@ -195,19 +222,44 @@ class LiveMapModel:
         if self.tail is None:
             raise RuntimeError("load_baseline() 尚未调用")
         import build_map as bm
+        t_poll = time.perf_counter()
         lines = self.tail.read_complete_lines()
-        if not lines:
+        clean_lines = [ln for ln in lines if ln.strip()]
+        if not clean_lines:
             return False
         self.new_lines.extend(lines)
-        frames, stats, raw_points = bm.parse_recording_lines(self.new_lines)
-        platforms, ropes, _info = self._infer(frames)
+        # 增量解析：把上一物理行作为上下文一起传入，使首行带 idle_skipped 时也能正确展开；解析后丢掉该上下文帧。
+        had_ctx = self._last_phys_line is not None
+        parse_lines = ([self._last_phys_line] if had_ctx else []) + clean_lines
+        frames, _stats, raw_points = bm.parse_recording_lines(parse_lines)
+        if had_ctx and frames:
+            frames = frames[1:]
+        if had_ctx and raw_points:
+            raw_points = raw_points[1:]          # 去掉上一行上下文对应的原始点
+        self._last_phys_line = clean_lines[-1]
+        self._new_line_count += len(clean_lines)
+        self._new_points.extend(raw_points)
+        if frames:
+            self._frame_buffer.extend(frames)
+            # 只保留最近窗口，内存与推断耗时均有上界
+            if len(self._frame_buffer) > self.geometry_window_frames:
+                del self._frame_buffer[:-self.geometry_window_frames]
+            self._new_frames_total += len(frames)
+            t0, t1 = float(frames[0].t), float(frames[-1].t)
+            self._first_t = t0 if self._first_t is None else min(self._first_t, t0)
+            self._last_t = t1 if self._last_t is None else max(self._last_t, t1)
+        t_inf = time.perf_counter()
+        platforms, ropes, _info = self._infer(self._frame_buffer)
+        self.last_infer_ms = (time.perf_counter() - t_inf) * 1000.0
         old = self._snapshot
         self._snapshot = PreviewSnapshot(
             map_name=self.map_name, baseline_platforms=old.baseline_platforms, baseline_ropes=old.baseline_ropes,
             baseline_points=old.baseline_points, new_platforms=tuple(platforms), new_ropes=tuple(ropes),
-            new_points=tuple(raw_points), new_lines=int(stats.get("lines", len(self.new_lines))), new_frames=len(frames),
-            new_t_range=(float(frames[0].t), float(frames[-1].t)) if frames else None,
+            new_points=tuple(self._new_points), new_lines=int(self._new_line_count), new_frames=int(self._new_frames_total),
+            new_t_range=(float(self._first_t), float(self._last_t)) if self._first_t is not None and self._last_t is not None else None,
+            geometry_frames=len(self._frame_buffer),
         )
+        self.last_poll_ms = (time.perf_counter() - t_poll) * 1000.0
         return True
 
     def snapshot(self) -> PreviewSnapshot:
@@ -334,8 +386,9 @@ def status_text(snapshot: PreviewSnapshot) -> tuple[str, str]:
         hint = "补录几何尚未成形（圆点=原始轨迹）"
     else:
         hint = ""
+    win_txt = f"  ·  局部几何最近{snapshot.geometry_frames}帧" if snapshot.geometry_frames else ""
     stats = (f"基线 {len(snapshot.baseline_platforms)}台/{len(snapshot.baseline_ropes)}绳"
-             f"  ·  本次 {snapshot.new_lines}行 {len(snapshot.new_platforms)}台/{len(snapshot.new_ropes)}绳/{len(snapshot.new_points)}点")
+             f"  ·  本次 {snapshot.new_lines}行 {len(snapshot.new_platforms)}台/{len(snapshot.new_ropes)}绳/{len(snapshot.new_points)}点{win_txt}")
     return hint, stats
 
 
@@ -487,6 +540,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", required=True)
     p.add_argument("--parent-pid", type=int, default=None)
     p.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SEC)
+    p.add_argument("--geometry-window", type=int, default=DEFAULT_GEOMETRY_WINDOW_FRAMES)
     return p
 
 
@@ -498,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         log.error(f"无法打开 Tk 窗口：{type(exc).__name__}: {exc}")
         return 2
-    model = LiveMapModel(args.recording, args.baseline_bytes, args.name)
+    model = LiveMapModel(args.recording, args.baseline_bytes, args.name, geometry_window_frames=args.geometry_window)
     return LiveMapWindow(root, model, parent_pid=args.parent_pid, interval_sec=args.interval).run()
 
 
