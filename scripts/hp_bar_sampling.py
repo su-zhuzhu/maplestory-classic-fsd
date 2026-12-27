@@ -226,7 +226,7 @@ class HpBarSampler:
             return False
         same = [b for b in self._last_boxes if b.platform_id is not None and str(b.platform_id) == str(target_platform_id)]
         if target_filter is not None:
-            # 与决策/执行层同一 Attack 资格：物理包络、未知格更紧水平包络、后验均值；已知坏格/包络外不能成为采样目标。
+            # 与决策/执行层同一 Attack 资格：物理包络、未知格更紧水平包络、可靠坏格；低样本格仍可试验，可靠坏格/包络外不能成为采样目标。
             same = [b for b in same if bool(target_filter(float(b.cx - px), float(b.y2 - py)))]
         if not same:
             self.discarded.append(_Discarded(now, now, "no_eligible_target_in_attack_envelope"))

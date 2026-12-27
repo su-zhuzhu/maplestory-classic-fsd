@@ -276,8 +276,8 @@ class UtilityMemoryHoldTests(unittest.TestCase):
 
     def test_move_commitment_keeps_old_direction_only_for_memory_hold(self):
         g = grid()
-        for _ in range(4):
-            g.record(60.0, 0.0, hit=False)       # 同格后验均值低 -> raw 是 MOVE_TO 而非 ATTACK
+        for _ in range(8):
+            g.record(60.0, 0.0, hit=False)       # 8次失败成为可靠坏格 -> raw 是 MOVE_TO 而非 ATTACK
         d = UtilityDecider(g, make_cfg(), MapData((P0,), (), None))
         b = Det(60.0)
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(b,), current_platform=P0, facing=DIR_RIGHT, track_ids={id(b): 1})
@@ -364,8 +364,8 @@ class NavigatorTargetMemoryTests(unittest.TestCase):
 
     def test_visible_other_target_and_move_hold_behavior_through_navigator(self):
         g = grid()
-        for _ in range(4):
-            g.record(60.0, 0.0, hit=False)
+        for _ in range(8):
+            g.record(60.0, 0.0, hit=False)       # 8次失败 -> 可靠坏格 -> MOVE_TO
         nav = make_navigator(g=g)
         first = observe(nav, 0.0, [Det(60.0)])
         self.assertEqual((first.decision.intent, first.decision.target_track_id, first.decision.memory_hold), (INTENT_MOVE, 1, False))

@@ -268,10 +268,10 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertIn("退出码=0", log)
         self.assertNotIn("ATTACK_CANCELLED", log)
 
-    def test_low_posterior_target_holds_direction_via_executor_then_emergency_releases(self):
+    def test_reliable_bad_target_holds_direction_via_executor_then_emergency_releases(self):
         grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
-        for _ in range(3):
-            grid.record(60.0, 0.0, hit=False)          # 该格后验均值 0.2 < 0.5 -> MOVE_TO
+        for _ in range(8):
+            grid.record(60.0, 0.0, hit=False)          # 该格8次失败成为可靠坏格 mean=0.1 < 0.5 -> MOVE_TO
         rc, log, ex, loops = self._run(grid=grid, max_loops=10)
         self.assertEqual(rc, 0)
         self.assertIn("][INFO][nav] DECISION MOVE_TO platform=__temp__ dir=right", log)
@@ -517,6 +517,70 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertIn("测试地图1.json", log)
         self.assertIn("地图：1 个平台 / 0 根粗绳", log)
         self.assertEqual(ex.held_keys, ())
+
+    def test_main_auto_map_disambiguates_roman_i_misread_only_when_library_candidate_is_unique(self):
+        import json
+        import tempfile
+
+        class FakeNameReader:
+            calls = 0
+
+            def __init__(self, *a, **kwargs):
+                self.error = self.last_error = None
+
+            def read(self, frame):
+                FakeNameReader.calls += 1
+                return "测试地图Ⅰ"       # OCR 把双竖笔Ⅱ误读成单竖笔Ⅰ
+
+        doc = {"map_name": "测试地图Ⅱ", "coord_space": "minimap",
+               "platforms": [{"id": "p0", "x1": 0.0, "x2": 400.0, "y": 127.5, "points": [[0.0, 127.5], [400.0, 127.5]]}],
+               "ropes": []}
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        with tempfile.TemporaryDirectory() as td:
+            maps = Path(td) / "maps"
+            maps.mkdir()
+            (maps / "测试地图Ⅱ.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            rc, log, ex, _loops = self._run(
+                grid=grid, max_loops=12, map_path=None,
+                extra_patches=[mock.patch.object(main, "MinimapNameReader", FakeNameReader), mock.patch.object(main.cfg, "DATA_DIR", Path(td))],
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("小地图地图名OCR=「测试地图Ⅰ」-> 地图库规范名=「测试地图Ⅱ」", log)
+            self.assertIn("地图：1 个平台 / 0 根粗绳", log)
+            self.assertIn("测试地图Ⅱ.json", log)
+            self.assertEqual(ex.held_keys, ())
+
+    def test_main_auto_map_ambiguous_roman_candidates_never_guesses_and_degrades_after_retries(self):
+        import json
+        import tempfile
+
+        class FakeNameReader:
+            def __init__(self, *a, **kwargs):
+                self.error = self.last_error = None
+
+            def read(self, frame):
+                return "测试地图Ⅰ"
+
+        doc = {"map_name": "测试地图Ⅱ", "coord_space": "minimap",
+               "platforms": [{"id": "p0", "x1": 0.0, "x2": 400.0, "y": 127.5, "points": [[0.0, 127.5], [400.0, 127.5]]}],
+               "ropes": []}
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        with tempfile.TemporaryDirectory() as td:
+            maps = Path(td) / "maps"
+            maps.mkdir()
+            for suffix in ("Ⅱ", "Ⅲ"):
+                (maps / f"测试地图{suffix}.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            rc, log, ex, _loops = self._run(
+                grid=grid, max_loops=12, map_path=None,
+                extra_patches=[mock.patch.object(main, "MinimapNameReader", FakeNameReader), mock.patch.object(main.cfg, "DATA_DIR", Path(td))],
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("存在多个同基础地名的罗马后缀候选，无法可靠消歧", log)
+            self.assertIn("本次退化为临时平台；可用 --map 指定明确地图", log)
+            self.assertNotIn("地图：1 个平台 / 0 根粗绳", log)
+            self.assertNotIn("测试地图Ⅱ.json", log)
+            self.assertNotIn("测试地图Ⅲ.json", log)
+            self.assertEqual(ex.held_keys, ())
 
 
 if __name__ == "__main__":

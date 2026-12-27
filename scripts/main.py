@@ -535,6 +535,18 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                         detected_name = map_ocr.read(frame)
                     if detected_name:
                         _map_name, map_file = resolve_existing_map(cfg.DATA_DIR / "maps", detected_name)
+                        if map_file is None:
+                            # OCR 的罗马数字有歧义且地图库有多个同基础候选：保持不确定，绝不加载任一猜测地图。
+                            map_ocr_fails += 1
+                            if map_ocr_fails == 1:
+                                log.warn(f"小地图地图名OCR=「{detected_name}」存在多个同基础地名的罗马后缀候选，无法可靠消歧 -> 保持不确定，不加载猜测地图")
+                            if map_ocr_fails >= 5:
+                                map_pending = False
+                                log.warn(f"小地图地图名连续{map_ocr_fails}次无法可靠消歧 -> 本次退化为临时平台；可用 --map 指定明确地图")
+                            continue
+                        else:
+                            if _map_name and _map_name != detected_name:
+                                log.info(f"小地图地图名OCR=「{detected_name}」-> 地图库规范名=「{_map_name}」")
                         loaded = load_map(map_file)
                         map_data = loaded
                         effective_map = map_file

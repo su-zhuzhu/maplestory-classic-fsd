@@ -322,8 +322,8 @@ class MainTakeoverIntegrationTests(unittest.TestCase):
 
     def test_popup_frame_stops_before_inference_cancels_holds_flags_loop_until_ack_then_exits3(self):
         grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
-        for _ in range(3):
-            grid.record(60.0, 0.0, hit=False)
+        for _ in range(8):
+            grid.record(60.0, 0.0, hit=False)       # 8次失败 -> 可靠坏格 -> 持续 MOVE 保持方向键，供接管取消
         runner = _tmr.MainRuntimeWiringTests()
         import main
         patches = (
@@ -360,8 +360,8 @@ class MainTakeoverIntegrationTests(unittest.TestCase):
 
     def test_no_detection_never_starts_alarm_and_no_extra_stop(self):
         grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
-        for _ in range(3):
-            grid.record(60.0, 0.0, hit=False)
+        for _ in range(8):
+            grid.record(60.0, 0.0, hit=False)       # 可靠坏格 -> MOVE 持续作业供对照
         runner = _tmr.MainRuntimeWiringTests(); import main
         _ScriptedDetector.trigger_at = 9999
         rc, log, ex, loops = runner._run(grid=grid, max_loops=8, extra_patches=(

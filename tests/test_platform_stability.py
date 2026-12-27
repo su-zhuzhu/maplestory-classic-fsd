@@ -150,15 +150,35 @@ class PlatformStickyTests(unittest.TestCase):
         # 超过宽限才允许本地临时平台；持久平台锁绝不允许写成 __temp__
         s3 = nav.update(Observation(now=0.90, anchor=(500.0, 400.0), world=None, monsters=(m,)))
         self.assertEqual(nav.current_platform.id, "__temp__")
-        self.assertTrue(any("PLATFORM_LOST_FALLBACK last=p0" in e for e in s3.events), s3.events)
+        fallback = [e for e in s3.events if "PLATFORM_LOST_FALLBACK last=p0" in e]
+        self.assertEqual(len(fallback), 1, s3.events)
+        self.assertIn("][WARN][nav] PLATFORM_LOST_FALLBACK last=p0 after=0.86s", fallback[0])
+        self.assertIn("退化到 __temp__ 本地临时平台", fallback[0])
+        self.assertFalse(any("PLATFORM_LOST_FALLBACK" in e for e in s1.events + s2.events), "宽限内保 p0 不得告警退化")
         self.assertNotEqual(nav.locked_platform_id, "__temp__")
-        # 下一次决策拍在临时平台本地决策，也不得把 __temp__ 写入锁
-        nav.update(Observation(now=1.50, anchor=(500.0, 400.0), world=None, monsters=(m,)))
+        # 下一次决策拍在临时平台本地决策，也不得把 __temp__ 写入锁；已在临时平台不得每帧重复 WARN。
+        s4 = nav.update(Observation(now=1.50, anchor=(500.0, 400.0), world=None, monsters=(m,)))
+        self.assertEqual(nav.current_platform.id, "__temp__")
+        self.assertFalse(any("PLATFORM_LOST_FALLBACK" in e for e in s4.events), s4.events)
         self.assertNotEqual(nav.locked_platform_id, "__temp__")
         # 世界坐标恢复 -> 立即重新绑定真实平台 p0
         s5 = nav.update(Observation(now=1.56, anchor=(500.0, 400.0), world=WorldPos(100.0, 100.0), monsters=(m,)))
         self.assertEqual(nav.current_platform.id, "p0")
         self.assertTrue(any("PLATFORM_BOUND platform=p0" in e for e in s5.events), s5.events)
+
+
+    def test_first_runtime_entry_into_temp_warns_once_without_spamming(self):
+        # 没有地图/首次绑定不到真实平台：运行内进入 __temp__ 退化态同样打印一条 WARN，后续临时帧不重复。
+        nav = Navigator(MapData(), grid=grid(), config=cfg(), rng=random.Random(2))
+        s0 = nav.update(Observation(now=0.0, anchor=(500.0, 400.0), world=None, monsters=()))
+        self.assertEqual(nav.current_platform.id, "__temp__")
+        warns = [e for e in s0.events if "PLATFORM_TEMP_FALLBACK" in e]
+        self.assertEqual(len(warns), 1, s0.events)
+        self.assertIn("][WARN][nav] PLATFORM_TEMP_FALLBACK reason=no_map world=None", warns[0])
+        self.assertIn("退化到 __temp__ 本地临时平台", warns[0])
+        s1 = nav.update(Observation(now=0.20, anchor=(500.0, 400.0), world=None, monsters=()))
+        self.assertEqual(nav.current_platform.id, "__temp__")
+        self.assertFalse(any("PLATFORM_TEMP_FALLBACK" in e for e in s1.events), s1.events)
 
 
 class LandingUnknownTests(unittest.TestCase):

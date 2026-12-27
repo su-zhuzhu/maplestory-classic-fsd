@@ -632,7 +632,21 @@ class NavigationExecutor:
                 self._emit(f"PLATFORM_LOST_HOLD keep={cur.id} world={w_txt} grace={float(cfg.platform_lost_grace_sec):g}s")
             if now - self._platform_lost_since + _EPS <= float(cfg.platform_lost_grace_sec):
                 return          # 宽限内保留最后可信真实平台；不创建临时平台、不影响平台锁
-            self._emit(f"PLATFORM_LOST_FALLBACK last={cur.id} after={now - self._platform_lost_since:.2f}s -> local temp only")
+            self._emit(
+                f"PLATFORM_LOST_FALLBACK last={cur.id} after={now - self._platform_lost_since:.2f}s "
+                f"-> 退化到 {TEMP_PLATFORM_ID} 本地临时平台（仅层内移动/攻击，不写学习档案）",
+                level="WARN",
+            )
+        # 首次无任何真实平台可绑定（无地图/世界缺失/世界不匹配）也属于进入 __temp__ 退化态：
+        # 记一条 WARN；之后 cur 已是 __temp__ 不再重复刷屏，直到恢复到真实平台后再次退化。
+        if cur is None:
+            reason = "no_map" if not self.has_map else ("world_unavailable" if world is None else "no_matching_platform")
+            w_txt = "None" if world is None else f"({float(world.x):.2f},{float(world.y):.2f})"
+            self._emit(
+                f"PLATFORM_TEMP_FALLBACK reason={reason} world={w_txt} "
+                f"-> 无真实平台可绑定，退化到 {TEMP_PLATFORM_ID} 本地临时平台（仅层内移动/攻击，不写学习档案）",
+                level="WARN",
+            )
         self._local_fallback = True
         self._platform_rebind_candidate = None
         self._platform_rebind_since = None
@@ -2492,9 +2506,20 @@ class NavigationExecutor:
                         self._record_rope_calib(rope, world, now, "catch")
                 else:
                     self._record_rope_calib(rope, world, now, "on_rope")
+        # 到顶必须同时有两路证据：
+        #   1) 原屏幕证据：已确认抓住、抓取够久、屏幕脚底已上升且连续 no_improve 秒没有新高；
+        #   2) 新鲜世界坐标证据：本次抓取见过的小地图 world_y 最高进展已到地图绳 top_y 附近。
+        # 只看屏幕会被长绳的镜头跟随欺骗（角色固定屏幕高度但 world_y 仍上升）；只看世界又受黄点量化/
+        # 细小像素误差影响。因此世界侧用 rope_top_world_tol_mm 容差，且不与屏幕条件互相替代。
+        best_world_y = self._grab_world_best_y
+        rope_top_world_y = float(rope.top_y)
+        world_tol_mm = float(cfg.rope_top_world_tol_mm)
+        world_at_top = (best_world_y is not None
+                        and float(best_world_y) <= rope_top_world_y + world_tol_mm + _EPS)
         if (self._grab_confirmed and elapsed + _EPS >= float(cfg.rope_top_min_elapsed_sec)
                 and rise >= float(cfg.rope_top_min_rise_px) - _EPS
-                and still_sec + _EPS >= float(cfg.rope_top_no_improve_sec)):
+                and still_sec + _EPS >= float(cfg.rope_top_no_improve_sec)
+                and world_at_top):
             target = self._target_platform
             assert target is not None
             wx = float(world.x) if world is not None else 0.0
@@ -2509,7 +2534,9 @@ class NavigationExecutor:
             self._dismount_land_hits = 0
             self.facing = direction
             self._emit(
-                f"CLIMB_UP_TOP rope={rope.id} elapsed={elapsed:.2f}s net_up={rise:.1f}px -> 立即松 Up，切目标平台方向 {direction.upper()} "
+                f"CLIMB_UP_TOP rope={rope.id} elapsed={elapsed:.2f}s net_up={rise:.1f}px "
+                f"world_best_y={float(best_world_y):.2f} rope_top_y={rope_top_world_y:.2f} world_tol={world_tol_mm:.2f}mm "
+                f"-> 屏幕与新鲜世界坐标均确认到顶，立即松 Up，切目标平台方向 {direction.upper()} "
                 f"target={target.id} start_world_x={self._dismount_start_x:.2f}"
             )
             return cmd, True

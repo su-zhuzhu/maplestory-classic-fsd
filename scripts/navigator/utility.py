@@ -5,7 +5,7 @@
   * 不再分 Attack 候选池 / Transition 候选池。每个当前帧可见怪是一个瞬态目标项，只有一个 score：
         收益(命中率后验均值 + 不确定性 UCB 折算) - 从当前帧算起的可到达距离成本 - 转身惩罚 + 移动趋势补偿。
     同平台成本=剩余走路距离；异平台默认成本=路网 Dijkstra 求出的到目标平台全部换层+步行代价。
-    最高分怪决定意图：任意平台只要同一二维命中包络/后验均值允许即可原地 ATTACK（跨平台开关可关）；
+    最高分怪决定意图：任意平台只要同一二维命中包络且不是“可靠坏格”即可原地 ATTACK（跨平台开关可关）；
     同平台但不够 ATTACK -> MOVE_TO 靠近；异平台且不能原地打 -> TRANSITION 沿路线换层。
     目标平台ID始终描述怪物站位/归因；TRANSITION(T)期间T进入可打的近距格时立即原地化ATTACK，不等滞回。
   * 废除注意力框与多帧 track 确认；所有当前帧有效检测框直接入列，没有 track_id/observed。
@@ -127,7 +127,7 @@ def resolve_attack_direction(monsters, *, anchor, world, current_platform, platf
 
     返回 (fresh_direction | None, chosen_candidate | None)。
     - 只接受实际在 target_platform_id 上的当前帧怪框；目标平台可以不同于玩家当前平台（近距跨平台ATTACK）。
-    - eligibility(dx_px, dy_px)->bool 若提供：候选还必须通过 attack envelope / 后验均值 / 未知格限制。
+    - eligibility(dx_px, dy_px)->bool 若提供：候选还必须通过 attack envelope / 可靠坏格 / 未知格限制。
     - strict_direction=True：只允许与已授权方向 hint_direction 相同的同侧候选；该侧没有合格目标就返回 (None,None)，
       禁止“提示侧没目标就退回任意同平台怪”去抓反方向/几百像素外的怪。
     - strict_direction=False 仅保留旧离线调用兼容：优先提示侧，否则取全部合格候选最近。
@@ -270,10 +270,15 @@ class UtilityDecider:
 
     # ------------------------------------------------------------------ Attack 资格（决策/执行/采样共用）
     def attack_target_eligible(self, dx_px: float, dy_px: float, *, now: float | None = None) -> tuple[bool, str]:
-        """同一套 Attack 硬资格：物理包络 + 未知格更紧水平包络 + 后验均值 + 未知格冷却。
+        """同一套 Attack 硬资格：物理包络 + 未知格更紧水平包络 + 可靠坏格 + 未知格冷却。
 
+        只按怪框水平中心/脚底落在的唯一桶评估，不对相邻或跨桶命中率取均值。
+        低样本格（attempts < reliable_min_attempts）即使暂时 Miss 较多也继续允许尝试；
+        只有达到可靠样本门槛且后验均值仍低于 attack_intent_min_mean 的“可靠坏格”才封锁。
+        未知格（attempts==0）的240px只是新技能冷启动半径，不是攻击距离上限：技能已有任一可靠好格后，
+        未知格可在完整二维包络（默认水平400/上300/下300）内探索并由 UCB + 命中反馈继续学习。
         now=None 用于执行/采样层复核“已获 ATTACK 授权的本次出招”：不再检查冷却（授权时已消耗），
-        但仍严格检查同包络、未知格240px限制与后验均值；已知 Miss 格/包络外一律不合格。
+        但仍严格检查同包络、未知格冷启动限制与可靠坏格；可靠坏格/包络外一律不合格。
         """
         cfg = self.cfg
         dx, dy = float(dx_px), float(dy_px)
@@ -283,8 +288,11 @@ class UtilityDecider:
         if not (-float(cfg.attack_max_dy_up_px) - _EPS <= dy <= float(cfg.attack_max_dy_down_px) + _EPS):
             return False, "outside_attack_envelope"
         if int(est.attempts) == 0 and abs(dx) > float(cfg.attack_unknown_max_abs_dx_px) + _EPS:
-            return False, "outside_unknown_attack_envelope"
-        if float(est.mean) + _EPS < float(cfg.attack_intent_min_mean):
+            # 240px仅约束“全新/尚未证明过自己的技能”的未知区探索；有可靠好格后放开到通用包络。
+            if not self.grid.has_reliable_positive(cfg.attack_intent_min_mean):
+                return False, "outside_unknown_attack_envelope"
+        # “可靠坏格”才封锁：低样本的均值波动不作为永久排除依据，避免一次 Miss 在近处打出锯齿洞。
+        if bool(est.reliable) and float(est.mean) + _EPS < float(cfg.attack_intent_min_mean):
             return False, "posterior_mean_low"
         if now is not None and int(est.attempts) == 0 and self._last_exploratory_attack_at is not None:
             if (float(now) - float(self._last_exploratory_attack_at)) + _EPS < float(cfg.exploratory_attack_cooldown_sec):

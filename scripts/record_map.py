@@ -39,7 +39,7 @@ import config as cfg  # noqa: E402
 import keyboard_executor as ke  # noqa: E402
 from elevation import relaunch_elevated  # noqa: E402
 from live_map_preview import LiveMapPreviewHandle, launch_live_map_preview  # noqa: E402
-from minimap_name import MinimapNameReader, sanitize_map_name  # noqa: E402
+from minimap_name import MinimapNameReader, resolve_existing_map, sanitize_map_name  # noqa: E402
 from navigator import MinimapYellowDotProvider  # noqa: E402
 from logger import get_logger  # noqa: E402
 from progressive_anchor import ProgressiveNameplateAnchor  # noqa: E402
@@ -393,10 +393,22 @@ def run_record(args) -> int:
                     raise
                 if not ke.game_is_foreground(title, hwnd):
                     continue
-                if override_name:
-                    map_name = override_name
-                else:
-                    map_name = name_reader.read(prefetched)
+                map_name = override_name
+                if not map_name:
+                    ocr_name = name_reader.read(prefetched)
+                    if ocr_name:
+                        # 与 main/debug 共用地图库规范名消歧：OCR 把 Ⅱ/Ⅲ 误读成 Ⅰ 时，若已有地图库中
+                        # 同基础地名的罗马后缀地图唯一，录制也使用该规范名，避免另建拼错的新档案。
+                        resolved_name, resolved_path = resolve_existing_map(cfg.DATA_DIR / "maps", ocr_name)
+                        if resolved_path is None:
+                            ocr_fails += 1
+                            if ocr_fails == 1 or ocr_fails % 10 == 0:
+                                log.warn(f"小地图地图名 OCR=「{ocr_name}」在已有地图库中有多个同基础地名的罗马后缀候选，无法可靠消歧（已尝试{ocr_fails}次）-> 不猜测、不新建录制；请用 --name 指定规范地图名")
+                            time.sleep(0.05)
+                            continue
+                        map_name = resolved_name
+                        if map_name != ocr_name:
+                            log.info(f"小地图地图名 OCR=「{ocr_name}」-> 地图库规范名=「{map_name}」")
                     if not map_name:
                         ocr_fails += 1
                         if ocr_fails == 1:

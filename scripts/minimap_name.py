@@ -307,16 +307,65 @@ class MinimapNameReader:
             return None
 
 
+def _roman_suffixed_map_candidates(maps_dir, base: str) -> list[tuple[str, Any]]:
+    """地图库中与 base 同基础地名、且文件名带合法罗马数字后缀的已有地图。"""
+    out: list[tuple[str, Any]] = []
+    for p in sorted(maps_dir.glob("*.json"), key=lambda item: item.name):
+        if not p.is_file():
+            continue
+        canonical = sanitize_map_name(p.stem)
+        if not canonical:
+            continue
+        stem_base = strip_roman_suffix(canonical)
+        if stem_base is not None and stem_base == base and stem_base != canonical:
+            out.append((p.stem, p))
+    return out
+
+
 def resolve_existing_map(maps_dir, name: str):
-    """按OCR地图名找 data/maps/<name>.json；若OCR漏了尾数字等，且仅有一个前缀匹配文件则使用它。"""
+    """按 OCR 地图名解析已有地图库，返回 ``(规范地图名, JSON路径)``。
+
+    解析顺序：
+      1. 无罗马后缀（普通地图/数字后缀）且精确命中：直接用原文件。
+      2. 罗马后缀明确的 OCR 名（Ⅱ/Ⅲ/Ⅳ…）：库中有精确同名文件才用；不拿它去改配另一个后缀的
+         已有地图，否则会把尚未录制的新地图误认成已有地图。
+      3. 罗马后缀不可靠的 OCR 名——完全没有后缀，或只有单竖笔 Ⅰ（Ⅱ/Ⅲ 最易被识别成它）：
+         以基础地名查地图库中所有**同基础地名且带罗马后缀**的已有地图。若恰好只有一个，使用该
+         地图库的规范文件名，返回 ``(库中stem, 库中路径)``。
+      4. 第3步若有多个同基础罗马后缀候选，保持不确定：返回 ``(sanitize后的OCR名, None)``，不猜测、
+         不加载。特别地，单竖笔 Ⅰ 即使恰好有个同名文件，也不能压过其它罗马候选。
+      5. 没有罗马候选时，保留原有的数字尾缀等唯一前缀匹配规则；无匹配返回原名对应的预期路径
+         （该路径可能不存在，供调用方走“尚无地图 JSON”的临时平台退化）。
+    """
     from pathlib import Path
     d = Path(maps_dir)
     clean = sanitize_map_name(name)
     if not clean:
         return None, None
     exact = d / f"{clean}.json"
-    if exact.is_file():
-        return clean, exact
+    base = strip_roman_suffix(clean)
+    has_roman = base is not None and base != clean
+    if not has_roman:
+        if exact.is_file():
+            return clean, exact
+        roman_cands = _roman_suffixed_map_candidates(d, clean)
+        if len(roman_cands) == 1:
+            return roman_cands[0]
+        if len(roman_cands) > 1:
+            # 只读出了基础地名，而库里有多个罗马后缀变体：不确定是哪一个，绝不任选。
+            return clean, None
+    else:
+        suffix = clean[len(base):]
+        if suffix != "Ⅰ":
+            # 明确读到非单竖笔后缀：只接受精确同名；没有就按缺少该地图处理，不错误改配。
+            return clean, exact
+        roman_cands = _roman_suffixed_map_candidates(d, base)
+        if len(roman_cands) == 1:
+            return roman_cands[0]
+        if len(roman_cands) > 1:
+            # Ⅰ 可能是 Ⅱ/Ⅲ 的误读；多个候选（哪怕其中恰好有Ⅰ.json）都不能猜。
+            return clean, None
+        # 没有可用罗马候选时继续走下面的通用兜底。
     cands = []
     for p in d.glob("*.json"):
         stem = p.stem

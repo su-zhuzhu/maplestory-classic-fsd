@@ -2,7 +2,8 @@
 """debug_overlay.py —— debug.py 与 main.py --overlay 共用的只读叠加层绘制/实时状态呈现。
 
   * 纯呈现：不发键、不改 Navigator/网格、不做感知。
-  * supervision 圆角怪物框 + `置信度 · 分数` 标签直接画在透明 BGRA 图层（置信度缺失时只显示分数）；ATTACK 仅粗亮绿边框。
+  * supervision 圆角怪物框 + `置信度 · UtilityAI总分 · 攻击距离分` 三个数字标签直接画在透明 BGRA 图层；
+    第三个数是计分实际使用的距离成本 walk_cost（同平台=abs(dx)px），不是总分或新模型分；缺失项省略；ATTACK 仅粗亮绿边框。
   * SEEK 路线与平台标签复用与 Navigator 相同的地图/坐标投影口径。
   * LiveOverlayPresenter 只用于 main 内置模式：分数取 main decider 最新原始项，行动提示严格取已提交的
     NavStep.fight / 决策 / 执行器正在进行的宏，不用独立预览的原始胜者。
@@ -57,11 +58,11 @@ MONSTER_LABEL_ANNOTATOR = sv.LabelAnnotator(
 )
 
 
-def _monster_score_map(detections, score_items, anchor, world, nav_cfg: NavigatorConfig) -> dict[int, float]:
-    """把最近预览拍的原始单列表 monster ScoreItem 匹配到当前帧怪物框，返回 {detections下标: score}。
+def _monster_item_map(detections, score_items, anchor, world, nav_cfg: NavigatorConfig) -> dict[int, ScoreItem]:
+    """把最近一拍原始单列表 monster ScoreItem 一一匹配到当前帧怪物框，返回 {detections下标: ScoreItem}。
 
     没有 track_id：按“得分项记录的目标世界脚底 -> 当前 anchor/world 投影到屏幕脚底”与当前怪框脚底最近且唯一匹配；
-    决策拍当帧偏差为 0；拍间目标轻微移动在容差内仍跟随；新出现/离开的框没有可靠得分项就不标，等下一决策拍刷新。
+    决策拍当帧偏差为 0；拍间目标轻微移动在容差内仍跟随；新出现/离开的框没有可靠得分项就不标，等下一拍刷新。
     """
     if anchor is None or world is None or not detections:
         return {}
@@ -80,7 +81,7 @@ def _monster_score_map(detections, score_items, anchor, world, nav_cfg: Navigato
         except (TypeError, ValueError):
             continue
         if math.isfinite(sx) and math.isfinite(sy):
-            items.append((sx, sy, float(it.score)))
+            items.append((sx, sy, it))
     if not items:
         return {}
     pairs = []
@@ -94,22 +95,29 @@ def _monster_score_map(detections, score_items, anchor, world, nav_cfg: Navigato
             continue
         if not (math.isfinite(fx) and math.isfinite(fy)):
             continue
-        for j, (sx, sy, score) in enumerate(items):
+        for j, (sx, sy, item) in enumerate(items):
             dist = math.hypot(sx - fx, sy - fy)
             if dist <= float(SCORE_MATCH_TOL_PX) + 1e-9:
-                pairs.append((dist, idx, j, score))
+                pairs.append((dist, idx, j, item))
     # 全局最近优先、一框一项/一项一框，避免两只怪相近时重复贴同一个分数。
     pairs.sort(key=lambda p: (p[0], p[1], p[2]))
     used_boxes: set[int] = set()
     used_items: set[int] = set()
-    out: dict[int, float] = {}
-    for _dist, idx, j, score in pairs:
+    out: dict[int, ScoreItem] = {}
+    for _dist, idx, j, item in pairs:
         if idx in used_boxes or j in used_items:
             continue
         used_boxes.add(idx)
         used_items.add(j)
-        out[idx] = score
+        out[idx] = item
     return out
+
+
+def _monster_score_map(detections, score_items, anchor, world, nav_cfg: NavigatorConfig) -> dict[int, float]:
+    """兼容接口：只取每只已匹配怪物框的 Utility 总分 {detections下标: score}。"""
+    return {idx: float(item.score) for idx, item in _monster_item_map(detections, score_items, anchor, world, nav_cfg).items()}
+
+
 # 路线示意色（BGRA）：步行/上跳/下跳/爬绳与检测框颜色区分
 ROUTE_WALK_COLOR = (255, 255, 0, 255)      # 亮青：沿平台坡面的步行段
 ROUTE_JUMP_COLOR = (0, 165, 255, 255)      # 亮橙：JUMP_UP 示意弧
@@ -509,11 +517,14 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
                          route_label: str | None = None,
                          monster_scores: dict[int, float] | None = None,
                          attack_hint: tuple[int, float] | None = None,
-                         route_arrow: bool = False) -> np.ndarray:
+                         route_arrow: bool = False,
+                         attack_distance_scores: dict[int, float] | None = None) -> np.ndarray:
     """生成透明叠加层 BGRA；画无 ID 检测框/玩家锚点/原始血条像素框/寻怪路线/怪物分数/攻击提示。
 
-    怪物圆角框与标签由 supervision 绘制；每个有分数的怪直接显示 `置信度 · 分数`（如 `0.93 · 906.5`，置信度2位小数、分数1位小数）；
-    若该检测没有有效置信度（缺失/非有限数）则降级为只显示 Utility 分数（如 `906.5`）。
+    怪物圆角框与标签由 supervision 绘制。正常标签只有三个数：`置信度 · Utility总分 · 攻击距离分`
+    （各保留2/1/1位小数，中间为 U+00B7）；置信度缺失时省略第一项，缺攻击距离分时省略第三项。
+    attack_distance_scores={detections下标: 攻击距离成本}，即 ScoreItem.walk_cost（同平台=|dx|，跨平台=路网+落点后步行成本）；
+    它只是 Utility总分里的距离成本项，不需要新增模型字段，也不参与任何决策。
     attack_hint=(当前帧怪框下标, 分数) 时只把该怪边框改成粗亮绿框，不添加任何额外文字；与 route_screen 互斥由调用方保证。
     """
     width, height = int(width), int(height)
@@ -598,8 +609,18 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
                 if math.isfinite(score):
                     score_dets_xy.append(monster_rows[row])
                     conf = monster_confs[row]
-                    # 有置信度：置信度(2位) · Utility 分数(1位)；没有有效置信度：只显示 Utility 分数。
-                    score_labels.append(f"{conf:.2f} · {score:.1f}" if math.isfinite(conf) else f"{score:.1f}")
+                    # 精简为三个数：置信度(2位) · UtilityAI总分(1位) · 攻击距离分(1位,实际为walk_cost距离成本)；缺失项省略。
+                    parts = [f"{conf:.2f}"] if math.isfinite(conf) else []
+                    parts.append(f"{score:.1f}")
+                    distance_cost = (attack_distance_scores or {}).get(det_idx)
+                    if distance_cost is not None:
+                        try:
+                            distance_value = float(distance_cost)
+                        except (TypeError, ValueError):
+                            distance_value = float("nan")
+                        if math.isfinite(distance_value):
+                            parts.append(f"{distance_value:.1f}")
+                    score_labels.append(" · ".join(parts))
         score_dets = (sv.Detections(xyxy=np.asarray(score_dets_xy, dtype=np.float32), class_id=np.zeros(len(score_dets_xy), dtype=np.int64))
                       if score_dets_xy else None)
         target_row = None
@@ -615,7 +636,7 @@ def render_overlay_layer(width: int, height: int, detections: list[Detection],
         if target_dets is not None:
             ATTACK_BOX_ANNOTATOR.annotate(scene=layer, detections=target_dets)
         if score_dets is not None:
-            # 所有有分数的怪（包括 ATTACK 目标）统一显示“置信度 · 分数”（置信度缺失则只显示分数）；ATTACK 只改变边框粗细/颜色，不附加文字。
+            # 所有有分数的怪（包括 ATTACK 目标）统一显示“置信度 · UtilityAI总分 · 攻击距离分”；ATTACK 仍只改变边框粗细/颜色。
             MONSTER_LABEL_ANNOTATOR.annotate(scene=layer, detections=score_dets, labels=score_labels)
     for bar in bars or ():
         x1, y1, x2, y2 = _clamp_box(bar.x, bar.y, bar.x + bar.width - 1, bar.y + bar.height - 1, width, height)
@@ -846,7 +867,13 @@ class LiveOverlayPresenter:
                navigator: Navigator, step, nav_cfg: NavigatorConfig, now: float) -> np.ndarray:
         """生成 main 当前帧的 BGRA 叠加层。纯只读；任何异常由调用方作为诊断附件故障隔离。"""
         score_items = tuple(getattr(navigator.decider, "last_items", ()) or ())
-        monster_scores = _monster_score_map(detections, score_items, player_center, world, nav_cfg)
+        item_by_det = _monster_item_map(detections, score_items, player_center, world, nav_cfg)
+        monster_scores = {idx: float(item.score) for idx, item in item_by_det.items()}
+        # 攻击距离分 = 该怪计分时实际扣除的距离成本 walk_cost（不是新模型分，更不是 Utility 总分）。
+        attack_distance_scores = {
+            idx: float(item.walk_cost) for idx, item in item_by_det.items()
+            if getattr(item, "walk_cost", None) is not None and math.isfinite(float(item.walk_cost))
+        }
         attack_hint, _route, route_screen, route_label = self._compute_action(
             navigator=navigator, step=step, detections=detections, player_center=player_center,
             world=world, nav_cfg=nav_cfg, now=now,
@@ -854,7 +881,8 @@ class LiveOverlayPresenter:
         layer = render_overlay_layer(int(width), int(height), detections, player_center, bars,
                                      route_screen=route_screen, route_label=route_label,
                                      monster_scores=monster_scores, attack_hint=attack_hint,
-                                     route_arrow=bool(route_label and route_label.startswith("PATROL")))
+                                     route_arrow=bool(route_label and route_label.startswith("PATROL")),
+                                     attack_distance_scores=attack_distance_scores)
         _draw_platform_labels(layer, navigator, player_center, world, score_items=score_items, now=now)
         _draw_rope_cooldowns(layer, navigator, player_center, world, now=now)
         return layer

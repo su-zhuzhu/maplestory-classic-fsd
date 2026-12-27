@@ -45,7 +45,7 @@ def mon(dx: float, dy: float, conf: float) -> Detection:
 def item(dx: float, score: float, *, pid: str = "p0", direction: str | None = None, wy: float = 100.0) -> ScoreItem:
     d = direction or ("right" if dx >= 0 else "left")
     return ScoreItem(kind="monster", score=score, target_platform_id=pid, direction=d, dx_px=dx, dy_px=0.0,
-                     target_world_x=100.0 + dx, target_world_y=wy)
+                     walk_cost=abs(dx), target_world_x=100.0 + dx, target_world_y=wy)
 
 
 def nav_stub(*, items=(), planner=None, current=P0, macro=False, final_id=None, cfg_obj=None):
@@ -86,11 +86,36 @@ class LiveOverlayPresenterTests(unittest.TestCase):
         with mock.patch.object(renderer.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
             layer = p.render(width=1000, height=600, detections=dets, player_center=ANCHOR, world=WORLD,
                              bars=(), navigator=nav, step=step, nav_cfg=c, now=0.0)
-        self.assertEqual(seen, [["0.93 · 900.0", "0.87 · 1200.0"]])
+        self.assertEqual(seen, [["0.93 · 900.0 · 60.0", "0.87 · 1200.0 · 60.0"]])
         col = renderer.ATTACK_HINT_BGR
         green = (layer[:, :, 0] == col[0]) & (layer[:, :, 1] == col[1]) & (layer[:, :, 2] == col[2]) & (layer[:, :, 3] == 255)
         self.assertGreater(int(green[330:415, 520:610].sum()), 250, "右怪粗绿框")
         self.assertEqual(int(green[:, 400:480].sum()), 0, "左怪即使原始分更高也不得变绿")
+
+    def test_live_overlay_third_number_is_distance_cost_not_utility_total(self):
+        c = cfg()
+        attack = ScoreItem(kind="monster", score=880.0, target_platform_id="p0", direction="right",
+                           dx_px=60.0, dy_px=0.0, walk_cost=60.0, p_mean=0.5, p_ucb=0.644337,
+                           cell=(3, 0), reliable=False, attempts=0, target_world_x=160.0, target_world_y=100.0)
+        dets = (mon(60.0, 0.0, 0.93),)
+        nav = nav_stub(items=(attack,), cfg_obj=c)
+        step = types.SimpleNamespace(
+            decision=Decision(intent=INTENT_ATTACK, target_platform_id="p0", direction="right", score=880.0,
+                              winner_kind="monster", scores=(attack,)),
+            fight=FightIntent("attack", "p0", "right", 60.0, 0.0, score=880.0),
+        )
+        p = LiveOverlayPresenter()
+        seen = []
+        orig = renderer.MONSTER_LABEL_ANNOTATOR.annotate
+
+        def spy(*args, **kwargs):
+            seen.append(list(kwargs.get("labels") or []))
+            return orig(*args, **kwargs)
+
+        with mock.patch.object(renderer.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
+            p.render(width=1100, height=600, detections=dets, player_center=ANCHOR, world=WORLD,
+                     bars=(), navigator=nav, step=step, nav_cfg=c, now=0.0)
+        self.assertEqual(seen, [["0.93 · 880.0 · 60.0"]], "第三项是距离成本walk_cost=60px，既不等于总分880，也不是命中收益906.5")
 
     def test_attack_decision_without_authorized_fight_shows_no_green_and_no_seek_route(self):
         c = cfg()

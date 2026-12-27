@@ -101,16 +101,17 @@ class UtilityDeciderTests(unittest.TestCase):
         s_moving = d_moving.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=P0, facing=DIR_LEFT, moving_direction=DIR_RIGHT).score
         self.assertAlmostEqual(s_moving - s_static, 40.0 + 25.0)
 
-    def test_posterior_mean_below_threshold_same_platform_yields_move_to_with_direction_hint(self):
+    def test_reliable_bad_cell_same_platform_yields_move_to_with_direction_hint(self):
         g = grid()
-        for _ in range(3):
-            g.record(60.0, 0.0, hit=False)      # Beta(1,4) mean=0.2 < 0.5
+        for _ in range(8):
+            g.record(60.0, 0.0, hit=False)      # 8次失败达到可靠门槛: mean=1/10=0.1 < 0.5
         d = UtilityDecider(g, make_cfg(), MapData((P0,), (), None))
         dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((dec.intent, dec.target_platform_id, dec.direction), (INTENT_MOVE, "p0", DIR_RIGHT))
         item = next(it for it in dec.scores if it.kind == "monster")
-        self.assertFalse(item.reliable)
+        self.assertTrue(item.reliable)
         self.assertLess(item.p_mean, 0.5)
+        self.assertIn("gate=posterior_mean_low", item.detail)
 
     def test_ucb_unknown_cell_is_optimistically_tried_then_misses_lower_its_score(self):
         md = MapData((P0,), (), None)
@@ -122,20 +123,27 @@ class UtilityDeciderTests(unittest.TestCase):
         self.assertFalse(s_before.reliable)
         for _ in range(4):
             g.record(200.0, 0.0, hit=False)
+        # 4次失败仍不足可靠门槛：UCB下降但继续 ATTACK，不提前封锁。
+        low = UtilityDecider(g, make_cfg(), md).decide(1.0, anchor=ANCHOR, world=WORLD, monsters=(Box(200.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual(low.intent, INTENT_ATTACK)
+        for _ in range(4):
+            g.record(200.0, 0.0, hit=False)      # 累计8次，达到可靠样本数后才是可靠坏格
         d2 = UtilityDecider(g, make_cfg(), md)
-        second = d2.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(200.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
+        second = d2.decide(2.0, anchor=ANCHOR, world=WORLD, monsters=(Box(200.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
         s_after = next(it for it in second.scores if it.kind == "monster")
         self.assertLess(s_after.p_ucb, s_before.p_ucb)
         self.assertLess(s_after.score, s_before.score)
-        self.assertEqual(second.intent, INTENT_MOVE, "多次未出现新血条 -> 均值下降，改为走近")
+        self.assertTrue(s_after.reliable)
+        self.assertEqual(second.intent, INTENT_MOVE, "达到可靠样本数且后验仍差 -> 封锁 ATTACK，改为 MOVE_TO")
 
     def test_all_visible_monsters_scored_without_hard_platform_lock_and_soft_hysteresis(self):
         md = MapData((P0, P1LOW), (), {("p0", "p1"): ({"kind": DROP_DOWN, "drop_ranges": ((90.0, 110.0),)},)})
         g = grid()
-        # p1 高命中、p0 低命中 -> 首拍去 p1；但 p0 怪始终入列打分，没有硬锁过滤。
+        # p1 高命中、p0 是达到可靠门槛的坏格 -> 首拍去 p1；但 p0 怪始终入列打分，没有硬锁过滤。
+        for _ in range(8):
+            g.record(60.0, 0.0, hit=False)
         for _ in range(5):
             g.record(50.0, 40.0, hit=True)
-            g.record(60.0, 0.0, hit=False)
         # 关闭纯探索项干扰，专门验证旧 TRANSITION 目标消失后不是被硬锁留在 p1。
         d = UtilityDecider(g, make_cfg(exploration_reward_px=0.0, explore_unvisited_bonus_px=0.0, explore_revisit_max_reward_px=0.0,
                                        cross_platform_attack_enabled=False), md)
@@ -202,8 +210,9 @@ class UtilityDeciderTests(unittest.TestCase):
         d = UtilityDecider(g, make_cfg(decision_period_sec=0.20, decision_switch_confirm_sec=0.15), MapData((P0,), (), None))
         a = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((a.intent, a.target_platform_id), (INTENT_ATTACK, "p0"))
-        for _ in range(4):
-            g.record(60.0, 0.0, hit=False)      # 后验均值降低 -> raw 立即变 MOVE_TO
+        for _ in range(8):
+            g.record(60.0, 0.0, hit=False)      # 8次失败成为可靠坏格 -> raw 立即变 MOVE_TO
+        self.assertTrue(g.estimate(60.0, 0.0).reliable)
         switched = d.decide(0.20, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((switched.intent, switched.target_platform_id), (INTENT_MOVE, "p0"),
                          "ATTACK 授权不得靠 confirm 延迟续命：raw 不再合法时同一拍撤销")
@@ -273,41 +282,127 @@ class AttackGateTests(unittest.TestCase):
         return UtilityDecider(g or grid(), c, md or MapData((self.WIDE,), (), None))
 
     def test_far_unknown_monster_outside_physical_envelope_only_yields_move_to_not_attack(self):
-        # 370px 超出已知/未知通用物理包络360 -> 只靠近
+        # 430px 超出已知/未知通用物理包络400（名义宽800）-> 只靠近
         d = self._decider()
-        dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(370.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(430.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual((dec.intent, dec.target_platform_id, dec.direction), (INTENT_MOVE, "wide", DIR_RIGHT))
         self.assertIn("gate=outside_attack_envelope", next(it for it in dec.scores if it.kind == "monster").detail)
-        # 未知格收紧到240：250px 的 attempts==0 格也不准 ATTACK；先 MOVE_TO 靠近到包络内
+        # 未知格仍收紧到240：250px 的 attempts==0 格也不准 ATTACK；先 MOVE_TO 靠近到包络内
         dmid = self._decider()
         mid = dmid.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(250.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual(mid.intent, INTENT_MOVE)
         self.assertIn("gate=outside_unknown_attack_envelope", next(it for it in mid.scores if it.kind == "monster").detail)
         # 240 内未知格首拍仍可 ATTACK（乐观探索仍在 score 内，不另设 probe 动作）
         d2 = self._decider()
-        near = d2.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(230.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        near = d2.decide(1.0, anchor=ANCHOR, world=WORLD, monsters=(Box(230.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual(near.intent, INTENT_ATTACK)
         self.assertIn("gate=attack_ok", next(it for it in near.scores if it.kind == "monster").detail)
-        # 已有命中样本的远格 mean>.5 attempts>0：不受未知格240限制，仍可用通用360包络
+        # 已有命中样本的远格 attempts>0：不受未知格240限制，可一直用到通用400包络
         g = grid()
         g.record(350.0, 0.0, hit=True)
+        g.record(399.0, 0.0, hit=True)
         known = self._decider(g=g).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(350.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual(known.intent, INTENT_ATTACK)
         self.assertIn("gate=attack_ok", next(it for it in known.scores if it.kind == "monster").detail)
+        far_known = self._decider(g=g).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(399.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        self.assertEqual(far_known.intent, INTENT_ATTACK)
+        self.assertEqual(next(it for it in far_known.scores if it.kind == "monster").cell, (19, 0))
+        # 未知远格即使仍在通用包络内也不能试探
+        far_unknown = self._decider().attack_target_eligible(390.0, 0.0, now=None)
+        self.assertEqual(far_unknown, (False, "outside_unknown_attack_envelope"))
 
-    def test_vertical_envelope_blocks_too_high_or_too_low_even_same_platform(self):
-        # 陡坡让同一平台上的目标相对玩家脚底出现 |dy|>包络：玩家(100,100)，目标(200,220) dy=+120>down80
-        down_heights = Platform("down", 0.0, 300.0, 100.0, points=((0.0, 100.0), (100.0, 100.0), (200.0, 220.0), (300.0, 220.0)))
-        d = self._decider(md=MapData((down_heights,), (), None))
-        dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(100.0, 120.0),), current_platform=down_heights, facing=DIR_RIGHT)
+    def test_reliable_good_unlocks_unknown_exploration_from_cold_start_240_to_full_400_envelope(self):
+        # 240px不是攻击距离上限，只是全新技能的冷启动探索半径。
+        g7 = grid()
+        for _ in range(7):
+            g7.record(120.0, 0.0, hit=True)             # 7/7 仍不足 reliable_min_attempts=8 -> 还不算证明过技能
+        self.assertFalse(g7.has_reliable_positive(0.5))
+        self.assertEqual(self._decider(g=g7).attack_target_eligible(250.0, 0.0, now=None), (False, "outside_unknown_attack_envelope"))
+        # 第8次命中 -> 格(6,0)成为可靠好格；技能不再“新”，未知格从240放宽到完整二维包络。
+        g8 = grid()
+        for _ in range(8):
+            g8.record(120.0, 0.0, hit=True)
+        self.assertTrue(g8.has_reliable_positive(0.5))
+        d8 = self._decider(g=g8)
+        for dx, dy in ((250.0, 0.0), (390.0, 0.0), (400.0, 0.0),
+                       (390.0, 299.0), (-390.0, -300.0), (300.0, 300.0)):
+            self.assertEqual(d8.attack_target_eligible(dx, dy, now=None), (True, "attack_ok"), (dx, dy))
+            self.assertEqual(d8.grid.estimate(dx, dy).attempts, 0, "确为未学过的未知格")
+        for dx, dy in ((400.1, 0.0), (250.0, 301.0), (250.0, -301.0), (450.0, 0.0)):
+            self.assertEqual(d8.attack_target_eligible(dx, dy, now=None), (False, "outside_attack_envelope"), (dx, dy))
+        # 真正决策：单只250px未知怪现在可首次 ATTACK，而不是只靠距离分观察却永远红框。
+        dec = UtilityDecider(g8, make_cfg(), MapData((self.WIDE,), (), None)).decide(
+            10.0, anchor=ANCHOR, world=WORLD, monsters=(Box(250.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        self.assertEqual((dec.intent, dec.target_platform_id, dec.direction), (INTENT_ATTACK, "wide", DIR_RIGHT))
+        item = next(it for it in dec.scores if it.kind == "monster")
+        self.assertEqual((item.attempts, item.reliable, item.cell), (0, False, (12, 0)))
+        self.assertIn("gate=attack_ok", item.detail)
+        # 未知探索仍有全局3s冷却：同一决策器下一拍该远未知格不再连续承诺ATTACK；新决策器/冷却后恢复。
+        d8b = UtilityDecider(g8, make_cfg(), MapData((self.WIDE,), (), None))
+        first = d8b.decide(10.0, anchor=ANCHOR, world=WORLD, monsters=(Box(250.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        self.assertEqual(first.intent, INTENT_ATTACK)
+        throttled = d8b.decide(10.2, anchor=ANCHOR, world=WORLD, monsters=(Box(250.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        self.assertIn("gate=unknown_cell_explore_cooldown", next(it for it in d8b.last_items if it.kind == "monster").detail)
+        self.assertEqual(throttled.intent, INTENT_MOVE)
+        d8c = UtilityDecider(g8, make_cfg(), MapData((self.WIDE,), (), None))
+        later = d8c.decide(13.01, anchor=ANCHOR, world=WORLD, monsters=(Box(250.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        self.assertEqual(later.intent, INTENT_ATTACK)
+        self.assertIn("gate=attack_ok", next(it for it in later.scores if it.kind == "monster").detail)
+
+    def test_vertical_envelope_supports_300px_each_side_and_blocks_beyond(self):
+        # 名义高600：上方300、下方300；未知格只收紧水平，不改变纵向可用范围。
+        d = self._decider()
+        for dx, dy, key in ((60.0, 299.0, (3, 14)), (60.0, -299.0, (3, -15)),
+                            (100.0, 300.0, (5, 15)), (100.0, -300.0, (5, -15))):
+            self.assertEqual(d.attack_target_eligible(dx, dy, now=None), (True, "attack_ok"), (dx, dy))
+            self.assertEqual(d.grid.estimate(dx, dy).ix, key[0])
+            self.assertEqual(d.grid.estimate(dx, dy).iy, key[1])
+        for dx, dy in ((100.0, 300.1), (100.0, -300.1), (100.0, 320.0), (100.0, -320.0)):
+            self.assertEqual(d.attack_target_eligible(dx, dy, now=None), (False, "outside_attack_envelope"), (dx, dy))
+        # 陡坡让同一平台上的目标相对玩家脚底出现 dy=+320/-320：在真实 decide 中也必须只靠近。
+        down_heights = Platform("down", 0.0, 300.0, 100.0, points=((0.0, 100.0), (100.0, 100.0), (200.0, 420.0), (300.0, 420.0)))
+        dd = self._decider(md=MapData((down_heights,), (), None))
+        dec = dd.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(100.0, 320.0),), current_platform=down_heights, facing=DIR_RIGHT)
         self.assertEqual(dec.intent, INTENT_MOVE)
         self.assertIn("gate=outside_attack_envelope", next(it for it in dec.scores if it.kind == "monster").detail)
-        # 上坡 dy=-120 超过 up100
-        up_heights = Platform("up", 0.0, 300.0, 100.0, points=((0.0, 100.0), (100.0, 100.0), (200.0, -20.0), (300.0, -20.0)))
-        d2 = self._decider(md=MapData((up_heights,), (), None))
-        dec2 = d2.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(100.0, -120.0),), current_platform=up_heights, facing=DIR_RIGHT)
+        up_heights = Platform("up", 0.0, 300.0, 100.0, points=((0.0, 100.0), (100.0, 100.0), (200.0, -220.0), (300.0, -220.0)))
+        du = self._decider(md=MapData((up_heights,), (), None))
+        dec2 = du.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(100.0, -320.0),), current_platform=up_heights, facing=DIR_RIGHT)
         self.assertEqual(dec2.intent, INTENT_MOVE)
         self.assertIn("gate=outside_attack_envelope", next(it for it in dec2.scores if it.kind == "monster").detail)
+        # 同一陡坡包络内（上/下各299px）是未知近格，应可 ATTACK。
+        near_down = self._decider(md=MapData((Platform("d2", 0.0, 300.0, 100.0, points=((0.0, 100.0), (100.0, 100.0), (200.0, 399.0), (300.0, 399.0))),), (), None))
+        self.assertEqual(near_down.decide(2.0, anchor=ANCHOR, world=WORLD, monsters=(Box(100.0, 299.0),), current_platform=near_down.platforms[0], facing=DIR_RIGHT).intent, INTENT_ATTACK)
+        near_up = self._decider(md=MapData((Platform("u2", 0.0, 300.0, 100.0, points=((0.0, 100.0), (100.0, 100.0), (200.0, -199.0), (300.0, -199.0))),), (), None))
+        self.assertEqual(near_up.decide(2.0, anchor=ANCHOR, world=WORLD, monsters=(Box(100.0, -299.0),), current_platform=near_up.platforms[0], facing=DIR_RIGHT).intent, INTENT_ATTACK)
+
+    def test_hud_distance_cost_is_walk_cost_distinct_from_utility_total(self):
+        # HUD第三个数“攻击距离分”取 ScoreItem.walk_cost（真实计入 Utility 的距离成本），不是 Utility 总分，也不另造新分数。
+        far = self._decider().decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(250.0, 0.0),),
+                                     current_platform=self.WIDE, facing=DIR_RIGHT)
+        item_far = next(it for it in far.scores if it.kind == "monster")
+        self.assertEqual(far.intent, INTENT_MOVE, "新技能尚无可靠好格：250px未知格仍超冷启动240")
+        self.assertAlmostEqual(item_far.walk_cost, 250.0)
+        self.assertAlmostEqual(item_far.score, 1500.0 * item_far.p_ucb - 250.0, places=6)
+        self.assertNotAlmostEqual(item_far.score, item_far.walk_cost, msg="总分=收益-距离成本，不等于距离成本本身")
+        proven = grid()
+        for _ in range(8):
+            proven.record(120.0, 0.0, hit=True)
+        unlocked = self._decider(g=proven).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(250.0, 0.0),),
+                                                  current_platform=self.WIDE, facing=DIR_RIGHT)
+        item_unlocked = next(it for it in unlocked.scores if it.kind == "monster")
+        self.assertEqual(unlocked.intent, INTENT_ATTACK)
+        self.assertAlmostEqual(item_unlocked.walk_cost, 250.0)
+        self.assertNotAlmostEqual(item_unlocked.score, item_unlocked.walk_cost)
+        bad_grid = grid()
+        for _ in range(8):
+            bad_grid.record(60.0, 0.0, hit=False)
+        bad = self._decider(g=bad_grid).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),),
+                                               current_platform=self.WIDE, facing=DIR_RIGHT)
+        item_bad = next(it for it in bad.scores if it.kind == "monster")
+        self.assertEqual((bad.intent, item_bad.reliable, item_bad.attempts), (INTENT_MOVE, True, 8))
+        self.assertAlmostEqual(item_bad.walk_cost, 60.0)
+        self.assertNotAlmostEqual(item_bad.score, item_bad.walk_cost)
 
     def test_unknown_cell_attack_has_global_exploratory_cooldown_but_hit_samples_are_not_throttled(self):
         d = self._decider()
@@ -339,24 +434,61 @@ class AttackGateTests(unittest.TestCase):
         self.assertEqual(a2.intent, INTENT_ATTACK)
         self.assertIn("gate=attack_ok", next(it for it in d4.last_items if it.kind == "monster").detail)
 
-    def test_single_miss_drops_posterior_below_threshold_and_reliable_bad_cell_never_attacks(self):
+    def test_low_sample_misses_keep_attacking_until_reliable_then_bad_cell_never_attacks(self):
         g = grid()
-        g.record(60.0, 0.0, hit=False)                 # Beta(1,2) mean=0.333
+        g.record(60.0, 0.0, hit=False)                 # 1次尝试: Beta(1,2) mean=0.333，但样本不足8次，不是可靠坏格
         d = self._decider(g=g)
         dec = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
-        self.assertEqual(dec.intent, INTENT_MOVE)
-        self.assertIn("gate=posterior_mean_low", next(it for it in dec.scores if it.kind == "monster").detail)
-        for _ in range(7):
-            g.record(60.0, 0.0, hit=False)             # attempts=8 reliable, hits0 -> mean≈0.1
+        self.assertEqual(dec.intent, INTENT_ATTACK, "一次 Miss 不能永久封锁近处格，应继续积累到可靠样本数")
+        item = next(it for it in dec.scores if it.kind == "monster")
+        self.assertIn("gate=attack_ok", item.detail)
+        self.assertFalse(item.reliable)
+        for _ in range(6):
+            g.record(60.0, 0.0, hit=False)             # attempts=7 仍不足可靠门槛
+        self.assertEqual(g.estimate(60.0, 0.0).attempts, 7)
+        self.assertFalse(g.estimate(60.0, 0.0).reliable)
+        d7 = self._decider(g=g)
+        dec7 = d7.decide(4.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        self.assertEqual(dec7.intent, INTENT_ATTACK)
+        self.assertIn("gate=attack_ok", next(it for it in d7.last_items if it.kind == "monster").detail)
+        self.assertTrue(d7.attack_target_eligible(60.0, 0.0, now=None)[0])
+        # 第8次仍失败：达到 reliable_min_attempts=8，低后验才成为可靠坏格并封锁。
+        g.record(60.0, 0.0, hit=False)                 # attempts=8 reliable, hits0 -> mean≈0.1
         self.assertTrue(g.estimate(60.0, 0.0).reliable)
         d2 = self._decider(g=g)
-        dec2 = d2.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
+        dec2 = d2.decide(5.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual(dec2.intent, INTENT_MOVE)
         self.assertIn("gate=posterior_mean_low", next(it for it in dec2.scores if it.kind == "monster").detail)
-        # 即使冷却已过也不会把可靠坏格再当未知格探索
+        # 即使冷却早已过去也不会把可靠坏格再当未知格探索；执行/采样复核回调也一致拒绝。
         d3 = self._decider(g=g)
         dec3 = d3.decide(100.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual(dec3.intent, INTENT_MOVE)
+        self.assertEqual(d3.attack_target_eligible(60.0, 0.0, now=None), (False, "posterior_mean_low"))
+        self.assertFalse(d3.execution_attack_eligible(60.0, 0.0))
+
+    def test_reliable_gate_uses_configured_min_attempts_and_reliably_good_cells_pass(self):
+        # 门槛来自 HitRateConfig.reliable_min_attempts，而不是散落的魔法数。
+        g5 = HitRateGrid(HitRateConfig(persist_path=None, reliable_min_attempts=5), load=False)
+        for _ in range(4):
+            g5.record(60.0, 0.0, hit=False)
+        self.assertEqual(self._decider(g=g5).attack_target_eligible(60.0, 0.0, now=None), (True, "attack_ok"))
+        g5.record(60.0, 0.0, hit=False)                # 第5次失败才可靠坏
+        self.assertTrue(g5.estimate(60.0, 0.0).reliable)
+        self.assertEqual(self._decider(g=g5).attack_target_eligible(60.0, 0.0, now=None), (False, "posterior_mean_low"))
+        # 达到可靠样本数但命中率达到门槛的格子正常打，不能把“可靠”本身当坏格。
+        good = grid()
+        for _ in range(4):
+            good.record(60.0, 0.0, hit=False)
+        for _ in range(4):
+            good.record(60.0, 0.0, hit=True)           # 4/8 -> 后验均值5/10=0.5，刚好通过
+        est = good.estimate(60.0, 0.0)
+        self.assertTrue(est.reliable)
+        self.assertAlmostEqual(est.mean, 0.5)
+        self.assertEqual(self._decider(g=good).attack_target_eligible(60.0, 0.0, now=None), (True, "attack_ok"))
+        # 已尝试过的低样本远格(>240px)不属于未知格：可用通用400包络继续积累，不误受240封锁。
+        far_low = grid()
+        far_low.record(300.0, 0.0, hit=False)
+        self.assertEqual(self._decider(g=far_low).attack_target_eligible(300.0, 0.0, now=None), (True, "attack_ok"))
 
 
 class MoveDirectionHysteresisTests(unittest.TestCase):
@@ -368,14 +500,15 @@ class MoveDirectionHysteresisTests(unittest.TestCase):
     def test_min_hold_prevents_immediate_reverse_even_when_other_side_much_better(self):
         g = grid()
         for dx in (80.0, 300.0, 20.0):
-            g.record(dx, 0.0, hit=False)      # 这些格已知 mean=0.333 -> 双方都导出 MOVE_TO（不是 ATTACK）
-        # 初始：右80已知miss vs 左300已知miss -> 承诺 MOVE 右
+            for _ in range(8):
+                g.record(dx, 0.0, hit=False)  # 8次失败 -> 可靠坏格 -> 双方都导出 MOVE_TO（不是 ATTACK）
+        # 初始：右80可靠坏格 vs 左300可靠坏格 -> 承诺 MOVE 右
         d = self._decider(g)
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(80.0, 0.0), Box(-300.0, 0.0)),
                          current_platform=self.WIDE, facing=DIR_RIGHT, moving_direction=DIR_RIGHT)
         self.assertEqual((first.intent, first.direction), (INTENT_MOVE, DIR_RIGHT))
         self.assertEqual((d._move_direction, d._move_direction_since), (DIR_RIGHT, 0.0))
-        # 0.20s：右侧目标已远到300(仍已知miss)，左侧20很近的已知miss原始分高出>100；但保持不足0.5s -> 仍右
+        # 0.20s：右侧目标已远到300(仍为可靠坏格)，左侧20很近的可靠坏格原始分高出>100；但保持不足0.5s -> 仍右
         at_020 = d.decide(0.20, anchor=ANCHOR, world=WORLD, monsters=(Box(300.0, 0.0), Box(-20.0, 0.0)),
                           current_platform=self.WIDE, facing=DIR_RIGHT, moving_direction=DIR_RIGHT)
         self.assertEqual((at_020.intent, at_020.direction), (INTENT_MOVE, DIR_RIGHT))
@@ -397,19 +530,20 @@ class MoveDirectionHysteresisTests(unittest.TestCase):
     def test_reverse_margin_blocks_small_advantage_after_min_hold_until_advantage_reaches_100(self):
         g = grid()
         for dx in (50.0, 150.0, 220.0):
-            g.record(dx, 0.0, hit=False)       # 这些格 mean=0.333 -> MOVE_TO
+            for _ in range(8):
+                g.record(dx, 0.0, hit=False)   # 8次失败 -> 可靠坏格 -> MOVE_TO
         d = self._decider(g)
         # t0：右50 vs 左150 -> 右更优，承诺右
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 0.0), Box(-150.0, 0.0)),
                          current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual((first.intent, first.direction), (INTENT_MOVE, DIR_RIGHT))
-        # t=0.60 已过最小保持：左50(676-50-40=586) 比 右150(676-150=526) 高约60 < 100 -> 仍保持右
+        # t=0.60 已过最小保持：左50比右150的净分高约60 < 100 -> 仍保持右
         held = d.decide(0.60, anchor=ANCHOR, world=WORLD, monsters=(Box(150.0, 0.0), Box(-50.0, 0.0)),
                         current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual(held.direction, DIR_RIGHT)
         self.assertIn("direction_hold:right", held.reason)
         self.assertIn("reverse_adv=", held.reason)
-        # t=0.80：同一合适保持下 左50(586) 比 右220(456) 高约130 >= 100 -> 允许掉头左
+        # t=0.80：同一合适保持下 左50比右220净分高约130 >= 100 -> 允许掉头左
         turned = d.decide(0.80, anchor=ANCHOR, world=WORLD, monsters=(Box(220.0, 0.0), Box(-50.0, 0.0)),
                           current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual((turned.intent, turned.direction), (INTENT_MOVE, DIR_LEFT))
@@ -417,7 +551,8 @@ class MoveDirectionHysteresisTests(unittest.TestCase):
 
     def test_current_direction_has_no_candidate_allows_switch_even_before_min_hold(self):
         g = grid()
-        g.record(60.0, 0.0, hit=False)
+        for _ in range(8):
+            g.record(60.0, 0.0, hit=False)     # 8次失败 -> 可靠坏格
         d = self._decider(g)
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(60.0, 0.0),), current_platform=self.WIDE, facing=DIR_RIGHT)
         self.assertEqual((first.intent, first.direction), (INTENT_MOVE, DIR_RIGHT))
@@ -465,28 +600,38 @@ class CrossPlatformAttackTests(unittest.TestCase):
         self.assertIn("cross=1", item.detail)
         self.assertIn("cost_mode=in_place_attack_cross", item.detail)
 
-    def test_outside_envelope_or_low_posterior_cross_target_keeps_transition_then_can_become_attack(self):
+    def test_new_skill_far_unknown_cross_target_keeps_transition_then_near_can_become_attack(self):
+        # 全新技能尚无可靠好格：300px未知格仍在冷启动240px之外 -> 只能寻路；走近到240内的未知近格才可首次ATTACK。
         g = grid()
-        for _ in range(8):
-            g.record(50.0, 40.0, hit=True)
         d = UtilityDecider(g, make_cfg(), self._md(with_upper=False))
         far = Box(300.0, 40.0)
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(far,), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((first.intent, first.target_platform_id), (INTENT_TRANSITION, "p1"))
-        # 走近后同一只怪落到已验证近格：目标未变，TRANSITION(T)立即切为原地ATTACK(T)，不等待margin/confirm。
+        self.assertIn("gate=outside_unknown_attack_envelope", next(it for it in first.scores if it.kind == "monster").detail)
+        # 走近后同一只怪落到240内未知近格：目标未变，TRANSITION(T)立即切为原地ATTACK(T)，不等待margin/confirm。
         near = Box(50.0, 40.0)
         second = d.decide(0.20, anchor=ANCHOR, world=WORLD, monsters=(near,), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((second.intent, second.target_platform_id, second.direction), (INTENT_ATTACK, "p1", DIR_RIGHT))
+        self.assertIn("gate=attack_ok", next(it for it in second.scores if it.kind == "monster").detail)
         self.assertTrue(second.reason.startswith("transition_to_inplace_attack old_target=p1 new_intent=ATTACK"), second.reason)
 
     def test_cross_platform_switch_to_different_target_keeps_confirm_hysteresis(self):
         g = grid()
         for _ in range(8):
-            g.record(50.0, 40.0, hit=True)
-        d = UtilityDecider(g, make_cfg(decision_switch_confirm_sec=0.15, decision_switch_margin=10.0), self._md(with_upper=True))
-        # 先在p0规划去p1。
-        first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(300.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+            g.record(50.0, 40.0, hit=True)          # 可靠好格：技能已证明，近格/同偏移格可打
+        for _ in range(9):
+            g.record(240.0, 40.0, hit=True)
+        for _ in range(10):
+            g.record(240.0, 40.0, hit=False)       # 9中10空/共19次：可靠坏格但仍有一定收益，p1怪仍值得被寻路而非原地打
+        self.assertTrue(g.estimate(240.0, 40.0).reliable)
+        self.assertLess(g.estimate(240.0, 40.0).mean, 0.5)
+        d = UtilityDecider(g, make_cfg(decision_switch_confirm_sec=0.15, decision_switch_margin=10.0,
+                                       exploration_reward_px=300.0, explore_unvisited_bonus_px=60.0,
+                                       explore_revisit_max_reward_px=200.0), self._md(with_upper=True))
+        # 先在p0规划去p1（压低纯探索分，让仍有正收益的p1怪成为原始胜者）。
+        first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(240.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((first.intent, first.target_platform_id), (INTENT_TRANSITION, "p1"))
+        self.assertIn("gate=posterior_mean_low", next(it for it in first.scores if it.kind == "monster").detail)
         # 玩家走到另一位置：近处怪属于p2（不同目标），不能借用同目标快速通道；仍需确认窗。
         world2 = WorldPos(500.0, 100.0)
         p2near = Box(50.0, 40.0)
@@ -498,23 +643,32 @@ class CrossPlatformAttackTests(unittest.TestCase):
         won = d.decide(0.36, anchor=ANCHOR, world=world2, monsters=(p2near,), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((won.intent, won.target_platform_id), (INTENT_ATTACK, "p2"))
 
-    def test_unknown_cross_uses_existing_exploration_and_shared_cell_miss_affects_same_platform(self):
+    def test_unknown_cross_keeps_low_sample_cell_until_reliable_and_shared_cell_affects_same_platform(self):
         g = grid()
         d = UtilityDecider(g, make_cfg(), self._md())
         first = d.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
         self.assertEqual((first.intent, first.target_platform_id), (INTENT_ATTACK, "p1"))
         self.assertTrue(first.reason.startswith("top:monster"))
-        # 一次真实Miss共用同一格：跨台后验降到阈值下不再打；同平台同偏移格也一起受影响。
+        # 一次真实Miss后只有1次样本，均值虽低但还不是可靠坏格：仍继续 ATTACK 同一格，不换层也不封锁。
         g.record(50.0, 40.0, hit=False)
         d2 = UtilityDecider(g, make_cfg(), self._md())
         cross_again = d2.decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
-        self.assertEqual((cross_again.intent, cross_again.target_platform_id), (INTENT_TRANSITION, "p1"))
-        self.assertIn("gate=posterior_mean_low", next(it for it in cross_again.scores if it.kind == "monster").detail)
+        self.assertEqual((cross_again.intent, cross_again.target_platform_id), (INTENT_ATTACK, "p1"))
+        low_item = next(it for it in cross_again.scores if it.kind == "monster")
+        self.assertIn("gate=attack_ok", low_item.detail)
+        self.assertFalse(low_item.reliable)
+        # dy=0 是另一格，不受该格低样本影响，正常 ATTACK。
         same_after = UtilityDecider(g, make_cfg(), self._md()).decide(0.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 0.0),), current_platform=P0, facing=DIR_RIGHT)
-        # 同平台该dx使用同一ix且dy=0是另一格；构造同平台但映射不同平台的验证由共用HitRateGrid直接给出：
-        self.assertLess(g.estimate(50.0, 40.0).mean, 0.5)
-        # 同平台命中率只需证明同一格对象确实共用（这里dy=0不是同格，仍应正常ATTACK）。
         self.assertEqual(same_after.intent, INTENT_ATTACK)
+        # 继续失败到8次：成为可靠坏格；跨台与同平台共用同一格，资格都拒绝，跨台改回寻路 TRANSITION。
+        for _ in range(7):
+            g.record(50.0, 40.0, hit=False)
+        self.assertLess(g.estimate(50.0, 40.0).mean, 0.5)
+        self.assertTrue(g.estimate(50.0, 40.0).reliable)
+        d3 = UtilityDecider(g, make_cfg(), self._md())
+        cross_blocked = d3.decide(9.0, anchor=ANCHOR, world=WORLD, monsters=(Box(50.0, 40.0),), current_platform=P0, facing=DIR_RIGHT)
+        self.assertEqual((cross_blocked.intent, cross_blocked.target_platform_id), (INTENT_TRANSITION, "p1"))
+        self.assertIn("gate=posterior_mean_low", next(it for it in cross_blocked.scores if it.kind == "monster").detail)
         same_shared = UtilityDecider(g, make_cfg(), self._md()).attack_target_eligible(50.0, 40.0, now=None)
         self.assertEqual(same_shared, (False, "posterior_mean_low"))
 

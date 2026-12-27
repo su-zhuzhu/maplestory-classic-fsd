@@ -72,7 +72,7 @@ log = get_logger("debug")
 # 纯绘制/投影在 debug_overlay.py，独立 debug 预览与 main.py --overlay 共用同一套样式与函数。
 from debug_overlay import (  # noqa: E402,F401
     _clip_segment_to_rect, _clamp_box, _draw_platform_labels, _draw_rope_cooldowns, _format_platform_label, _make_text_panel,
-    _match_target_detection, _monster_score_map, _paste_opaque_panel, _put_label, _visible_platform_centers,
+    _match_target_detection, _monster_score_map, _monster_item_map, _paste_opaque_panel, _put_label, _visible_platform_centers,
     _world_to_screen, compose_snapshot, project_route, render_overlay_layer, save_snapshot_png,
     PLAYER_BOX_WIDTH, PLAYER_BOX_HEIGHT, PLAYER_BOX_THICKNESS, BAR_COLOR,
     PLAYER_COLOR, TEXT_COLOR, SCORE_MATCH_TOL_PX, MONSTER_BOX_COLOR, ATTACK_HINT_COLOR, MONSTER_BGR,
@@ -120,6 +120,7 @@ def _run_debug(args: argparse.Namespace) -> int:
         return 1
     log.info(f"只读预演当前生效技能：{format_binding(active_binding)}；档案只读路径={skill_json_path}")
     log.info(f"推理活动带 ROI=(x={rx}, y={ry}, w={rw}, h={rh})；只画无 ID 框：怪物红/玩家粉/原始血条洋红；绳只画地图数据；决策只打印终端")
+    log.info("怪物标签=置信度 · UtilityAI总分 · 攻击距离分（三个数字；攻击距离分是该怪计入 Utility 的距离成本 walk_cost：同平台=abs(dx)px，跨平台=路网+落点后步行成本）")
     if not MODEL_PATH.is_file():
         log.error(f"启动失败：找不到合并视觉模型：{MODEL_PATH}")
         return 1
@@ -222,6 +223,18 @@ def _run_debug(args: argparse.Namespace) -> int:
                     detected_name = map_reader.read(frame)
                     if detected_name:
                         _name, map_file = resolve_existing_map(cfg.DATA_DIR / "maps", detected_name)
+                        if map_file is None:
+                            # 多个同基础罗马后缀候选无法可靠消歧：保持不确定，不加载任一猜测地图。
+                            map_ocr_fails += 1
+                            if map_ocr_fails == 1:
+                                log.warning(f"小地图地图名OCR=「{detected_name}」存在多个同基础地名的罗马后缀候选，无法可靠消歧 -> 保持不确定，不加载猜测地图")
+                            if map_ocr_fails >= 5:
+                                map_pending = False
+                                log.warning("小地图地图名无法可靠消歧 -> 仅用临时平台预览；debug 不录制地图，可用 --map 指定明确地图。")
+                            time.sleep(0.01)
+                            continue
+                        if _name and _name != detected_name:
+                            log.info(f"小地图地图名OCR=「{detected_name}」-> 地图库规范名=「{_name}」")
                         map_data = load_map(map_file)
                         navigator = Navigator(map_data, grid=grid, hcfg=hcfg, config=nav_cfg, rng=__import__("random").Random())
                         map_pending = False
@@ -331,15 +344,22 @@ def _run_debug(args: argparse.Namespace) -> int:
                             route_preview, route_screen, route_label = None, (), None
             except Exception:
                 route_preview, route_screen, route_label, attack_hint = None, (), None, None
-            # 所有可见怪细框的 Utility score：取最近预览拍原始单列表 monster 项，按世界脚底投影与怪框最近唯一匹配（无 track_id）。
+            # 所有可见怪细框的 UtilityAI 总分 + 攻击距离分：取最近预览拍原始单列表 monster 项，按世界脚底投影与怪框最近唯一匹配（无 track_id）。
             try:
-                monster_scores = _monster_score_map(detections, decision.scores if decision is not None else (), player_center, world_pos, navigator.cfg)
+                item_by_det = _monster_item_map(detections, decision.scores if decision is not None else (), player_center, world_pos, navigator.cfg)
+                monster_scores = {idx: float(it.score) for idx, it in item_by_det.items()}
+                attack_distance_scores = {
+                    idx: float(it.walk_cost) for idx, it in item_by_det.items()
+                    if getattr(it, "walk_cost", None) is not None and math.isfinite(float(it.walk_cost))
+                }
             except Exception:
                 monster_scores = {}
+                attack_distance_scores = {}
             layer = render_overlay_layer(int(region["width"]), int(region["height"]), detections, player_center, bars,
                                          route_screen=route_screen, route_label=route_label, monster_scores=monster_scores,
                                          attack_hint=attack_hint,
-                                         route_arrow=bool(route_label and route_label.startswith("PATROL")))
+                                         route_arrow=bool(route_label and route_label.startswith("PATROL")),
+                                         attack_distance_scores=attack_distance_scores)
             # 可见平台 ID 标签：黑底白字实心小牌，位于平台可见部分的水平中点（随世界坐标投影移动，不是顶部信息框）。
             _draw_platform_labels(layer, navigator, player_center, world_pos,
                                   score_items=(decision.scores if decision is not None else ()), now=now)

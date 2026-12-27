@@ -201,6 +201,21 @@ class HitRateGridTests(unittest.TestCase):
             self.assertIn(">1 格<", new_html)
             self.assertIn("命中 2 次 · 打空 1 次", new_html)
 
+    def test_grid_supports_800x600_attack_region_with_20px_buckets(self):
+        # 名义范围：水平 ±400（左右共享 abs，共20列）、纵向上方300/下方300（共30行）。
+        c = cfg(cell_width_px=20.0, cell_height_px=20.0)
+        self.assertEqual(bucket_of(399.9, 299.9, c), (19, 14))
+        self.assertEqual(bucket_of(-399.9, -299.9, c), (19, -15))
+        self.assertEqual(bucket_of(300.0, 300.0, c), (15, 15))
+        self.assertEqual(bucket_of(-300.0, -300.0, c), (15, -15))
+        g = HitRateGrid(c, load=False)
+        for dx, dy in ((399.0, 299.0), (-399.0, -299.0), (399.0, -299.0), (-399.0, 299.0)):
+            g.record(dx, dy, hit=True)
+        cells = {(x.ix, x.iy): (x.hits, x.attempts) for x in g.cells()}
+        self.assertEqual(cells, {(19, 14): (2, 2), (19, -15): (2, 2)},
+                         "水平左右共享；上下分离；远端仍按一个点落一个桶")
+        self.assertTrue(HitRateConfig().persist_path is None)
+
     def test_config_validation(self):
         with self.assertRaises(ValueError):
             HitRateConfig(cell_width_px=0.0)

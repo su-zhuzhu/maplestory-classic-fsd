@@ -42,13 +42,13 @@ class NavigatorConfig:
     movement_trend_window_sec: float = 0.12    # 估计玩家自身移动趋势的短窗
     move_direction_min_hold_sec: float = 0.50  # 同平台 MOVE_TO 保持当前方向的最小时间（未标定；用户建议0.4~0.6s）
     move_direction_reverse_margin: float = 100.0  # 反方向最高分必须高出当前方向最高分此余量才准掉头（未标定；用户建议80~120）
-    attack_intent_min_mean: float = 0.5        # 目标后验均值达到此值才决策 ATTACK，否则 MOVE_TO
+    attack_intent_min_mean: float = 0.5        # 后验均值低于此值且该格已达可靠样本门槛(HitRateConfig.reliable_min_attempts)才封锁 ATTACK；低样本格继续尝试
     cross_platform_attack_enabled: bool = True # 近距异平台目标通过同一命中包络即可原地ATTACK，不强制换层；False完整回退旧行为
-    # Attack 物理候选包络（未标定起步值；当前有效命中样本 |dx|<340、dy∈[-80,+60]px 附近，留少量余量）
-    attack_max_abs_dx_px: float = 360.0        # 已有样本格的 |dx| 硬上限；超过只 MOVE_TO 靠近，不 ATTACK
-    attack_unknown_max_abs_dx_px: float = 240.0  # attempts==0 未知格探索更紧的水平包络（未标定；先靠近到240px内才允许首次试探）
-    attack_max_dy_up_px: float = 100.0         # 目标在玩家上方（dy<0）最大允许 |dy|
-    attack_max_dy_down_px: float = 80.0        # 目标在玩家下方（dy>0）最大允许 dy
+    # Attack 物理候选包络（名义覆盖 800×600：水平 abs(dx)≤400，上方 dy≥-300，下方 dy≤300；未标定起步值）
+    attack_max_abs_dx_px: float = 400.0        # 既有样本格可覆盖的前方距离硬上限（名义宽800）；超过只 MOVE_TO 靠近，不 ATTACK
+    attack_unknown_max_abs_dx_px: float = 240.0  # 冷启动半径：仅当技能尚无可靠好格(attempts>=reliable_min且mean>=门槛)时，未知格只许240px内试探；有可靠好格后未知格按400通用包络做有界探索
+    attack_max_dy_up_px: float = 300.0         # 目标在玩家上方（dy<0）最大允许 |dy|（名义高600的上半）
+    attack_max_dy_down_px: float = 300.0       # 目标在玩家下方（dy>0）最大允许 dy（名义高600的下半）
     exploratory_attack_cooldown_sec: float = 3.0  # 仅 attempts==0 的未知格探索：两次未知格 ATTACK 承诺的最小间隔
     patrol_baseline_score: float = 0.0         # Patrol 保底分
     action_continuity_bonus_px: float = 30.0   # 继续当前已承诺意图/平台的粘性分
@@ -158,9 +158,10 @@ class NavigatorConfig:
     rope_grab_still_fail_sec: float = 0.40
     rope_grab_unconfirmed_timeout_sec: float = 1.50  # 起抓后超过此秒数仍无world_y持续爬升确认：无论屏幕高度停在哪都判本次抓空并松Up（防斜坡落点/悬停卡死）
     rope_top_min_elapsed_sec: float = 0.80
-    rope_top_no_improve_sec: float = 0.35
+    rope_top_no_improve_sec: float = 0.35       # 屏幕脚底多久未刷新上行高点才算顶部候选；还必须同时有下方世界坐标到达证据
     rope_top_min_rise_px: float = 6.0
     rope_top_progress_eps_px: float = 0.25
+    rope_top_world_tol_mm: float = 1.0          # 新鲜 world 最高进展距地图绳 top_y 的容差（世界坐标有量化/细小像素误差，不要求恰好相等）
     climb_down_leave_px: float = 2.5
     climb_dismount_min_move_mm: float = 0.30   # 爬到顶后朝目标平台方向实际横移至少这么多世界mm才算已离开绳列（暂定，可调）
     climb_dismount_confirm_samples: int = 2    # 新鲜小地图位置连续多少帧确认“横移离开绳列且落在目标平台”即可松方向键收尾
@@ -203,7 +204,7 @@ class NavigatorConfig:
             "rope_top_min_elapsed_sec", "rope_top_no_improve_sec", "rope_top_min_rise_px",
             "rope_hang_x_tol_mm", "rope_hang_y_stable_mm", "rope_hang_confirm_sec", "rope_recover_land_y_tol_mm",
             "rope_recover_no_progress_sec", "rope_recover_timeout_sec", "rope_recover_retry_pause_sec",
-            "rope_top_progress_eps_px", "climb_down_leave_px", "climb_dismount_min_move_mm", "climb_down_slide_min_sec",
+            "rope_top_progress_eps_px", "rope_top_world_tol_mm", "climb_down_leave_px", "climb_dismount_min_move_mm", "climb_down_slide_min_sec",
             "climb_down_slide_max_sec", "climb_down_target_tol_mm", "climb_down_grab_timeout_sec",
             "patrol_edge_margin_mm", "patrol_viewport_margin_px", "patrol_coverage_ttl_sec", "feet_offset_y_px",
         )

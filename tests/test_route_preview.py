@@ -196,9 +196,10 @@ class DebugActionHintTests(unittest.TestCase):
         chosen_attack = chosen_monster_item(s_attack.decision)
         self.assertIsNotNone(chosen_attack)
         self.assertEqual((chosen_attack.target_platform_id, chosen_attack.direction, chosen_attack.score), ("p0", "right", s_attack.decision.score))
-        # 同格后验降到0.5以下 -> 预览改为 MOVE_TO 靠近同一只高分怪：仍选中它，但语义是寻怪而不是当下攻击。
-        g.record(60.0, 0.0, hit=False)
-        g.record(60.0, 0.0, hit=False)
+        # 同格继续失败并达到可靠样本数(8次)后仍是低后验坏格 -> 预览改为 MOVE_TO 靠近同一只高分怪：仍选中它，但语义是寻怪而不是当下攻击。
+        for _ in range(7):
+            g.record(60.0, 0.0, hit=False)       # 累计 1中/8按：reliable=True, mean=2/10=0.2 < 0.5
+        self.assertTrue(g.estimate(60.0, 0.0).reliable)
         s_move = nav.preview_update(Observation(now=0.20, anchor=(500.0, 400.0), world=WorldPos(100.0, 100.0), monsters=(det,)))
         self.assertEqual(s_move.decision.intent, INTENT_MOVE)
         chosen_move = chosen_monster_item(s_move.decision)
@@ -299,6 +300,33 @@ class DebugPatrolRouteTests(unittest.TestCase):
 
 
 class DebugMonsterScoreLabelTests(unittest.TestCase):
+    def test_monster_label_is_exactly_confidence_utility_and_attack_range_three_numbers(self):
+        import debug
+        from unittest import mock
+        from vision import Detection
+        dets = [Detection("monster", 0.93, 40.0, 80.0, 140.0, 180.0),
+                Detection("monster", None, 240.0, 80.0, 340.0, 180.0)]
+        seen = []
+        orig = debug.MONSTER_LABEL_ANNOTATOR.annotate
+
+        def spy(*args, **kwargs):
+            seen.append(list(kwargs.get("labels") or []))
+            return orig(*args, **kwargs)
+
+        with mock.patch.object(debug.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
+            debug.render_overlay_layer(900, 240, dets, monster_scores={0: 896.5, 1: 896.5},
+                                       attack_distance_scores={0: 250.0, 1: 250.0})
+        # 仅三个数：置信度(2位小数) · UtilityAI总分(1位小数) · 攻击距离分(=计分实际扣的距离成本250.0px)。
+        self.assertEqual(seen, [["0.93 · 896.5 · 250.0", "896.5 · 250.0"]])
+        self.assertEqual(seen[0][0].count("·"), 2)
+        for verbose in ("atkRangeScore", "gate=", "dx=", "cell=", "|"):
+            self.assertNotIn(verbose, seen[0][0])
+        # 无攻击距离分时保持旧两段；无置信度时省略第一项。
+        with mock.patch.object(debug.MONSTER_LABEL_ANNOTATOR, "annotate", side_effect=spy):
+            debug.render_overlay_layer(900, 240, dets, monster_scores={0: 896.5, 1: 512.34},
+                                       attack_distance_scores={0: float("nan")})
+        self.assertEqual(seen[-1], ["0.93 · 896.5", "512.3"])
+
     def test_scores_match_each_current_thin_red_box_by_projected_foot_without_track_id(self):
         import debug
         from vision import Detection

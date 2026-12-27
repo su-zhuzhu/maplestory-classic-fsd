@@ -83,7 +83,10 @@ class BuildConfig:
     ay_informative_span_px: float = 10.0      # 录制内 ay 变化幅度超过此值才把 ay 当垂直运动证据
     # ---- 被动/自然腾空：无 jump/down+jump 触发但垂直速度异常 ----
     passive_ay_half_window_sec: float = 0.13
-    passive_ay_down_speed_px_s: float = 150.0 # 帧外无触发键时，屏幕 ay 向下速度达到此值视为坠落/击飞段种子
+    # 帧外无触发键时，屏幕 ay 向下速度达到此值视为坠落/击飞段种子。实测正常主动跳跃/高速坠落约>150px/s，
+    # 但按住方向走出平台边缘的慢速走落只有约80~125px/s；150会把这种慢走落误留为 GROUND，把下落轨迹拟合进
+    # 源平台尾端（如东部岩山Ⅱ P3 尾端混入 P5 轨迹）。降到80可分离慢走落，同时真正坡面行走通常<50px/s。
+    passive_ay_down_speed_px_s: float = 80.0
     passive_fallback_my_speed_mm_s: float = 5.0   # 无可用 ay 的旧/合成录制：世界 y 垂直速度绝对值阈值
     passive_my_down_speed_mm_s: float = 10.0      # ay 可用时额外用世界 y 向下速度补抓镜头跟随后的真坠落；高于普通下坡行走速度，避免把正常地形走成腾空
     passive_my_max_half_window_sec: float = 0.55  # 世界 my 斜率窗口自适应上限：低帧率时至少覆盖4个实际样本，25Hz 仍用原 ±half
@@ -967,7 +970,7 @@ def extract_observed_jumps(frames: list[RawFrame], states: list[str], platforms:
     """
     out: list[dict] = []
     stats = {"jump_episodes": 0, "jump_resolved": 0, "jump_landing_unresolved": 0,
-             "jump_same_platform": 0, "jump_unbounded": 0}
+             "jump_same_platform": 0, "jump_unbounded": 0, "jump_without_key_rejected": 0}
     n = len(frames)
     i = 0
     half = float(cfg.observed_takeoff_halfwidth_mm)
@@ -980,6 +983,11 @@ def extract_observed_jumps(frames: list[RawFrame], states: list[str], platforms:
             i += 1
         end = i                                   # exclusive
         stats["jump_episodes"] += 1
+        # 只有显式按下跳跃键起始的 AIR_JUMP 才能成为连通性证据。AIR_JUMP 状态机在个别低帧率/边界帧
+        # 可能残留覆盖到无 jump 的碎片段；被击飞/自然走落的 AIR_PASSIVE 更绝不在此登记为跳跃边。
+        if "jump" not in frames[start].keys:
+            stats["jump_without_key_rejected"] += 1
+            continue
         if start == 0 or end >= n:
             stats["jump_unbounded"] += 1
             continue
@@ -1000,6 +1008,7 @@ def extract_observed_jumps(frames: list[RawFrame], states: list[str], platforms:
             stats["jump_same_platform"] += 1
             continue
         first_keys = frames[start].keys
+        # down 与 jump 同时/先后在起跳首帧出现才是主动下跳；普通走落没有 jump，不会走到这里。
         kind = "DROP_DOWN" if "down" in first_keys else "JUMP_UP"
         dx = float(land.mx) - float(take.mx)
         seen = set().union(*(frames[k].keys for k in range(start, end)))

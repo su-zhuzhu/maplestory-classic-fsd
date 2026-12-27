@@ -11,7 +11,10 @@
   * 每格命中率先验为 Beta(alpha0, beta0)（默认均匀 Beta(1,1)），后验 Beta(alpha0+hits, beta0+attempts-hits)。
   * 打分用「后验均值 + 不确定性奖励（UCB 近似）」：mean + kappa * sqrt(mean*(1-mean)/(alpha0+beta0+n+1))。
     n 越大奖励越小；没有样本时仍有乐观探索值，因此不需要单独的 probe/explore 动作。
-  * attempts >= reliable_min_attempts（未标定起点默认 8，可在配置里调 5~10）标记为可靠格。
+  * attempts >= reliable_min_attempts（未标定起点默认 8，可在配置里调 5~10）标记为可靠格；
+    可靠且后验均值低于攻击门槛的格子才视为“可靠坏格”并停止尝试，达到可靠门槛前继续学习。
+  * has_reliable_positive：任一格达到可靠样本数且均值不低于攻击门槛，即确认技能已有“可靠好格”；
+    此时技能不再按新技能把未知格探索限制在冷启动240px，而允许在完整二维攻击包络内继续试探。
 
 本模块不抓屏、不加载模型、不发键、不包含任何 track_id 或逐目标归因。
 """
@@ -146,6 +149,24 @@ class HitRateGrid:
     def estimate(self, dx_px: float, dy_px: float) -> CellEstimate:
         ix, iy = bucket_of(dx_px, dy_px, self.cfg)
         return self.estimate_cell(ix, iy)
+
+    def has_reliable_positive(self, min_mean: float = 0.5) -> bool:
+        """技能是否已有“可靠好格”：任一个格 attempts>=reliable_min_attempts 且后验均值>=min_mean。
+
+        仅用于决定是否仍是新技能：新技能未知格只在冷启动半径内试探；一旦有可靠命中证据，
+        未知格可按完整二维攻击包络做有界探索，从而有机会学到更远/更高的有效范围。
+        """
+        threshold = float(min_mean)
+        if not math.isfinite(threshold):
+            return False
+        for hits, attempts in self._cells.values():
+            if int(attempts) < int(self.cfg.reliable_min_attempts):
+                continue
+            a = float(self.cfg.alpha0) + float(hits)
+            b = float(self.cfg.beta0) + float(int(attempts) - int(hits))
+            if a / (a + b) + 1e-9 >= threshold:
+                return True
+        return False
 
     def cell(self, ix: int, iy: int) -> GridCell:
         key = (int(ix), int(iy))

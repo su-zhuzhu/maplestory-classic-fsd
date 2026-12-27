@@ -154,8 +154,12 @@ def _freeze_edge_value(value):
 def canonicalize_map(md: MapData, cfg: NavigatorConfig | None = None) -> MapData:
     """保守合并被同一片更长表面完全覆盖的重复碎片，返回内存 canonical 地图（不改原 JSON）。
 
-    只合并同时满足：候选宽度 <= 主平台一半、90% 以上 x 范围被覆盖、两者表面在候选全范围
-    的 129 个等距采样点平均高度差 <= 0.75*平台归属容差。真实独立近层不合并。
+    只合并同时满足：
+      * 候选宽度 <= 主平台一半，90% 以上 x 范围被主平台覆盖；
+      * 候选全范围 129 个等距采样点上，平均高度差 <= 0.75*平台归属容差，且**最坏点**高度差
+        <= 0.50*平台归属容差（防止两条独立近层只在尾端靠拢把平均值拉低，如东部岩山Ⅱ P5/P3）；
+      * 两者之间没有任何实测换层证据（observed_jump / observed_traversal，任一方向）——有实测
+        跳跃/下落/攀爬边的平台必然是不同平台，不能因几何接近被别名合并。
     多个候选主平台都满足时取平均高度差最小的；连通边端点同步别名映射、自环删除、完全重复边去重。
     """
     if md.platform_aliases:       # 已规范化
@@ -166,6 +170,14 @@ def canonicalize_map(md: MapData, cfg: NavigatorConfig | None = None) -> MapData
     parent: dict[str, str] = {}
     tol = float(c.same_platform_y_tol_mm)
     mean_limit = tol * 0.75
+    max_limit = tol * 0.50
+    observed_pairs: set[frozenset[str]] = set()
+    for (src, dst), edges in sorted((md.connectivity or {}).items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        if str(src) == str(dst):
+            continue
+        for edge in edges or ():
+            if str(edge.get("evidence", "")) in ("observed_jump", "observed_traversal"):
+                observed_pairs.add(frozenset((str(src), str(dst))))
     for p in plats:
         if p.width <= _EPS:
             continue
@@ -173,6 +185,8 @@ def canonicalize_map(md: MapData, cfg: NavigatorConfig | None = None) -> MapData
         for q in plats:
             if q.id == p.id or q.width < p.width * 2.0 - _EPS:
                 continue
+            if frozenset((str(p.id), str(q.id))) in observed_pairs:
+                continue                           # 有实测换层关系的两个原始平台绝不是同一表面的重复碎片
             overlap = max(0.0, min(p.x2, q.x2) - max(p.x1, q.x1))
             if overlap / p.width + _EPS < 0.90:
                 continue
@@ -182,11 +196,12 @@ def canonicalize_map(md: MapData, cfg: NavigatorConfig | None = None) -> MapData
                 x = p.x1 + (p.x2 - p.x1) * i / n
                 diffs.append(abs(float(p.y_at(x)) - float(q.y_at(x))))
             mean_diff = sum(diffs) / len(diffs)
-            if mean_diff <= mean_limit + _EPS:
-                candidates.append((mean_diff, -q.width, abs(float(q.y_at(p.center_x)) - float(p.y_at(p.center_x))), str(q.id), q))
+            max_diff = max(diffs)
+            if mean_diff <= mean_limit + _EPS and max_diff <= max_limit + _EPS:
+                candidates.append((mean_diff, max_diff, -q.width, abs(float(q.y_at(p.center_x)) - float(p.y_at(p.center_x))), str(q.id), q))
         if candidates:
-            candidates.sort(key=lambda t: t[:4])
-            parent[str(p.id)] = str(candidates[0][4].id)
+            candidates.sort(key=lambda t: t[:5])
+            parent[str(p.id)] = str(candidates[0][5].id)
     for pid in list(aliases):
         seen = set()
         root = pid

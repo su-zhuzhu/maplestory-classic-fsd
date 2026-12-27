@@ -71,8 +71,8 @@ class NavigatorCadenceTests(unittest.TestCase):
 
     def test_move_hold_is_continuous_and_only_new_decision_can_change_direction(self):
         g = grid()
-        for _ in range(4):
-            g.record(60.0, 0.0, hit=False)
+        for _ in range(8):
+            g.record(60.0, 0.0, hit=False)      # 8次失败 -> 可靠坏格 -> MOVE_TO
         nav = self._nav(g)
         right = Box(60.0)
         left = Box(-60.0)
@@ -332,10 +332,12 @@ class DynamicAttackPlaybackTests(unittest.TestCase):
         self.assertIsNotNone(s3.fight)
         self.assertEqual((s3.fight.direction, s3.fight.dx_px, s3.fight.dy_px), (DIR_RIGHT, 180.0, 0.0))
         self.assertNotEqual(s3.fight.dx_px, s0.decision.scores[0].dx_px if s0.decision.scores else None)
-        # 0.16 右侧出现已知 Miss 格(dx180 attempts>0 mean<0.5)：不得借旧授权出招
-        g.record(180.0, 0.0, hit=False)
+        # 0.16 右侧dx180格累计8次失败，成为可靠坏格：不得借旧授权出招。
+        for _ in range(8):
+            g.record(180.0, 0.0, hit=False)
+        self.assertTrue(g.estimate(180.0, 0.0).reliable)
         s4 = nav.update(Observation(now=0.16, anchor=ANCHOR, world=world, monsters=(m180,)))
-        self.assertIsNone(s4.fight, "已知后验不足格的候选不具 Attack 资格")
+        self.assertIsNone(s4.fight, "可靠坏格候选不具 Attack 资格")
 
 
     def test_resolver_losing_target_before_d_never_presses_d_and_releases_aim_direction(self):

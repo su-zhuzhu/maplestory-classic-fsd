@@ -383,17 +383,100 @@ class SweepGrabClosedLoopTests(unittest.TestCase):
         self.assertTrue(any("CLIMB_GRAB_CONFIRMED rope=r1 mode=SWEEP" in e and "jump_limit=5.33mm" in e for e in ex.events), ex.events)
         self.assertTrue(any("ROPE_CALIB_SAMPLE rope=r1 tag=catch" in e for e in ex.events), ex.events)
         self.assertFalse(any("ROPE_CALIB_UPDATED" in e for e in ex.events), "样本不足前不得凭单帧改有效绳心")
-        # 到顶：屏幕脚底不再上行超过 rope_top_no_improve_sec，且 elapsed/rise 达标 → 松 Up 切目标方向。
+        # 到顶：原屏幕看门狗条件达标且新鲜 world 最佳进展已到地图绳 top_y 附近(允许细小像素误差) → 松 Up 切目标方向。
         now = t0 + 0.90
-        w = fresh(43.70, 168.0)
+        w = fresh(43.70, 166.80)          # rope.top_y=166.71；实测世界坐标略低0.09mm，在容差内仍得到顶
         anchor = (ANCHOR[0], 490.0)
         cmd, release = ex._update_climb_up(Observation(now=now, anchor=anchor, world=w), anchor, w, now)
         self.assertEqual((cmd.kind, release, ex.phase, ex.facing), ("CLIMB_DISMOUNT", True, "CLIMB_DISMOUNT", DIR_RIGHT))
-        self.assertTrue(any("CLIMB_UP_TOP rope=r1" in e for e in ex.events), ex.events)
+        self.assertTrue(any("CLIMB_UP_TOP rope=r1" in e and "world_best_y=166.80 rope_top_y=166.71 world_tol=1.00mm" in e for e in ex.events), ex.events)
         # 在绳稳定样本一致后，本次运行内有效绳心向观测位置修正；原地图数据对象不改。
         self.assertTrue(any("ROPE_CALIB_UPDATED rope=r1 bias=+0.120mm" in e for e in ex.events), ex.events)
         self.assertAlmostEqual(ex._rope_aim_x(rope), 43.70, places=6)
         self.assertEqual(rope.x, 43.58)
+
+    def test_long_rope_screen_plateau_midway_does_not_release_up_until_fresh_world_reaches_top_within_tolerance(self):
+        # 实机回归：长绳攀爬时镜头跟随，屏幕名字牌在125px后停住，但 world_y 仍在上升且离绳顶很远。
+        # 原屏幕看门狗单凭 net_up=125 会在2.93s误报到顶；现在必须再有新鲜世界坐标到达 rope.top_y 附近的证据。
+        md, _low, _high, rope = sweep_map("r1", 43.58)
+        self.assertEqual(rope.top_y, 166.71)
+        ex, _cmd, _planner = enter_climb_up(md, make_cfg())
+        cmd2, rel2 = stage_to_grab(ex, stop_wx=42.58)
+        self.assertEqual((cmd2.kind, rel2, ex.phase), ("CLIMB_UP", False, "GRAB"))
+        t0 = float(ex._grab_started_at)
+        for dt, ay, wy, wx in (
+            (0.10, 590.0, 179.50, 43.00),
+            (0.20, 560.0, 177.00, 43.60),
+            (0.30, 530.0, 175.00, 43.70),
+            (0.40, 505.0, 172.00, 43.72),
+            (0.50, 490.0, 170.00, 43.68),   # 已确认抓住；屏幕脚底最后一次刷新最高点
+        ):
+            now = t0 + dt
+            w = fresh(wx, wy)
+            anchor = (ANCHOR[0], ay)
+            self.assertEqual(ex._update_climb_up(Observation(now=now, anchor=anchor, world=w), anchor, w, now), (None, False))
+        self.assertTrue(ex._grab_confirmed)
+        # 世界仍在上升：168.00、167.72 都离 rope.top_y=166.71 超过1.0mm(细小像素容差)。
+        for dt, wy in ((0.90, 168.00), (1.00, 168.00), (1.10, 167.72)):
+            now = t0 + dt
+            w = fresh(43.70, wy)
+            anchor = (ANCHOR[0], 490.0)     # 屏幕脚底早已静止：elapsed/rise/still_sec 三项原条件均满足
+            out = ex._update_climb_up(Observation(now=now, anchor=anchor, world=w), anchor, w, now)
+            self.assertEqual(out, (None, False), (dt, ex.events))
+            self.assertEqual(ex.phase, "GRAB", "世界未到顶时不得切 CLIMB_DISMOUNT/松 Up")
+            self.assertFalse(any("CLIMB_UP_TOP" in e for e in ex.events), ex.events)
+        self.assertAlmostEqual(float(ex._grab_world_best_y), 167.72)
+        self.assertGreater(float(ex._grab_world_best_y), float(rope.top_y) + float(ex.cfg.rope_top_world_tol_mm))
+        # world 最佳进展到167.70：比 top_y 低0.99mm，在1.0mm容差内；此时屏幕仍静止，两路证据齐备才到顶。
+        now = t0 + 1.20
+        w = fresh(43.70, 167.70)
+        anchor = (ANCHOR[0], 490.0)
+        cmd, release = ex._update_climb_up(Observation(now=now, anchor=anchor, world=w), anchor, w, now)
+        self.assertEqual((cmd.kind, cmd.keys, release, ex.phase, ex.facing), ("CLIMB_DISMOUNT", ("right",), True, "CLIMB_DISMOUNT", DIR_RIGHT))
+        top = next(e for e in ex.events if "CLIMB_UP_TOP rope=r1" in e)
+        self.assertIn("elapsed=1.20s net_up=110.0px", top)
+        self.assertIn("world_best_y=167.70 rope_top_y=166.71 world_tol=1.00mm", top)
+        self.assertIn("屏幕与新鲜世界坐标均确认到顶", top)
+
+    def test_fresh_world_at_top_alone_does_not_release_up_while_original_screen_evidence_still_rising(self):
+        # 世界坐标早已进入绳顶容差，但屏幕脚底仍在刷新高点的最近0.35s内：原屏幕条件未齐，不得提前松 Up。
+        md, _low, _high, rope = sweep_map("r1", 43.58)
+        ex, _cmd, _planner = enter_climb_up(md, make_cfg())
+        stage_to_grab(ex, stop_wx=42.58)
+        t0 = float(ex._grab_started_at)
+        for dt, ay, wy, wx in (
+            (0.10, 590.0, 179.50, 43.00),
+            (0.20, 560.0, 177.00, 43.60),
+            (0.30, 530.0, 175.00, 43.70),
+            (0.40, 505.0, 172.00, 43.72),
+            (0.50, 490.0, 170.00, 43.68),
+        ):
+            now = t0 + dt
+            w = fresh(wx, wy)
+            anchor = (ANCHOR[0], ay)
+            self.assertEqual(ex._update_climb_up(Observation(now=now, anchor=anchor, world=w), anchor, w, now), (None, False))
+        self.assertTrue(ex._grab_confirmed)
+        # 0.80s：world 已到167.50，在 top_y+1.0=167.71 容差内；但屏幕脚底490→480→460仍在刷新高点。
+        for dt, ay, wy in ((0.60, 480.0, 168.50), (0.80, 460.0, 167.50), (0.90, 460.0, 167.40), (1.10, 460.0, 167.40)):
+            now = t0 + dt
+            w = fresh(43.70, wy)
+            anchor = (ANCHOR[0], ay)
+            out = ex._update_climb_up(Observation(now=now, anchor=anchor, world=w), anchor, w, now)
+            self.assertEqual(out, (None, False), (dt, ex.events))
+            self.assertEqual(ex.phase, "GRAB")
+            self.assertFalse(any("CLIMB_UP_TOP" in e for e in ex.events), ex.events)
+        self.assertLessEqual(float(ex._grab_world_best_y), float(rope.top_y) + float(ex.cfg.rope_top_world_tol_mm))
+        self.assertLess(float(now) - float(ex._grab_last_progress_at), float(ex.cfg.rope_top_no_improve_sec) + 1e-9)
+        # 1.20s：屏幕脚底自0.80s起已0.40s无新高，原条件+世界顶证据均满足 → 才松 Up 切目标方向。
+        now = t0 + 1.20
+        w = fresh(43.70, 167.40)
+        anchor = (ANCHOR[0], 460.0)
+        cmd, release = ex._update_climb_up(Observation(now=now, anchor=anchor, world=w), anchor, w, now)
+        self.assertEqual((cmd.kind, cmd.keys, release, ex.phase, ex.facing), ("CLIMB_DISMOUNT", ("right",), True, "CLIMB_DISMOUNT", DIR_RIGHT))
+        top = next(e for e in ex.events if "CLIMB_UP_TOP rope=r1" in e)
+        self.assertIn("world_best_y=167.40 rope_top_y=166.71 world_tol=1.00mm", top)
+        with self.assertRaises(ValueError):
+            make_cfg(rope_top_world_tol_mm=-0.01)
 
     def test_climb_top_dismount_confirms_by_fresh_world_landing_even_when_walking_anchor_y_is_unstable(self):
         # 复现实机：爬到顶后持续按方向键已走上目标平台，但行走/镜头使屏幕锚点 y 抖动，不能只等 _landing_stable。
