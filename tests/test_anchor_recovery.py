@@ -212,10 +212,15 @@ class AnchorRecoveryTimelineTests(unittest.TestCase):
                 self.assertGreaterEqual(taps[0].start, 0.0)
                 self.assertGreater(taps[0].end, taps[0].start)
                 self.assertLessEqual(taps[0].end, down[0].end + 1e-12, "Space必须完整包含在Down长按里")
+                # 新标定：down 按住是短主成分(0.15–0.47s,83%)+长尾成分(0.49–1.55s,17%)的混合。
                 lo, hi = hcfg.down_hold_range_sec
                 self.assertGreaterEqual(down[0].end, float(lo) - 1e-9)
-                self.assertLessEqual(down[0].end, float(hi) + 1e-9)
-                jlo, jhi = hcfg.jump_tap_range_sec if strength > 0 else (0.0, 1.0)
+                if strength > 0:
+                    self.assertLessEqual(down[0].end, float(hcfg.down_hold_long_range_sec[1]) + 1e-9)
+                else:
+                    self.assertLessEqual(down[0].end, float(hi) + 1e-9)
+                # down 已按住时叠的 space 用更短的 down_jump_tap；strength=0 旧分支仍用整体 jump_tap。
+                jlo, jhi = hcfg.down_jump_tap_range_sec if strength > 0 else (0.0, 1.0)
                 self.assertGreater(taps[0].end - taps[0].start, 0.0)
                 if strength > 0:
                     self.assertGreaterEqual(taps[0].end - taps[0].start, float(jlo) - 1e-9)

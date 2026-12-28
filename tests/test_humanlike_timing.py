@@ -17,7 +17,7 @@ for _p in (ROOT, SCRIPTS):
 
 from humanlike_control import DIR_LEFT, DIR_RIGHT, GaussianJitter, HumanlikeConfig, KeyTimeline, MotionComposer  # noqa: E402
 from humanlike_timing import (  # noqa: E402
-    AttackRhythm, AttackRhythmConfig, BoundedBeta, MotorTimingModel, TimingProfile, stagger_simultaneous_onsets,
+    AttackRhythm, AttackRhythmConfig, BoundedBeta, BoundedBetaMixture, BurstRhythm, BurstRhythmConfig, MotorTimingModel, TimingProfile, stagger_simultaneous_onsets,
 )
 from keyboard_executor import timeline_to_events  # noqa: E402
 from navigator import NavigatorConfig  # noqa: E402
@@ -41,46 +41,82 @@ def _dummy_executor(hcfg: HumanlikeConfig, seed: int) -> NavigationExecutor:
 
 
 class BoundedDistributionTests(unittest.TestCase):
-    def test_d_and_space_defaults_are_bounded_right_skewed_and_leave_release_margin(self):
+    def test_real_data_calibrated_defaults_fit_measured_anchors_and_keep_bounds(self):
+        """默认锚点来自 data/v2/sessions 真人按键重标定；计划值比钩子实测低约10ms松键余量。"""
         cfg = HumanlikeConfig()
         self.assertEqual(float(cfg.humanize_strength), 1.0)
         # 旧字段保留原值做兼容/strength=0 回滚。
         self.assertEqual((cfg.attack_pulse_sec, cfg.jump_tap_sec, cfg.attack_interval_sec), (0.06, 0.08, 0.42))
-        self.assertEqual(cfg.attack_pulse_range_sec, (0.055, 0.110))
-        self.assertEqual(cfg.jump_tap_range_sec, (0.080, 0.270))
-        self.assertEqual(cfg.down_hold_range_sec, (0.300, 0.800))
-        self.assertEqual(cfg.chord_stagger_sec, (0.010, 0.035))
+        self.assertEqual(cfg.attack_pulse_range_sec, (0.045, 0.155))
+        self.assertEqual(cfg.attack_pulse_shape, (3.24, 4.94))
+        self.assertEqual(cfg.jump_tap_range_sec, (0.075, 0.255))
+        self.assertEqual(cfg.down_jump_tap_range_sec, (0.070, 0.165))
+        self.assertEqual(cfg.down_hold_range_sec, (0.150, 0.470))
+        self.assertEqual(cfg.down_hold_long_range_sec, (0.490, 1.550))
+        self.assertEqual(cfg.down_hold_long_probability, 0.17)
+        self.assertEqual(cfg.chord_stagger_sec, (0.010, 0.035))     # 仍只为机器人同刻去同步，不冒充实测负间隔
         m = MotorTimingModel(rng=random.Random(12345))
         d = [m.sample_attack_pulse() for _ in range(30000)]
         sp = [m.sample_jump_tap() for _ in range(30000)]
+        dj = [m.sample_down_jump_tap() for _ in range(30000)]
         dh = [m.sample_down_hold() for _ in range(30000)]
-        for values, (lo, hi) in ((d, cfg.attack_pulse_range_sec), (sp, cfg.jump_tap_range_sec), (dh, cfg.down_hold_range_sec)):
+        for values, (lo, hi) in ((d, cfg.attack_pulse_range_sec), (sp, cfg.jump_tap_range_sec),
+                                 (dj, cfg.down_jump_tap_range_sec)):
             self.assertGreaterEqual(min(values), lo - 1e-12)
             self.assertLessEqual(max(values), hi + 1e-12)
             self.assertLess(min(values), lo + (hi - lo) * 0.15)
             self.assertGreater(max(values), hi - (hi - lo) * 0.15)
             self.assertFalse(all(math.isclose(v, values[0], abs_tol=1e-9) for v in values))
-        # 计划值中位：D约87ms（实测再加几ms松键开销→目标55–115）；space约141ms（实测→目标105–185）。
-        self.assertTrue(0.083 <= st.median(d) <= 0.091, st.median(d))
-        self.assertTrue(0.082 <= st.mean(d) <= 0.092, st.mean(d))
-        self.assertGreater(st.pstdev(d), 0.006, "不能再退化成±几毫秒的极窄带")
-        # space 不再强保105ms下限：计划范围80–270ms，中位约171ms、SD约42ms、计划CV约0.246（实测需≥0.20）。
-        self.assertTrue(0.165 <= st.median(sp) <= 0.180, st.median(sp))
-        self.assertTrue(0.165 <= st.mean(sp) <= 0.180, st.mean(sp))
-        self.assertGreaterEqual(st.pstdev(sp) / st.mean(sp), 0.22)
-        self.assertLess(min(sp), 0.095, "不再追原105ms下限：允许较短的自然跳点按")
-        self.assertGreater(max(sp), 0.250, "上尾放宽到与人工实测接近的250ms以上")
-        # down（下跳按住）：旧实测CV仅0.067；新计划均值约0.463s、SD约0.104s、CV约0.225（实测需≥0.20）。
-        self.assertTrue(0.450 <= st.mean(dh) <= 0.480, st.mean(dh))
-        self.assertTrue(0.430 <= st.median(dh) <= 0.470, st.median(dh))
-        self.assertGreaterEqual(st.pstdev(dh) / st.mean(dh), 0.21)
-        self.assertLess(min(dh), 0.32)
-        self.assertGreater(max(dh), 0.76)
-        # 不是全区间均匀分布：靠近中位的密度明显高于两端边缘带。
+        # D 点按：实测均值98.4/SD20.3；计划端均值≈88.6、SD≈18ms，CV≈0.20（旧SD仅10ms）。
+        self.assertTrue(0.085 <= st.mean(d) <= 0.092, st.mean(d))
+        self.assertTrue(0.083 <= st.median(d) <= 0.092, st.median(d))
+        self.assertGreater(st.pstdev(d), 0.016, "离散度应接近真人，不再退化成±几毫秒窄带")
+        self.assertGreater(st.pstdev(d) / st.mean(d), 0.17)
+        # space 普通点按：实测均值150.4/SD33.3；计划端均值≈141、中位≈138、CV≈0.235（旧均值172偏慢）。
+        self.assertTrue(0.137 <= st.mean(sp) <= 0.145, st.mean(sp))
+        self.assertTrue(0.133 <= st.median(sp) <= 0.143, st.median(sp))
+        self.assertGreater(st.pstdev(sp), 0.028)
+        self.assertLess(min(sp), 0.085)
+        self.assertGreater(max(sp), 0.240)
+        # down+space 的跳按更短：实测均值123.5/SD19.6；计划均值≈113.6。
+        self.assertTrue(0.109 <= st.mean(dj) <= 0.118, st.mean(dj))
+        self.assertTrue(0.016 <= st.pstdev(dj) <= 0.023)
+        self.assertLess(max(dj), 0.169)
+        # down 按住：混合分布整体均值≈388ms、SD≈231ms、CV≈0.60,两个成分都真实出现。
+        self.assertTrue(0.375 <= st.mean(dh) <= 0.402, st.mean(dh))
+        self.assertTrue(0.300 <= st.median(dh) <= 0.340, st.median(dh))
+        self.assertGreater(st.pstdev(dh), 0.210)
+        self.assertGreater(st.pstdev(dh) / st.mean(dh), 0.54)
+        short = [v for v in dh if cfg.down_hold_range_sec[0] <= v <= cfg.down_hold_range_sec[1]]
+        long = [v for v in dh if cfg.down_hold_long_range_sec[0] <= v <= cfg.down_hold_long_range_sec[1]]
+        self.assertEqual(len(short) + len(long), len(dh), "每个样本必须落在两个成分之一")
+        self.assertAlmostEqual(len(long) / len(dh), cfg.down_hold_long_probability, delta=0.012)
+        self.assertGreater(max(long), 1.40)
+        # 不是全区间均匀分布：D靠近中位的密度明显高于两端边缘带。
         lo, hi = cfg.attack_pulse_range_sec
         central = sum(lo + (hi - lo) * 0.30 <= v <= lo + (hi - lo) * 0.70 for v in d) / len(d)
         edge = sum(v <= lo + (hi - lo) * 0.10 or v >= hi - (hi - lo) * 0.10 for v in d) / len(d)
         self.assertGreater(central, edge * 2.0)
+
+    def test_mixture_and_distribution_validation_rejects_invalid_components(self):
+        beta = BoundedBeta(0.1, 0.2, 1.5, 2.0)
+        with self.assertRaises(ValueError):
+            BoundedBetaMixture(())
+        with self.assertRaises(ValueError):
+            BoundedBetaMixture(((0.0, beta),))
+        with self.assertRaises(ValueError):
+            BoundedBetaMixture(((-1.0, beta),))
+        with self.assertRaises(ValueError):
+            BoundedBetaMixture(((float("nan"), beta),))
+        with self.assertRaises(ValueError):
+            BoundedBetaMixture(((1.0, "not-a-beta"),))
+        mix = BoundedBetaMixture(((2.0, BoundedBeta(0.1, 0.2, 2.0, 2.0)), (1.0, BoundedBeta(0.5, 0.8, 2.0, 2.0))))
+        self.assertAlmostEqual(sum(w for w, _ in mix.components), 1.0)
+        self.assertEqual((mix.lo, mix.hi), (0.1, 0.8))
+        rng = random.Random(7)
+        vals = [mix.sample(rng) for _ in range(5000)]
+        self.assertTrue(all(0.1 <= v <= 0.8 for v in vals))
+        self.assertTrue(any(v <= 0.2 for v in vals) and any(v >= 0.5 for v in vals))
 
     def test_injected_rng_is_reproducible_bounded_and_does_not_touch_global_random(self):
         state_before = random.getstate()
@@ -203,8 +239,9 @@ class ChordStaggerTests(unittest.TestCase):
             drop_gaps.append(dg)
             self.assertTrue(0.010 - 1e-9 <= dg <= 0.035 + 1e-9, (seed, dg))
             self.assertEqual(down.start, 0.0)
-            self.assertTrue(cfg.down_hold_range_sec[0] - 1e-9 <= down.duration <= cfg.down_hold_range_sec[1] + 1e-9)
-            self.assertTrue(cfg.jump_tap_range_sec[0] - 1e-9 <= sp.duration <= cfg.jump_tap_range_sec[1] + 1e-9)
+            self.assertTrue(min(cfg.down_hold_range_sec[0], cfg.down_hold_long_range_sec[0]) - 1e-9 <= down.duration
+                            <= max(cfg.down_hold_range_sec[1], cfg.down_hold_long_range_sec[1]) + 1e-9)
+            self.assertTrue(cfg.down_jump_tap_range_sec[0] - 1e-9 <= sp.duration <= cfg.down_jump_tap_range_sec[1] + 1e-9)
             self.assertTrue(0.010 - 1e-9 <= dg <= 0.035 + 1e-9, "space 必须完全落在 down 按住期间且保持10–35ms错开")
             self.assertGreaterEqual(sp.start, down.start)
             self.assertLessEqual(sp.end, down.end, "space 必须完全落在 down 按住期间")
@@ -221,9 +258,9 @@ class ChordStaggerTests(unittest.TestCase):
         self.assertGreater(max(jump_holds) - min(jump_holds), 0.08)
         self.assertGreater(max(drop_holds) - min(drop_holds), 0.08)
         self.assertGreaterEqual(st.pstdev(jump_holds) / st.mean(jump_holds), 0.20)
-        self.assertGreaterEqual(st.pstdev(drop_holds) / st.mean(drop_holds), 0.20)
-        self.assertGreaterEqual(st.pstdev(down_holds) / st.mean(down_holds), 0.19)   # 200样本有限样本；大样本计划CV≈0.225
-        self.assertGreater(max(down_holds) - min(down_holds), 0.30)
+        self.assertGreaterEqual(st.pstdev(drop_holds) / st.mean(drop_holds), 0.15)   # down+space 较短跳按实测CV≈0.16
+        self.assertGreaterEqual(st.pstdev(down_holds) / st.mean(down_holds), 0.50)   # 实测重尾双成分 CV≈0.60
+        self.assertGreater(max(down_holds) - min(down_holds), 1.00)
 
     def test_strength_zero_restores_legacy_simultaneous_timeline_and_old_pulse_ranges(self):
         legacy = HumanlikeConfig(humanize_strength=0.0, jitter_fraction=0.0)

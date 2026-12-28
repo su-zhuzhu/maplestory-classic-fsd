@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 import math
 import random
 
-from humanlike_timing import MotorTimingModel, TimingProfile, stagger_simultaneous_onsets
+from humanlike_timing import BoundedBeta, BoundedBetaMixture, BurstRhythm, BurstRhythmConfig, MotorTimingModel, TimingProfile, stagger_simultaneous_onsets
 
 
 DIR_LEFT = "left"
@@ -66,16 +66,22 @@ class HumanlikeConfig:
     # ---- 通用攻击技能拟人时序（转向70ms/按键60ms/间隔0.42s/收尾跟随0.10s；具体按哪个键由绑定/调用者显式给）----
     attack_turn_lead_sec: float = 0.07
     attack_follow_sec: float = 0.10
-    # ---- 有界拟人化时序（humanize_strength=0 退回旧的对称高斯抖动；1=新默认；数值未实机标定）----
-    # 用有界 Beta 分布；范围是“计划 Hold”，kbrec 实测还含几毫秒到十几毫秒松键开销，故上限略留余量。
+    # ---- 有界拟人化时序（humanize_strength=0 退回旧的对称高斯抖动；1=新默认）----
+    # attack/jump/down 已按 data/v2/sessions 8段真人按键重标定：观测值是钩子 down→up 实际保持，
+    # 计划 Hold 整体下移约10ms给松键开销留余量。chord_stagger 仍是同刻多键去同步用的正向错开，不是真人分位数。
     humanize_strength: float = 1.0
-    attack_pulse_range_sec: tuple = (0.055, 0.110)     # d 计划值；实测目标约55–115ms
-    attack_pulse_shape: tuple = (4.2, 3.1)             # Beta(α,β)，主体约86ms
-    jump_tap_range_sec: tuple = (0.080, 0.270)         # space 放宽：不再强保105ms下限；均值约172ms、计划CV约0.24
-    jump_tap_shape: tuple = (2.0, 2.15)                # 实测目标CV≥0.20，范围/抖动向人工更宽的短按靠拢
-    down_hold_range_sec: tuple = (0.300, 0.800)        # down（下跳按住）放宽：旧实测CV0.067过窄；计划均值约0.46s、CV约0.22
-    down_hold_shape: tuple = (1.35, 2.80)              # 右偏：主体约0.43s，少量较长按住到0.8s
-    chord_stagger_sec: tuple = (0.010, 0.035)          # 组合键相邻 key_down 目标错开范围
+    attack_pulse_range_sec: tuple = (0.045, 0.155)     # D 点按计划值：真人实测≈72–133ms(p5–p95)，均值98.4、SD20.3
+    attack_pulse_shape: tuple = (3.24, 4.94)           # Beta(α,β)，计划均值≈88.6ms，+松键开销≈实测中位96ms
+    jump_tap_range_sec: tuple = (0.075, 0.255)         # space 普通点按：真人实测均值150.4ms、SD33.3、CV≈0.22
+    jump_tap_shape: tuple = (2.21, 3.81)               # 计划均值≈141ms，+开销≈实测150ms；旧172ms偏慢
+    down_jump_tap_range_sec: tuple = (0.070, 0.165)    # down 按住期间叠的 space 更短：实测均值123.5ms、SD19.6
+    down_jump_tap_shape: tuple = (2.28, 2.69)          # 计划均值≈114ms，+开销≈124ms
+    down_hold_range_sec: tuple = (0.150, 0.470)        # down 按住【短主成分】：真人约83%落在此段(观测163–480ms)
+    down_hold_shape: tuple = (1.70, 1.93)              # 短成分 Beta(α,β)，计划均值≈300ms
+    down_hold_long_range_sec: tuple = (0.490, 1.550)   # down 按住【长尾成分】：真人约17%(观测554–1524ms，中位约670ms)
+    down_hold_long_shape: tuple = (0.80, 1.80)         # 长尾成分 Beta(α,β)，计划均值≈816ms
+    down_hold_long_probability: float = 0.17           # 长尾成分权重；单一 Beta 拟合不出实测 SD≈236ms/CV≈0.60
+    chord_stagger_sec: tuple = (0.010, 0.035)          # 机器人同刻组合键的正向去同步范围（保留，不当作真人负间隔）
     chord_stagger_shape: tuple = (2.2, 3.0)            # 有界右偏
 
     def __post_init__(self) -> None:
@@ -109,19 +115,24 @@ class HumanlikeConfig:
         strength = float(self.humanize_strength)
         if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
             raise ValueError("humanize_strength 必须在0..1")
-        for name in ("attack_pulse_range_sec", "jump_tap_range_sec", "down_hold_range_sec", "chord_stagger_sec"):
+        for name in ("attack_pulse_range_sec", "jump_tap_range_sec", "down_jump_tap_range_sec", "down_hold_range_sec",
+                     "down_hold_long_range_sec", "chord_stagger_sec"):
             rng = getattr(self, name)
             if not isinstance(rng, (tuple, list)) or len(rng) != 2:
                 raise ValueError(f"{name} 必须是 (lo, hi)")
             lo, hi = float(rng[0]), float(rng[1])
             if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0.0 or hi <= lo:
                 raise ValueError(f"{name} 必须满足 0<lo<hi 且有限")
-        for name in ("attack_pulse_shape", "jump_tap_shape", "down_hold_shape", "chord_stagger_shape"):
+        for name in ("attack_pulse_shape", "jump_tap_shape", "down_jump_tap_shape", "down_hold_shape",
+                     "down_hold_long_shape", "chord_stagger_shape"):
             shape = getattr(self, name)
             if not isinstance(shape, (tuple, list)) or len(shape) != 2:
                 raise ValueError(f"{name} 必须是 (alpha, beta)")
             if any(not math.isfinite(float(x)) or float(x) <= 0.0 for x in shape):
                 raise ValueError(f"{name} 的 alpha/beta 必须 >0 且有限")
+        lp = float(self.down_hold_long_probability)
+        if not math.isfinite(lp) or not (0.0 < lp < 1.0):
+            raise ValueError("down_hold_long_probability 必须在 (0,1)")
 
 
 # =============================================================================
@@ -273,21 +284,29 @@ class MotionComposer:
         self.rng = rng if rng is not None else random.Random()
         self.timing = MotorTimingModel(profile=self._timing_profile(self.cfg), rng=self.rng,
                                        strength=float(self.cfg.humanize_strength))
+        self.bursts = BurstRhythm(rng=self.rng, strength=float(self.cfg.humanize_strength), config=BurstRhythmConfig())
 
     @staticmethod
     def _timing_profile(cfg: HumanlikeConfig) -> TimingProfile:
-        from humanlike_timing import BoundedBeta
         base = TimingProfile()
+
+        def _beta(rng_name: str, shape_name: str) -> BoundedBeta:
+            rng = getattr(cfg, rng_name)
+            shape = getattr(cfg, shape_name)
+            return BoundedBeta(float(rng[0]), float(rng[1]), float(shape[0]), float(shape[1]))
+
+        p_long = float(cfg.down_hold_long_probability)
+        down_hold = BoundedBetaMixture((
+            (1.0 - p_long, _beta("down_hold_range_sec", "down_hold_shape")),
+            (p_long, _beta("down_hold_long_range_sec", "down_hold_long_shape")),
+        ))
         return TimingProfile(
             **{**{f: getattr(base, f) for f in base.__dataclass_fields__},
-               "attack_pulse": BoundedBeta(float(cfg.attack_pulse_range_sec[0]), float(cfg.attack_pulse_range_sec[1]),
-                                           float(cfg.attack_pulse_shape[0]), float(cfg.attack_pulse_shape[1])),
-               "jump_tap": BoundedBeta(float(cfg.jump_tap_range_sec[0]), float(cfg.jump_tap_range_sec[1]),
-                                       float(cfg.jump_tap_shape[0]), float(cfg.jump_tap_shape[1])),
-               "down_hold": BoundedBeta(float(cfg.down_hold_range_sec[0]), float(cfg.down_hold_range_sec[1]),
-                                        float(cfg.down_hold_shape[0]), float(cfg.down_hold_shape[1])),
-               "chord_stagger": BoundedBeta(float(cfg.chord_stagger_sec[0]), float(cfg.chord_stagger_sec[1]),
-                                            float(cfg.chord_stagger_shape[0]), float(cfg.chord_stagger_shape[1]))})
+               "attack_pulse": _beta("attack_pulse_range_sec", "attack_pulse_shape"),
+               "jump_tap": _beta("jump_tap_range_sec", "jump_tap_shape"),
+               "down_jump_tap": _beta("down_jump_tap_range_sec", "down_jump_tap_shape"),
+               "down_hold": down_hold,
+               "chord_stagger": _beta("chord_stagger_sec", "chord_stagger_shape")})
 
     # ---- 有界拟人化采样入口：strength=0 时严格保留旧行为 ----
     def sample_attack_pulse(self) -> float:
@@ -299,6 +318,12 @@ class MotionComposer:
         if float(self.cfg.humanize_strength) <= 0.0:
             return float(self.jitter.scale(self.cfg.jump_tap_sec, self.rng))
         return float(self.timing.sample_jump_tap())
+
+    def sample_down_jump_tap(self) -> float:
+        """down 已按住时叠按 space 的较短跳点工时（实测均值123.5ms；与普通跳按分开）。"""
+        if float(self.cfg.humanize_strength) <= 0.0:
+            return float(self.jitter.scale(self.cfg.jump_tap_sec, self.rng))
+        return float(self.timing.sample_down_jump_tap())
 
     def sample_down_hold(self) -> float:
         if float(self.cfg.humanize_strength) <= 0.0:
@@ -433,6 +458,102 @@ class MotionComposer:
                 raise ValueError("follow_sec 必须 >=0")
             follow = self.jitter.scale(base_follow, self.rng)
             t.add(move_key, s, last_end + follow, "move_while_attack")
+        return t
+
+    def plan_combat_burst(self, start: float, *, attack_key: str, direction: str | None = None,
+                          count: int | None = None, precision: bool = True,
+                          move_overlap: bool | None = None, micro_move: bool | None = None) -> KeyTimeline:
+        """非精准平地战斗微循环：实测连拍 + 交叉键负间隔重叠 + 可选短促位移。
+
+        precision=True：精准段只生成单次 D 脉冲，不允许连拍/方向重叠/微位移（实机精准段仍走 play_attack）。
+        precision=False：按 BurstRhythm 实测分布采样（count 给定时用指定次数），允许：
+          * move_overlap：移动方向键先从 start 按住，隔 60–400ms 再按第一拍 D（攻击时方向已按住）；
+            方向覆盖前 m 拍并在其中一拍先松、D 继续按住到该拍结束（真实 73% 重叠是方向先松）。
+          * micro_move：最后一拍 D 尚未松开时，新方向键提前 overlap(≈3–110ms) 按下；D 松开后方向继续
+            按满纯位移时长 220–300ms。即“下一键 down 早于上一键 up”的负间隔重叠，也对应鼠标/手指滚键。
+        两者概率均由实测频数决定；强制 move_overlap=False,micro_move=False 可得到纯静止连拍。attack_key 与方向键
+        冲突时拒绝，保证同一物理键的 Hold 永不自重叠。返回的 KeyTimeline 可直接交键盘执行器原样播放。
+        """
+        if not isinstance(attack_key, str) or not attack_key:
+            raise ValueError("attack_key 必须是非空字符串（显式传入绑定技能键）")
+        s = float(start)
+        if not math.isfinite(s):
+            raise ValueError("start 必须是有限数")
+        if direction is not None and direction not in DIRECTIONS:
+            raise ValueError(f"direction 必须是 {DIRECTIONS} 之一，实际 {direction!r}")
+        for name, value in (("move_overlap", move_overlap), ("micro_move", micro_move)):
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} 只能是 True/False/None")
+        if precision:
+            if count is not None and (isinstance(count, bool) or count != 1):
+                raise ValueError("precision=True 只允许单次攻击，不能连拍")
+            if move_overlap is True or micro_move is True:
+                raise ValueError("precision=True 不允许交叉键重叠或微位移，请仅用于 precision=False 的非精准段")
+            n = 1
+            move_overlap = False
+            micro_move = False
+        else:
+            if count is None:
+                n = int(self.bursts.sample_length())
+            elif isinstance(count, int) and not isinstance(count, bool) and count >= 1:
+                n = int(count)
+            else:
+                raise ValueError("count 必须是 >=1 的整数或 None")
+        move_key = self._dir_key(direction) if direction is not None else None
+        if move_key is not None and move_key == attack_key:
+            raise ValueError("attack_key 不能与方向键同名：同一物理键不允许自重叠")
+        if direction is None and move_overlap is True:
+            raise ValueError("move_overlap=True 需要提供 direction")
+        if direction is None and micro_move is True:
+            raise ValueError("micro_move=True 需要提供 direction")
+        cfg = self.bursts.config
+        # 1) 是否以“已在移动”开局：实测 71.3% 的 burst 至少一拍在方向键按住时按下 D。
+        if not precision and direction is not None and move_overlap is None:
+            move_on = float(self.rng.random()) < float(cfg.move_while_attack_probability)
+        else:
+            move_on = bool(move_overlap) and not precision and direction is not None
+        lead = float(self.bursts.sample_move_lead()) if move_on else 0.0
+        prefix = int(self.bursts.sample_move_overlap_length(n)) if move_on else 0
+
+        # 2) D 点按：首拍在 start(+先导位移)，之后按实测 onset 间隔推进；同一 D 键保证先松后按。
+        t = KeyTimeline()
+        taps: list[tuple[float, float]] = []
+        cursor = s + lead
+        for i in range(n):
+            if i > 0:
+                prev_start, prev_end = taps[-1]
+                interval = float(self.bursts.sample_onset_interval())
+                cursor = max(prev_start + interval, prev_end + float(cfg.min_same_key_gap_sec))
+            pulse = float(self.sample_attack_pulse())
+            t.add(attack_key, cursor, cursor + pulse, "burst_attack")
+            taps.append((cursor, cursor + pulse))
+
+        # 3) 已在移动中出招：方向键从 start 按住，覆盖前 prefix 拍；在其中最后一拍内先松，D 仍按着。
+        if prefix > 0 and move_key is not None:
+            tap_start, tap_end = taps[prefix - 1]
+            overlap = float(self.bursts.sample_overlap())
+            dir_end = min(tap_end, tap_start + overlap)
+            t.add(move_key, s, dir_end, "burst_move_while_attack")
+
+        # 4) 攻击→移动滚键：D 仍按住时新方向键提前 down；D 松开后方向继续按住完整纯位移时长。
+        do_micro = False
+        if not precision and direction is not None and move_key is not None:
+            if micro_move is None:
+                do_micro = bool(self.bursts.maybe_micro_move())
+            else:
+                do_micro = bool(micro_move)
+        if do_micro and move_key is not None:
+            post_hold = float(self.bursts.sample_micro_move_hold())
+            last_start, last_end = taps[-1]
+            if prefix == n:
+                # 方向键从开局已按住并覆盖到最后一拍：直接把同一段延长到 D 松开之后，避免同键重复 down。
+                idx = next(i for i, h in enumerate(t.holds) if h.key == move_key and h.tag == "burst_move_while_attack")
+                old = t.holds[idx]
+                t.holds[idx] = KeyHold(old.key, old.start, last_end + post_hold, old.tag)
+            else:
+                overlap = min(float(self.bursts.sample_overlap()), last_end - last_start)
+                move_start = last_end - overlap
+                t.add(move_key, move_start, last_end + post_hold, "burst_micro_move")
         return t
 
     def plan_jump_climb(self, start: float, *, up_hold_sec: float | None = None) -> KeyTimeline:

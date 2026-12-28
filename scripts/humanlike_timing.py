@@ -45,17 +45,79 @@ class BoundedBeta:
 
 
 @dataclass(frozen=True)
+class BoundedBetaMixture:
+    """若干有界 Beta 的凸组合；用于实测呈明显双成分/重尾、单一 Beta 拟合不足的通道（如 down_hold）。
+
+    components: ((weight, BoundedBeta), ...)。权重必须有限且 >0，内部归一化；每次采样先按权重抽成分，
+    再由该成分 rng.betavariate 采样。整体硬边界为各成分 lo 的最小值与 hi 的最大值，仍严格有界。
+    """
+    components: tuple
+
+    def __post_init__(self) -> None:
+        comps = tuple(self.components)
+        if not comps:
+            raise ValueError("BoundedBetaMixture.components 不能为空")
+        total = 0.0
+        norm: list[tuple[float, BoundedBeta]] = []
+        for item in comps:
+            try:
+                weight, dist = item
+            except (TypeError, ValueError):
+                raise ValueError("BoundedBetaMixture.components 每项必须是 (weight, BoundedBeta)") from None
+            w = float(weight)
+            if not math.isfinite(w) or w <= 0.0:
+                raise ValueError(f"BoundedBetaMixture 权重必须 >0 且有限，实际 {weight!r}")
+            if not isinstance(dist, BoundedBeta):
+                raise ValueError("BoundedBetaMixture 的成分必须是 BoundedBeta")
+            total += w
+            norm.append((w, dist))
+        object.__setattr__(self, "components", tuple((w / total, d) for w, d in norm))
+
+    @property
+    def lo(self) -> float:
+        return min(float(d.lo) for _, d in self.components)
+
+    @property
+    def hi(self) -> float:
+        return max(float(d.hi) for _, d in self.components)
+
+    def sample(self, rng: random.Random) -> float:
+        pick = float(rng.random())
+        acc = 0.0
+        chosen = self.components[-1][1]
+        for weight, dist in self.components:
+            acc += float(weight)
+            if pick < acc:
+                chosen = dist
+                break
+        return float(chosen.sample(rng))
+
+
+@dataclass(frozen=True)
 class TimingProfile:
-    """动作时长通道。所有数值都是未标定的可调起点/硬边界，不代表游戏已验证参数。"""
-    # d 技能脉冲：计划值上限留约5ms松键开销余量，真机 kbrec 实测目标约55–115ms。
-    attack_pulse: BoundedBeta = BoundedBeta(0.055, 0.110, 4.2, 3.1)
+    """动作时长通道。attack/jump/down 已按 data/v2/sessions 8 段真人按键钩子实测重标定。
+
+    观测值是钩子 down→up 的真实保持，计划值给松键开销预留约 8–10 ms（整体下移，不改变形状）。
+    导航停顿类尺度通道没有对应的真人阶段标注，仍是未标定的保守起点，不代表已验证参数。
+    """
+    # D 技能点按：真人纯点按（排除系统连发长按与 >300ms 异常）n≈2386，均值 98.4ms、SD 20.3、CV≈0.21，
+    # p5/p50/p95≈72/96/133ms。旧计划 SD 仅 10ms 偏僵硬；重拟合 [55,165]ms Beta，计划端整体下移 10ms。
+    attack_pulse: BoundedBeta = BoundedBeta(0.045, 0.155, 3.24, 4.94)
     attack_pulse_tempo_gain: float = 0.06
-    # space 点按：不再强保105ms下限；放宽到计划80–270ms，均值约172ms、CV约0.24，给松键开销留余量。
-    # 实测目标：均值约170–180ms、SD约40ms、CV≥0.20，覆盖人手较短与较长的跳点按。
-    jump_tap: BoundedBeta = BoundedBeta(0.080, 0.270, 2.0, 2.15)
+    # space 普通点按：真人 n=213，均值 150.4ms、SD 33.3、CV≈0.22，p5/p50/p95≈106/146/212ms。
+    # 重拟合 [85,265]ms Beta，计划端整体下移 10ms；旧均值 172ms 偏慢。
+    jump_tap: BoundedBeta = BoundedBeta(0.075, 0.255, 2.21, 3.81)
     jump_tap_tempo_gain: float = 0.05
-    # down 键（下跳）按住：旧值约0.38s±15%实测CV仅0.067；放宽到计划0.30–0.80s，均值约0.46s、CV约0.22。
-    down_hold: BoundedBeta = BoundedBeta(0.300, 0.800, 1.35, 2.80)
+    # down 与 space 重叠的下跳点按（down 按住时按 space）：实测 n=64 均值 123.5ms、SD 19.6，比普通跳按短。
+    down_jump_tap: BoundedBeta = BoundedBeta(0.070, 0.165, 2.28, 2.69)
+    down_jump_tap_tempo_gain: float = 0.04
+    # down 键（下跳）按住：实测与 space 重叠 n≈60 呈明显双成分重尾：均值≈393ms、SD≈236ms、CV≈0.60。
+    # 短成分约 83%：~163–480ms（中位约300ms）；长成分约 17%：~554–1524ms（中位约670ms）。
+    # 单一 Beta 无法同时给出这个右尾，改用两个 BoundedBeta 的凸组合；两成分各自下移约10ms作为松键余量。
+    down_hold: BoundedBetaMixture = BoundedBetaMixture((
+        (0.83, BoundedBeta(0.150, 0.470, 1.70, 1.93)),
+        (0.17, BoundedBeta(0.490, 1.550, 0.80, 1.80)),
+    ))
     down_hold_tempo_gain: float = 0.05
     # 组合键相邻 key_down 错开：有界偏斜，约20ms附近更常见但覆盖10–35ms。
     chord_stagger: BoundedBeta = BoundedBeta(0.010, 0.035, 2.2, 3.0)
@@ -71,7 +133,7 @@ class TimingProfile:
     align_soft_cap: BoundedBeta = BoundedBeta(0.78, 1.00, 2.0, 1.6)
 
     def __post_init__(self) -> None:
-        for name in ("attack_pulse_tempo_gain", "jump_tap_tempo_gain", "down_hold_tempo_gain", "chord_tempo_gain"):
+        for name in ("attack_pulse_tempo_gain", "jump_tap_tempo_gain", "down_jump_tap_tempo_gain", "down_hold_tempo_gain", "chord_tempo_gain"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"TimingProfile.{name} 必须是非负有限数")
@@ -132,9 +194,11 @@ class MotorTimingModel:
         self._tempo[channel] = z
         return z
 
-    def _sample_channel(self, channel: str, dist: BoundedBeta, tempo_gain: float) -> float:
-        raw = float(dist.lo) + (float(dist.hi) - float(dist.lo)) * float(
-            self.rng.betavariate(float(dist.alpha), float(dist.beta)))
+    def _sample_channel(self, channel: str, dist, tempo_gain: float) -> float:
+        raw = float(dist.sample(self.rng))
+        if isinstance(dist, BoundedBetaMixture):
+            # 各成分已有独立硬边界；乘性 tempo 后再按整体界 clamp 会越过两成分间的间隙，混合通道保持原成分值。
+            return raw
         z = self._next_tempo(channel)
         value = raw * (1.0 + float(tempo_gain) * self.strength * z)
         return max(float(dist.lo), min(float(dist.hi), value))
@@ -144,6 +208,8 @@ class MotorTimingModel:
             return self._sample_channel(channel, self.profile.attack_pulse, self.profile.attack_pulse_tempo_gain)
         if channel == "jump_tap":
             return self._sample_channel(channel, self.profile.jump_tap, self.profile.jump_tap_tempo_gain)
+        if channel == "down_jump_tap":
+            return self._sample_channel(channel, self.profile.down_jump_tap, self.profile.down_jump_tap_tempo_gain)
         if channel == "down_hold":
             return self._sample_channel(channel, self.profile.down_hold, self.profile.down_hold_tempo_gain)
         if channel == "chord_stagger":
@@ -155,6 +221,9 @@ class MotorTimingModel:
 
     def sample_jump_tap(self) -> float:
         return self.sample("jump_tap")
+
+    def sample_down_jump_tap(self) -> float:
+        return self.sample("down_jump_tap")
 
     def sample_down_hold(self) -> float:
         return self.sample("down_hold")
@@ -288,3 +357,140 @@ class AttackRhythm:
 
     def ready(self, now: float) -> bool:
         return float(now) + 1e-12 >= self.next_allowed_at()
+
+
+# =============================================================================
+# 4. 非精准平地战斗微循环：真实连拍 Burst / 与移动键的重叠（data/v2/sessions 实测锚点）
+# =============================================================================
+@dataclass(frozen=True)
+class BurstRhythmConfig:
+    """实测战斗连拍与交叉键重叠参数（只服务 precision=False 的平地安全段）。
+
+    来源：8 段真人手动按键。相邻 D 按下间隔 ≤300ms 归为同一 burst（阈值220–400ms结论稳定）：
+      * 790 个 burst：1/2/3 次占 80.6%，4 次以上仍有 19.4%（最长 41 次），因此保留重尾而不硬截 3；
+      * burst 内 onset-to-onset：中位 160.1ms、均值 161.9、SD 19.4、CV 0.12；
+      * 71.3% 的 burst 至少有一拍在 D 按下时方向键已按住；方向键从按下到 D 按下（仅取实测较短段并封顶
+        400ms 以免机器人长距离盲走）通常 60–400ms；
+      * 方向键在一拍内先松、D 仍按住：重叠（D down→方向 up）中位约34ms；新方向键在 D 未松时先下：
+        D 剩余按住时长中位约33.5ms、均值38ms。两者共同用 overlap_duration 建模，是负间隔重叠的来源；
+      * 纯微位移：不重叠攻击的方向按住 220–300ms 实测 n=41、均值264ms、SD19ms；只约 2.4% 的 burst
+        后面紧跟这种脉冲，所以 micro_move_probability 取小概率，不做“每轮必触发”。
+    """
+    # (burst 长度, 实测次数)；采样时归一化，长度超过 max_burst_length 的尾并入上限。
+    length_counts: tuple = (
+        (1, 339), (2, 133), (3, 165), (4, 47), (5, 10), (6, 5), (7, 4), (8, 22), (9, 25), (10, 11),
+        (11, 2), (12, 2), (13, 3), (14, 5), (15, 1), (16, 2), (18, 1), (19, 1), (22, 2), (23, 2),
+        (24, 2), (26, 1), (28, 1), (29, 2), (34, 1), (41, 1),
+    )
+    max_burst_length: int = 41
+    # burst 内相邻两拍 D 的 down→下一次 down 间隔：均值161.9ms、SD19.4、CV0.12 的实测矩匹配。
+    onset_interval: BoundedBeta = BoundedBeta(0.125, 0.215, 1.72, 2.49)
+    # 同一 D 键两次按下之间必须有一次真实松开；极小间隔用下限兜底，绝不让同一键 Hold 自重叠。
+    min_same_key_gap_sec: float = 0.015
+    # burst 起始先按方向键（攻击时方向已按住）的概率：563/790 个 burst 至少一拍如此。
+    move_while_attack_probability: float = 0.713
+    # 一根方向键覆盖的连续攻击拍数（实测触碰D的方向按住：1拍469、2拍76、3拍10、4拍1、5拍及以上10）。
+    move_overlap_length_counts: tuple = ((1, 469), (2, 76), (3, 10), (4, 1), (5, 10))
+    # 方向先下、D后下：只取实测已按住时长的较短段并封顶400ms；均值约179ms、SD约75ms的右偏近似。
+    move_lead_before_attack: BoundedBeta = BoundedBeta(0.060, 0.400, 1.30, 2.40)
+    # 交叉键重叠：方向先松/D仍按住 或 D仍按住/新方向先下，两者实测同量级（均值约38ms、中位约34ms）。
+    overlap_duration: BoundedBeta = BoundedBeta(0.003, 0.110, 1.30, 2.50)
+    # D 松开后仍继续按住方向键的纯移动时长：实测 220–300ms、均值264ms、SD19ms。
+    micro_move_hold: BoundedBeta = BoundedBeta(0.220, 0.300, 2.30, 1.90)
+    micro_move_probability: float = 0.024
+    # 两轮 burst 之间的最小恢复停顿（与上一轮微移/尾键叠加），给导航让位，避免退化成永不松手的连发。
+    round_rest: BoundedBeta = BoundedBeta(0.300, 1.600, 1.30, 2.00)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.max_burst_length, int) or self.max_burst_length < 1:
+            raise ValueError("BurstRhythmConfig.max_burst_length 必须是 >=1 的整数")
+        for name in ("length_counts", "move_overlap_length_counts"):
+            table = tuple(getattr(self, name))
+            if not table:
+                raise ValueError(f"BurstRhythmConfig.{name} 不能为空")
+            for item in table:
+                try:
+                    length, count = item
+                except (TypeError, ValueError):
+                    raise ValueError(f"BurstRhythmConfig.{name} 每项必须是 (长度, 次数)") from None
+                if not isinstance(length, (int, float)) or int(length) != length or int(length) < 1 \
+                        or not isinstance(count, (int, float)) or int(count) != count or int(count) <= 0:
+                    raise ValueError(f"BurstRhythmConfig.{name} 必须是正整数对，实际 {item!r}")
+        for name in ("onset_interval", "move_lead_before_attack", "overlap_duration", "micro_move_hold", "round_rest"):
+            if not isinstance(getattr(self, name), BoundedBeta):
+                raise ValueError(f"BurstRhythmConfig.{name} 必须是 BoundedBeta")
+        for name in ("move_while_attack_probability", "micro_move_probability"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+                raise ValueError(f"BurstRhythmConfig.{name} 必须在0..1")
+        gap = float(self.min_same_key_gap_sec)
+        if not math.isfinite(gap) or gap <= 0.0:
+            raise ValueError("BurstRhythmConfig.min_same_key_gap_sec 必须 >0 且有限")
+
+
+class BurstRhythm:
+    """非精准段的实测连拍/重叠采样器：所有随机来自注入 rng，不读写全局随机状态。"""
+
+    def __init__(self, rng: random.Random | None = None, *, strength: float = 1.0,
+                 config: BurstRhythmConfig | None = None) -> None:
+        s = float(strength)
+        if not math.isfinite(s) or not (0.0 <= s <= 1.0):
+            raise ValueError("BurstRhythm strength 必须在0..1")
+        self.rng = rng if rng is not None else random.Random()
+        self.strength = s
+        self.config = config or BurstRhythmConfig()
+
+    def _sample_beta(self, dist: BoundedBeta) -> float:
+        frac = float(self.rng.betavariate(float(dist.alpha), float(dist.beta)))
+        value = float(dist.lo) + (float(dist.hi) - float(dist.lo)) * frac
+        return max(float(dist.lo), min(float(dist.hi), value))
+
+    def _weighted_int(self, table, cap: int | None = None) -> int:
+        items = []
+        for length, count in table:
+            n = int(length)
+            if cap is not None:
+                n = min(n, int(cap))
+            items.append((n, int(count)))
+        total = sum(c for _, c in items)
+        pick = float(self.rng.random()) * total
+        acc = 0.0
+        for n, c in items:
+            acc += c
+            if pick < acc:
+                return n
+        return items[-1][0]
+
+    def sample_length(self, max_length: int | None = None) -> int:
+        """采样一轮 burst 的 D 按下次数：按实测频数，重尾保留到配置上限（默认41）。"""
+        cap = int(self.config.max_burst_length if max_length is None else max_length)
+        if cap < 1:
+            raise ValueError("max_length 必须 >=1")
+        return self._weighted_int(self.config.length_counts, cap)
+
+    def sample_onset_interval(self) -> float:
+        """burst 内相邻两次 D 按下的计划间隔（秒），约 125–215ms。"""
+        return self._sample_beta(self.config.onset_interval)
+
+    def sample_move_overlap_length(self, count: int) -> int:
+        """已经按住方向键时，一根方向键连续覆盖多少拍攻击（1..min(5,count)）。"""
+        if int(count) < 1:
+            raise ValueError("count 必须 >=1")
+        return self._weighted_int(self.config.move_overlap_length_counts, int(count))
+
+    def sample_move_lead(self) -> float:
+        return self._sample_beta(self.config.move_lead_before_attack)
+
+    def sample_overlap(self) -> float:
+        """负间隔/交叉重叠时长：约 3–110ms，右侧长尾。"""
+        return self._sample_beta(self.config.overlap_duration)
+
+    def sample_micro_move_hold(self) -> float:
+        """D 松开之后方向键仍持续按住的纯位移时长：220–300ms。"""
+        return self._sample_beta(self.config.micro_move_hold)
+
+    def sample_round_rest(self) -> float:
+        return self._sample_beta(self.config.round_rest)
+
+    def maybe_micro_move(self) -> bool:
+        return float(self.rng.random()) < float(self.config.micro_move_probability)

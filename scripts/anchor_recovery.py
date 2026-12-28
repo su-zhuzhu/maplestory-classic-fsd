@@ -165,7 +165,7 @@ class AnchorRecoveryPlanner:
         if float(self.hcfg.humanize_strength) > 0.0:
             total = float(self.composer.sample_down_hold())
             pre = float(self.composer.sample_chord_stagger())
-            tap = float(self.composer.sample_jump_tap())
+            tap = float(self.composer.sample_down_jump_tap())
         else:
             lo, hi = self.hcfg.down_hold_range_sec
             total = float(self.rng.uniform(float(lo), float(hi)))

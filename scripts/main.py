@@ -7,7 +7,7 @@
 职责：
   * 感知（只读）：抓帧 -> mc_vision_v3s_fp16 ONNX(DirectML) 仅 monster -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框；绳位姿只读地图。
   * 决策：navigator.Navigator 内部 UtilityDecider 降频打分（单列表、平台锁、UCB），执行层原频率产出 NavCommand/FightIntent。
-  * 执行：NavCommand 交 keyboard_executor 原样播放；ATTACK 用 play_attack_async，在配置绑定的技能键真正按下前一刻
+  * 执行：NavCommand 交 keyboard_executor 原样播放；精准段 ATTACK 用 play_attack_async，在配置绑定的技能键真正按下前一刻
     用最新帧同平台目标重新校验/覆盖方向。
   * 学习（无命中归因/无 track_id）：当前生效技能键真实按下时 HpBarSampler 绑定被选目标格子；按后窗口内目标附近首次出现新血条，
     或按前已有清晰血条而其可见绿色填充长度缩短 = HIT；明确未出现/未缩短只加 attempts，观测丢失/模糊不可量则丢弃。
@@ -293,7 +293,10 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
     active_nav_token: int | None = None
     pending_nav: NavCommand | None = None
     attack_meta: dict = {}
-    counters = {"attack_plans": 0, "attack_down_events": 0, "sample_hits": 0, "sample_nonhits": 0, "sample_discarded": 0}
+    counters = {"attack_plans": 0, "attack_down_events": 0, "sample_hits": 0, "sample_nonhits": 0, "sample_discarded": 0,
+                "burst_rounds": 0, "burst_down_events": 0}
+    # 非精准平地 Burst 播放期间抑制 HpBarSampler：一轮内第2/3/…拍会被 busy 门拒绝，不能污染单刀命中学习。
+    burst_state = {"sampling_suppressed": False}
     # 最新完整感知帧快照：供执行器线程在技能键真正按下前一刻无锁竞争地读取（只在 lock 内整体替换不可变字段）。
     latest_snapshot: dict = {"anchor": None, "world": None, "monsters": (), "platform": None, "frame_at": None}
     aim_state: dict = {"target_platform_id": None, "direction": None}
@@ -307,6 +310,9 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
         now_perf = time.perf_counter()
         with lock:
             counters["attack_down_events"] += 1
+            if burst_state["sampling_suppressed"]:
+                counters["burst_down_events"] += 1
+                return
             snap = latest_snapshot
             pid = aim_state.get("target_platform_id")
             direction = aim_state.get("direction")
@@ -361,7 +367,9 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
             raise StopRun(f"F12 急停：{exc}")
         except ke.PlaybackCancelledError as exc:
             reason = "cancelled"
-            if kind == "attack":
+            if kind == "attack" and meta.get("burst"):
+                log.info(f"BURST_CANCELLED platform={meta.get('target_platform_id')} skill={meta.get('skill')} key={meta.get('key')} reason={exc}")
+            elif kind == "attack":
                 log.info(f"ATTACK_CANCELLED platform={meta.get('target_platform_id')} skill={meta.get('skill')} key={meta.get('key')} reason={exc} -> 技能键未按下")
         except Exception as exc:
             raise StopRun(f"真实键盘动作异常：{type(exc).__name__}: {exc}", 1)
@@ -373,6 +381,7 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
             with lock:
                 aim_state["target_platform_id"] = None
                 aim_state["direction"] = None
+                burst_state["sampling_suppressed"] = False
         job_kind = None
         job_future = None
         job_cancel = None
@@ -385,6 +394,29 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
         fut = executor.play_async(cmd.timeline, cancel_event=ev)
         job_kind, job_future, job_cancel, job_cmd, active_nav_token = "nav", fut, ev, cmd, cmd.token
         keys_log.info(f"START kind={cmd.kind} keys={'+'.join(cmd.keys)} token={cmd.token}")
+
+    def _flat_nonprecision_burst_allowed(world_now) -> bool:
+        """precision=False 的唯一放行条件：平地、真实已同步平台、非换层/绳上，且总开关与拟人强度均开启。"""
+        if not bool(getattr(cfg, "HUMANLIKE_COMBAT_BURST_ENABLED", False)):
+            return False
+        if float(hcfg.humanize_strength) <= 0.0 or navigator is None or not navigator.has_map:
+            return False
+        if world_now is None:
+            return False
+        plat = navigator.current_platform
+        ex = navigator.executor
+        if plat is None or str(plat.id) == TEMP_PLATFORM_ID:
+            return False
+        if ex.macro_active or ex.on_rope:
+            return False
+        if ex.grounded_real_platform_id(world_now) is None:
+            return False
+        pts = getattr(plat, "points", None)
+        if pts:
+            ys = [float(p[1]) for p in pts]
+            if max(ys) - min(ys) > float(getattr(cfg, "HUMANLIKE_BURST_FLAT_Y_TOL", 1.0)) + 1e-9:
+                return False
+        return True
 
     rc = 0
     debug_overlay = None
@@ -735,48 +767,84 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
                 fight = step.fight
                 pid = fight.target_platform_id
                 hint = fight.direction if fight.direction in (DIR_LEFT, DIR_RIGHT) else DIR_RIGHT
-                with lock:
-                    aim_state["target_platform_id"] = pid
-                    aim_state["direction"] = hint
-
-                def resolve_direction(pid=pid, hint=hint) -> str | None:
+                burst_nonprecision = _flat_nonprecision_burst_allowed(world_pos)
+                if burst_nonprecision:
+                    # 平地非精准段（precision=False）：实测重尾连拍 + 方向/攻击交叉键重叠 + 小概率微位移。
+                    # 该分支不调用 play_attack、不开启 HpBarSampler；方向取本帧决策已确认的朝向。
+                    ev = threading.Event()
+                    plan = composer.plan_combat_burst(0.0, attack_key=active_binding.key, direction=hint, precision=False)
+                    rest = float(composer.bursts.sample_round_rest())
+                    attack_holds = [h for h in plan.holds if h.tag == "burst_attack"]
+                    plan_end = max(float(h.end) for h in plan.holds)
+                    last_attack_end = max(float(h.end) for h in attack_holds)
+                    dir_holds = [h for h in plan.holds if h.key == hint]
                     with lock:
-                        snap = latest_snapshot
-                        cur_hint = aim_state["direction"] if aim_state.get("target_platform_id") == pid else hint
-                        anchor_now = snap.get("anchor")
-                        world_now = snap.get("world")
-                        monsters_now = snap.get("monsters", ())
-                        platform_now = snap.get("platform")
-                    if anchor_now is None or cur_hint not in (DIR_LEFT, DIR_RIGHT):
-                        return None
-                    fresh, _chosen = resolve_attack_direction(
-                        monsters_now, anchor=anchor_now, world=world_now, current_platform=platform_now,
-                        platforms=navigator.platforms, cfg=nav_cfg, target_platform_id=pid, hint_direction=cur_hint,
-                        eligibility=navigator.decider.execution_attack_eligible, strict_direction=True,
-                    )
-                    if fresh not in (DIR_LEFT, DIR_RIGHT):
-                        return None
-                    with lock:
-                        if aim_state.get("target_platform_id") == pid:
-                            aim_state["direction"] = fresh
-                    return fresh
-
-                ev = threading.Event()
-                turn_lead = float(composer.jittered_wait(hcfg.attack_turn_lead_sec))
-                pulse = float(composer.sample_attack_pulse())
-                follow = float(composer.jitter.scale(hcfg.attack_follow_sec, composer.rng))
-                fut = executor.play_attack_async(attack_key=active_binding.key, resolve_direction=resolve_direction,
-                                                 turn_lead_sec=turn_lead, pulse_sec=pulse, follow_sec=follow, cancel_event=ev)
-                job_kind, job_future, job_cancel, job_cmd = "attack", fut, ev, None
-                active_nav_token = None
-                attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now,
-                               "skill": active_binding.skill, "key": active_binding.key}
-                counters["attack_plans"] += 1
-                if float(hcfg.humanize_strength) > 0.0:
-                    next_attack_at = attack_rhythm.on_attack_started(now)
+                        aim_state["target_platform_id"] = pid
+                        aim_state["direction"] = hint
+                        burst_state["sampling_suppressed"] = True
+                    try:
+                        fut = executor.play_async(plan, cancel_event=ev)
+                    except Exception:
+                        with lock:
+                            burst_state["sampling_suppressed"] = False
+                        raise
+                    job_kind, job_future, job_cancel, job_cmd = "attack", fut, ev, None
+                    active_nav_token = None
+                    attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now,
+                                   "skill": active_binding.skill, "key": active_binding.key, "burst": True,
+                                   "planned_taps": len(attack_holds)}
+                    counters["attack_plans"] += 1
+                    counters["burst_rounds"] += 1
+                    next_attack_at = now + float(plan_end) + rest
+                    dir_overlap = any(h.tag == "burst_move_while_attack" for h in dir_holds)
+                    micro_move = any(float(h.end) > last_attack_end + 1e-9 for h in dir_holds)
+                    log.info(f"ACTION BURST(skill={active_binding.skill},key={active_binding.key}) platform={pid} precision=False "
+                             f"taps={len(attack_holds)} dir_overlap={1 if dir_overlap else 0} micro_move={1 if micro_move else 0} "
+                             f"duration_ms={float(plan_end) * 1000:.0f} rest_ms={rest * 1000:.0f} hint={hint} score={fight.score:.1f} "
+                             f"({fight.attack_reason}) -> 非精准平地连拍，本轮不写单刀命中采样")
                 else:
-                    next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.attack_interval_sec))
-                log.info(f"ACTION ATTACK(skill={active_binding.skill},key={active_binding.key}) platform={pid} origin={fight.origin_platform_id or '-'} cross={1 if fight.cross_platform else 0} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
+                    with lock:
+                        aim_state["target_platform_id"] = pid
+                        aim_state["direction"] = hint
+
+                    def resolve_direction(pid=pid, hint=hint) -> str | None:
+                        with lock:
+                            snap = latest_snapshot
+                            cur_hint = aim_state["direction"] if aim_state.get("target_platform_id") == pid else hint
+                            anchor_now = snap.get("anchor")
+                            world_now = snap.get("world")
+                            monsters_now = snap.get("monsters", ())
+                            platform_now = snap.get("platform")
+                        if anchor_now is None or cur_hint not in (DIR_LEFT, DIR_RIGHT):
+                            return None
+                        fresh, _chosen = resolve_attack_direction(
+                            monsters_now, anchor=anchor_now, world=world_now, current_platform=platform_now,
+                            platforms=navigator.platforms, cfg=nav_cfg, target_platform_id=pid, hint_direction=cur_hint,
+                            eligibility=navigator.decider.execution_attack_eligible, strict_direction=True,
+                        )
+                        if fresh not in (DIR_LEFT, DIR_RIGHT):
+                            return None
+                        with lock:
+                            if aim_state.get("target_platform_id") == pid:
+                                aim_state["direction"] = fresh
+                        return fresh
+
+                    ev = threading.Event()
+                    turn_lead = float(composer.jittered_wait(hcfg.attack_turn_lead_sec))
+                    pulse = float(composer.sample_attack_pulse())
+                    follow = float(composer.jitter.scale(hcfg.attack_follow_sec, composer.rng))
+                    fut = executor.play_attack_async(attack_key=active_binding.key, resolve_direction=resolve_direction,
+                                                     turn_lead_sec=turn_lead, pulse_sec=pulse, follow_sec=follow, cancel_event=ev)
+                    job_kind, job_future, job_cancel, job_cmd = "attack", fut, ev, None
+                    active_nav_token = None
+                    attack_meta = {"target_platform_id": pid, "direction_hint": hint, "started_at": now,
+                                   "skill": active_binding.skill, "key": active_binding.key}
+                    counters["attack_plans"] += 1
+                    if float(hcfg.humanize_strength) > 0.0:
+                        next_attack_at = attack_rhythm.on_attack_started(now)
+                    else:
+                        next_attack_at = now + max(0.2, composer.jittered_attack_interval(hcfg.attack_interval_sec))
+                    log.info(f"ACTION ATTACK(skill={active_binding.skill},key={active_binding.key}) platform={pid} origin={fight.origin_platform_id or '-'} cross={1 if fight.cross_platform else 0} hint={hint} score={fight.score:.1f} plan_dx={fight.dx_px:.1f} plan_dy={fight.dy_px:.1f} ({fight.attack_reason})")
 
             # ---------------- 锚点丢失恢复：静默 -> 整轮同向的低频随机脱困动作串 ----------------
             if player_center is None and job_kind is None and pending_nav is None and now >= anchor_recovery_next_at:
@@ -881,6 +949,7 @@ def _run_live_impl(map_path: str | Path | None = None, *, overlay: bool = False)
             log.warn(f"性能摘要输出失败：{type(exc).__name__}: {exc}")
         try:
             log.info(f"结束摘要：实际按技能键次数={counters['attack_down_events']} 计划={counters['attack_plans']} "
+                  f"非精准Burst轮数={counters['burst_rounds']} Burst内按D次数={counters['burst_down_events']} "
                   f"技能={active_binding.skill} key={active_binding.key} "
                   f"采样HIT={counters['sample_hits']} 有效未命中={counters['sample_nonhits']} 丢弃={counters['sample_discarded']} | "
                   f"技能档案 cells={len(grid.cells())} hits={grid.total_hits} attempts={grid.total_attempts} "

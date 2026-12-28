@@ -392,16 +392,18 @@ class NavigationExecutor:
     def _drop_timeline(self) -> KeyTimeline:
         cfg = self.cfg
         if float(self.hcfg.humanize_strength) > 0.0:
-            # down 按住时长改用放宽的有界分布（计划0.30–0.80s，CV约0.22）；down 先按住，space 随机10–35ms 后点按。
+            # 实测重标定：down 按住是双成分重尾（短约0.15–0.47s占83%，长约0.49–1.55s占17%）；
+            # down 已按住时叠的 space 用更短的 down_jump_tap（实测均值123.5ms），先 down 后正错开 pre 再点 space。
             total = float(self.composer.sample_down_hold())
             pre = float(self.composer.sample_chord_stagger())
-            tap = float(self.composer.sample_jump_tap())
+            tap = float(self.composer.sample_down_jump_tap())
+            total = max(total, tap + 0.015)          # 极端边界：保证 space 完整落在 down 按住期间
         else:
             total = max(float(cfg.drop_pre_sec) + 0.10, float(self.composer.jittered_wait(cfg.drop_total_sec)))
             pre = min(float(self.composer.jittered_wait(cfg.drop_pre_sec)), total * 0.4)
             tap = max(0.03, float(self.composer.jittered_wait(self.hcfg.jump_tap_sec)))
-        # total≥0.30s，tap≤0.27s，留出的至少30ms足够保证 pre 仍在10–35ms内；若极端边界仍保证space完全包含于down。
-        pre = min(pre, max(0.0, total - tap))
+        # 极端边界仍保证 pre 非负且 space 完全包含于 down。
+        pre = max(0.0, min(pre, max(0.0, total - tap)))
         tl = KeyTimeline()
         tl.add("down", 0.0, total, "hold_down_for_drop")
         tl.add(self.hcfg.key_jump, pre, min(total, pre + tap), "jump_tap_while_down")

@@ -55,6 +55,7 @@ class FakeExecutor:
         self.last_release_errors: tuple[str, ...] = ()
         self.started: list[tuple[str, tuple[str, ...], float]] = []
         self.d_down_events: list[ke.ExecutedKeyEvent] = []
+        self.burst_down_events: list[ke.ExecutedKeyEvent] = []
         self.resolved_directions: list[str] = []
         self.on_resolve = None            # 可选测试钩子(第几次调用, 默认方向)->方向
         self.closed = False
@@ -67,6 +68,17 @@ class FakeExecutor:
     def play_async(self, timeline, *, cancel_event=None):
         keys = tuple(dict.fromkeys(str(h.key) for h in timeline.holds))
         max_end = max(float(h.end) for h in timeline.holds) if timeline.holds else 0.0
+        burst_taps = sorted((h for h in timeline.holds if h.tag == "burst_attack"), key=lambda h: h.start)
+        if burst_taps:
+            # 非精准 Burst 走 play_async(KeyTimeline)：同步回放每一拍 D down，让 main 的 on_key_event 真实走到抑制分支。
+            self.started.append(("burst", keys, max_end))
+            for h in burst_taps:
+                ev = ke.ExecutedKeyEvent(key=h.key, down=True, scheduled_offset_sec=float(h.start),
+                                         actual_offset_sec=float(h.start), lag_ms=0.0, tag="burst_attack")
+                self.burst_down_events.append(ev)
+                if self.on_event is not None:
+                    self.on_event(ev)
+            return _FakeFuture()
         self.started.append(("hold", keys, max_end))
         self._held.update(keys)
         fut = _FakeFuture(done=False)
@@ -202,7 +214,7 @@ class FakeTransparentOverlay:
 class MainRuntimeWiringTests(unittest.TestCase):
     def _run(self, *, grid: HitRateGrid | None = None, max_loops: int = 12, map_path="__default_explicit__", extra_patches=(),
              overlay: bool = False, overlay_fail_updates: int = 0, overlay_pause_gate=None,
-             bindings=None, skills_dir=None, use_real_grid: bool = False):
+             bindings=None, skills_dir=None, use_real_grid: bool = False, burst_enabled: bool = False):
         FakeExecutor.last = None
         FakeTransparentOverlay.instances = []
         FakeTransparentOverlay.fail_updates = int(overlay_fail_updates)
@@ -224,6 +236,8 @@ class MainRuntimeWiringTests(unittest.TestCase):
             mock.patch.object(main.ke, "KeyboardTimelineExecutor", FakeExecutor),
             mock.patch.object(main.ke, "_DefaultEmergencyPoll", lambda: emergency_poll),
             mock.patch.object(main.ke, "game_is_foreground", lambda *a, **k: True),
+            # 原精准单刀/命中采样接线测试保持 HUMANLIKE_COMBAT_BURST_ENABLED=False；Burst 路径由专门用例打开。
+            mock.patch.object(main.cfg, "HUMANLIKE_COMBAT_BURST_ENABLED", bool(burst_enabled)),
             *extra_patches,
         ]
         if not use_real_grid:
@@ -328,6 +342,46 @@ class MainRuntimeWiringTests(unittest.TestCase):
         self.assertEqual((grid.total_hits, grid.total_attempts), (1, 1))
         cell = grid.cell(3, 0)
         self.assertEqual((cell.hits, cell.attempts), (1, 1))
+
+    def test_flat_nonprecision_attack_uses_burst_and_suppresses_single_hit_sampling(self):
+        """平地 precision=False：主循环走 play_async(Burst KeyTimeline)，多拍 D 不开启/丢弃 HpBarSampler。"""
+        import json
+        import re
+        import tempfile
+        grid = HitRateGrid(HitRateConfig(persist_path=None), load=False)
+        with tempfile.TemporaryDirectory() as td:
+            map_file = Path(td) / "test_p0.json"
+            map_file.write_text(json.dumps({
+                "map_name": "test_p0", "coord_space": "minimap",
+                "platforms": [{"id": "p0", "x1": 0.0, "x2": 200.0, "y": 127.5,
+                               "points": [[0.0, 127.5], [200.0, 127.5]]}],
+                "ropes": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            rc, log, ex, loops = self._run(grid=grid, max_loops=40, map_path=map_file, burst_enabled=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("][INFO][nav] DECISION ATTACK platform=p0", log)
+        rounds = re.findall(r"ACTION BURST\(skill=.*?\) platform=p0 precision=False taps=(\d+) dir_overlap=([01]) micro_move=([01]) duration_ms=(\d+) rest_ms=(\d+)", log)
+        self.assertTrue(rounds, log[-2500:])
+        planned_taps = [int(r[0]) for r in rounds]
+        self.assertTrue(all(1 <= n <= 41 for n in planned_taps), planned_taps)
+        for _taps, _dirov, _micro, duration, rest in rounds:
+            self.assertTrue(100 <= int(duration) <= 8000, duration)      # 相对时间线时长，绝不是绝对 perf_counter
+            self.assertTrue(300 <= int(rest) <= 1600, rest)
+        self.assertNotIn("ACTION ATTACK(", log, "平地已启用 Burst，不应同时走旧精准 play_attack")
+        self.assertEqual(ex.resolved_directions, [], "Burst 分支不调用精准 play_attack 的方向复核")
+        self.assertTrue(ex.started and ex.started[0][0] == "burst", ex.started)
+        self.assertTrue(any(k == "burst" for k, _keys, _d in ex.started), ex.started)
+        self.assertFalse(any(k == "attack" for k, _keys, _d in ex.started), ex.started)
+        self.assertEqual(len(ex.burst_down_events), sum(planned_taps), "每一拍 D down 都真实经过 main 回调")
+        self.assertTrue(all(ev.key == "d" for ev in ex.burst_down_events))
+        self.assertIn(f"非精准Burst轮数={len(rounds)} Burst内按D次数={sum(planned_taps)}", log)
+        self.assertIn("采样HIT=0 有效未命中=0 丢弃=0", log)
+        self.assertNotIn("][INFO][sample] START", log)
+        self.assertNotIn("][INFO][sample] DISCARD", log)
+        self.assertEqual((grid.total_hits, grid.total_attempts), (0, 0), "非精准 Burst 不写单刀命中率网格")
+        self.assertEqual(ex.held_keys, ())
+        self.assertIn("本轮不写单刀命中采样", log)
+        self.assertIn("残留按键=()", log)
 
     def test_default_binding_persists_empty_profile_under_data_skills_json_and_jpg(self):
         import tempfile

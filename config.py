@@ -71,6 +71,15 @@ ANCHOR_RECOVERY_MOVE_HOLD_MIN_SEC = 0.24    # 左移/右移单次按住方向键
 ANCHOR_RECOVERY_MOVE_HOLD_MAX_SEC = 0.55    # 左移/右移单次按住方向键随机时长上限（秒；未实机标定起点）
 
 # -----------------------------------------------------------------------------
+# 2c. 平地非精准战斗微循环（scripts/humanlike_control.plan_combat_burst / main；仅 humanize_strength>0）
+# 实测锚点见 humanlike_timing.BurstRhythmConfig：约160ms一拍的真实重尾连拍、方向/攻击交叉键重叠、
+# 小概率 220–300ms 纯位移。仅当地图已加载、当前在真实且平坦的平台上（不是临时平台/绳上/换层宏/斜坡）启用；
+# 该模式不产生 HpBarSampler 单刀命中样本（不写命中率网格），非平地或关闭开关时仍走原精准 play_attack 路径。
+# -----------------------------------------------------------------------------
+HUMANLIKE_COMBAT_BURST_ENABLED = True    # 总开关；False=完全退回原精准单刀 + AttackRhythm 路径
+HUMANLIKE_BURST_FLAT_Y_TOL = 1.0         # 平台折线 y 最大值-最小值 <= 此值(世界坐标px)才算平地；超出视为斜坡，不走连拍
+
+# -----------------------------------------------------------------------------
 # 3. 名字牌像素锚点 / 渐进搜索（scripts/nameplate_matcher.py、scripts/progressive_anchor.py）
 # -----------------------------------------------------------------------------
 PLAYER_CENTER_FALLBACK = (683.0, 434.0)  # 玩家像素锚点兜底位置 (客户区x, y)：名字牌锚点不可用、首帧未锁定或丢失超时(estimate_fallback)时返回
