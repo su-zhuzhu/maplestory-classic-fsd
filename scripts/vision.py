@@ -4,7 +4,7 @@
 被两类入口共同依赖：
   * scripts/main.py  自动化控制器：只用本核心做感知，不加载任何叠加层/框选可视化代码；
   * scripts/debug.py 人工审查调试图：核心 + 透明叠加层框选/巡逻HUD。
-模型固定为 models/mc_vision_v3s.onnx（高608×宽1152，即输入 [1,3,608,1152]；只为 monster 做输出解码，旧模型多出的 rope 类直接忽略）。
+模型固定为 models/mc_vision_v3s_fp16.onnx（v3s 内部权重/计算为 fp16，输入输出仍是 float32 [1,3,608,1152]/[1,5,14364]，调用方无需改 dtype；只为 monster 做输出解码，旧模型多出的 rope 类直接忽略）。
 """
 from __future__ import annotations
 
@@ -30,8 +30,9 @@ log = get_logger("vision")
 
 # 1. 本调试图的配置
 # =============================================================================
-# 唯一视觉模型：项目根目录 models/ 下的单类模型（v3s，非方形输入：高608×宽1152）
-MODEL_PATH = MODELS_DIR / "mc_vision_v3s.onnx"
+# 唯一视觉模型：项目根目录 models/ 下的单类模型（v3s fp16，非方形输入：高608×宽1152）
+# fp16 只发生在模型图内部；ONNX 对外输入/输出仍声明为 tensor(float)，下面仍按 float32 送 blob。
+MODEL_PATH = MODELS_DIR / "mc_vision_v3s_fp16.onnx"
 
 # 只把这块活动带送进模型；坐标是客户区坐标 (x, y, 宽, 高)
 INFER_ROI = tuple(int(v) for v in cfg.INFER_ROI)
@@ -143,7 +144,8 @@ class YoloOnnxModel:
     兼容两类导出：
       * 普通导出 [1, 4+类别数, N]（输出 4 坐标 + 各类别分数，只解码已配置的 monster，需过滤 + NMS）；
       * 端到端导出 [1, M, 6]（[x1,y1,x2,y2,conf,cls]，模型内已做 NMS），只做过滤 + 数量上限。
-    输入尺寸从模型本身读取（输入 [1,3,H,W]；mc_vision_v3s 为高608×宽1152，letterbox 按高、宽分别适配）；只有动态维度才回退到 config.YOLO_INPUT_SIZE。
+    输入尺寸从模型本身读取（输入 [1,3,H,W]；mc_vision_v3s(_fp16) 为高608×宽1152，letterbox 按高、宽分别适配）；只有动态维度才回退到 config.YOLO_INPUT_SIZE。
+    fp16 模型对外仍是 float32 输入输出，_decode 统一转 float32 再计算，阈值/NMS 不受半精度影响。
     """
 
     def __init__(self, model_path: Path, display_name: str, conf_thresholds: dict[str, float],

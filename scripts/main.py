@@ -5,7 +5,7 @@
     .venv\\Scripts\\python.exe scripts/main.py [--map path\\to\\platforms.json]
 
 职责：
-  * 感知（只读）：抓帧 -> mc_vision_v3s ONNX(DirectML) 仅 monster -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框；绳位姿只读地图。
+  * 感知（只读）：抓帧 -> mc_vision_v3s_fp16 ONNX(DirectML) 仅 monster -> 名字牌锚点/小地图 WorldPos -> 当前帧无 ID 怪框；绳位姿只读地图。
   * 决策：navigator.Navigator 内部 UtilityDecider 降频打分（单列表、平台锁、UCB），执行层原频率产出 NavCommand/FightIntent。
   * 执行：NavCommand 交 keyboard_executor 原样播放；ATTACK 用 play_attack_async，在配置绑定的技能键真正按下前一刻
     用最新帧同平台目标重新校验/覆盖方向。

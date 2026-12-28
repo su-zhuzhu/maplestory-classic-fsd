@@ -94,8 +94,8 @@ class MonsterOnlyDecodeTests(unittest.TestCase):
 
 
 class V3sModelGeometryTests(unittest.TestCase):
-    def test_default_model_is_v3s(self):
-        self.assertEqual(vc.MODEL_PATH, ROOT / "models" / "mc_vision_v3s.onnx")
+    def test_default_model_is_v3s_fp16(self):
+        self.assertEqual(vc.MODEL_PATH, ROOT / "models" / "mc_vision_v3s_fp16.onnx")
         self.assertTrue(vc.MODEL_PATH.is_file())
 
     def test_non_square_608x1152_letterbox_and_roundtrip(self):
